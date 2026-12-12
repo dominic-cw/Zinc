@@ -153,7 +153,9 @@ pub const Mtp = struct {
         if (engine.placement.current) |p| if (p.vram != null and p.mtp_bytes == 0) return;
         self.state.gpu = gpu;
         self.host_why = "its upload failed";
-        _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true }) catch return;
+        // ZINC_MTP_Q4=1: the head's int8 matrices as q4g too, as the trunk (ZINC_TRUNK_Q4)
+        const q4 = engine.gpu_prec.trunk_q4 > 0 and if (libc.getenv("ZINC_MTP_Q4")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
+        _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true, .q4 = q4 }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
             if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20)) continue;
             (if (engine.Gpu.q8Ok(m)) gpu.uploadQ8(m) else gpu.upload(m)) catch return;
