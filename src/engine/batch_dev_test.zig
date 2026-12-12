@@ -414,3 +414,102 @@ test "per-stream mirrors share the plan's budget; a stream without room takes th
     try testing.expect(bd.mirror_rows > 0 and bd.cpu_rows > 0);
     for (&sts) |*st| try bd.detach(st);
 }
+
+test "vram pressure: an injected GPU fault retires the device path and the host continues correctly" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer m.deinit();
+    _ = try offload.upload(gpu, &m, .{ .reserve = 0 });
+    const dev = try devstep.Dev.init(gpa, gpu, &m);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = false;
+    const V = m.cfg.vocab_size;
+    const T = 16;
+    // solo reference (host path: st.gpu set but no dev, greedy)
+    var want: [2][T]u32 = undefined;
+    for (prompts[0..2], &want) |p, *o| {
+        var st = try State.init(gpa, &m);
+        defer st.deinit();
+        st.gpu = gpu;
+        var tok = argmax((try m.prefill(&st, p, true, null)).?);
+        for (o) |*x| {
+            x.* = tok;
+            tok = argmax((try m.step(&st, tok, true)).?);
+        }
+    }
+    var bd = BatchDev.init(gpa, dev, &m);
+    bd.margin = 0;
+    defer bd.deinit();
+    var sts: [2]State = undefined;
+    var next: [2]u32 = undefined;
+    for (&sts, prompts[0..2], &next) |*st, p, *nx| {
+        st.* = try State.init(gpa, &m);
+        st.gpu = gpu;
+        nx.* = argmax((try m.prefill(st, p, true, null)).?);
+        try bd.attach(st);
+    }
+    defer for (&sts) |*st| st.deinit();
+    var list: [2]*State = .{ &sts[0], &sts[1] };
+    var logits: [2 * 320]f32 = undefined;
+    var got: [2][T]u32 = undefined;
+    // a few clean batched steps, then the fault
+    for (0..4) |t| {
+        for (&got, next) |*g, nx| g[t] = nx;
+        try bd.step(&m, &list, &next, &logits);
+        for (&next, 0..) |*nx, i| nx.* = argmax(logits[i * V ..][0..V]);
+    }
+    hal.fail_ops = 0;
+    for (0..T - 4) |j| {
+        const t = j + 4;
+        for (&got, next) |*g, nx| g[t] = nx;
+        const snap_mod = @import("snapshot.zig");
+        // serve's round-start snapshot: the host retry rewinds here. Land the
+        // slot GDN first (serve's saveHost does), or the snapshot is stale.
+        var snaps: [2]snap_mod.Snapshot = undefined;
+        for (&sts, &snaps) |*st, *sn| {
+            try bd.landGdn(st);
+            sn.* = try snap_mod.Snapshot.init(gpa, st);
+            try sn.save(st);
+        }
+        hal.fail_ops = 1; // armed only for the round (the snapshot's copies are clean)
+        bd.step(&m, &list, &next, &logits) catch |e| {
+            // recover exactly as serve does: latch, retire, rewind, host step.
+            // serve detaches before the snapshot's restore would read stale host
+            // GDN: detach pulls the slot state to the host, then restore rewinds KV.
+            try testing.expect(e == error.GpuSyncFailed or e == error.GpuTransferFailed);
+            gpu.fail(e);
+            // pull each slot's GDN back to the host (the round may have advanced it
+            // halfway: the snapshot then rewinds to the round start)
+            for (&sts) |*st| bd.detach(st) catch {};
+            bd.retireAll();
+            for (&sts, &snaps) |*st, *sn| try sn.restore(st);
+            for (&snaps) |*sn| sn.deinit();
+            // host continuation from the rewound states via m.step (st.dev is set:
+            // m.step would take the device path, so step the host trunk directly)
+            for (&sts, &got) |*st, *g| {
+                var tok = g[t];
+                const saved_dev = st.dev;
+                st.dev = null;
+                defer st.dev = saved_dev;
+                for (t..T) |k| {
+                    g[k] = tok;
+                    tok = argmax((try m.step(st, tok, true)).?);
+                }
+            }
+            break;
+        };
+        for (&snaps) |*sn| sn.deinit();
+        for (&next, 0..) |*nx, i| nx.* = argmax(logits[i * V ..][0..V]);
+    }
+    hal.fail_ops = 0;
+    defer hal.resetForTest();
+    for (&want, &got) |w, g| try testing.expectEqualSlices(u32, &w, &g);
+    try testing.expect(gpu.failed);
+}

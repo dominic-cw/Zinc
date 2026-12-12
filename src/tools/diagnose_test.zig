@@ -424,14 +424,15 @@ test "real zig ast-check smoke (skips when zig is absent)" {
     defer arena_state.deinit();
     const ar = arena_state.allocator();
     diagnose.resetProbesForTest();
+    // a real zig under a loaded gate can miss the 2 s default (12-11: twice at load 17)
     var t = try Tmp.init(ar);
     defer t.deinit();
     _ = try t.write(ar, "bad.zig", "const x = ;\n");
-    const text = diagnose.check(ar, testing.io, "bad.zig", t.dir, .{}) catch return error.SkipZigTest;
+    const text = diagnose.check(ar, testing.io, "bad.zig", t.dir, .{ .timeout_ms = 20_000 }) catch return error.SkipZigTest;
     if (text.len == 0) return error.SkipZigTest;
     try testing.expect(std.mem.indexOf(u8, text, "error") != null);
     _ = try t.write(ar, "good.zig", "const x = 1;\n");
-    try testing.expectEqualStrings("", try diagnose.check(ar, testing.io, "good.zig", t.dir, .{}));
+    try testing.expectEqualStrings("", try diagnose.check(ar, testing.io, "good.zig", t.dir, .{ .timeout_ms = 20_000 }));
 }
 
 test "real python py_compile smoke (skips when python3 is absent)" {
@@ -443,14 +444,14 @@ test "real python py_compile smoke (skips when python3 is absent)" {
     var t = try Tmp.init(ar);
     defer t.deinit();
     _ = try t.write(ar, "bad.py", "x = (\n");
-    const text = diagnose.check(ar, testing.io, "bad.py", t.dir, .{}) catch return error.SkipZigTest;
+    const text = diagnose.check(ar, testing.io, "bad.py", t.dir, .{ .timeout_ms = 20_000 }) catch return error.SkipZigTest;
     if (text.len == 0) return error.SkipZigTest;
     // probe prints `file:line: error: <msg>` — msg mentions the unclosed '('; no <string> junk
     try testing.expect(std.mem.indexOf(u8, text, "error") != null);
     try testing.expect(std.mem.indexOf(u8, text, "never closed") != null);
     try testing.expect(std.mem.indexOf(u8, text, "<string>") == null);
     _ = try t.write(ar, "good.py", "x = 1\n");
-    try testing.expectEqualStrings("", try diagnose.check(ar, testing.io, "good.py", t.dir, .{}));
+    try testing.expectEqualStrings("", try diagnose.check(ar, testing.io, "good.py", t.dir, .{ .timeout_ms = 20_000 }));
     // no __pycache__ left behind: failure here is a hard test failure, not a skip
     std.Io.Dir.cwd().access(testing.io, try std.fmt.allocPrint(ar, "{s}/__pycache__", .{t.dir}), .{}) catch return;
     return error.TestUnexpectedResult;
@@ -467,7 +468,7 @@ test "real python: project-local yaml.py is never imported (cwd=/, -I)" {
     // would raise (and print ZINC_PWNED) if the project dir landed on sys.path
     _ = try t.write(ar, "yaml.py", "raise RuntimeError('ZINC_PWNED')\n");
     _ = try t.write(ar, "bad.yaml", "a: [1,\n");
-    const text = diagnose.check(ar, testing.io, "bad.yaml", t.dir, .{}) catch return error.SkipZigTest;
+    const text = diagnose.check(ar, testing.io, "bad.yaml", t.dir, .{ .timeout_ms = 20_000 }) catch return error.SkipZigTest;
     if (text.len == 0) return error.SkipZigTest; // no python3 / no PyYAML here
     try testing.expect(std.mem.indexOf(u8, text, "ZINC_PWNED") == null);
     try testing.expect(std.mem.indexOf(u8, text, "error") != null);
@@ -482,7 +483,7 @@ test "real python: compile probe error mentions the file, never <string>" {
     var t = try Tmp.init(ar);
     defer t.deinit();
     _ = try t.write(ar, "bad.py", "x = (\n");
-    const text = diagnose.check(ar, testing.io, "bad.py", t.dir, .{}) catch return error.SkipZigTest;
+    const text = diagnose.check(ar, testing.io, "bad.py", t.dir, .{ .timeout_ms = 20_000 }) catch return error.SkipZigTest;
     if (text.len == 0) return error.SkipZigTest;
     try testing.expect(std.mem.indexOf(u8, text, "never closed") != null);
     try testing.expect(std.mem.indexOf(u8, text, "<string>") == null);
@@ -581,7 +582,7 @@ test "real cc: #include of an absolute path outside the workspace is not leaked"
     const secret_rel = try t.write(ar, "../secret-inc.h", "SECRETLINE\n");
     const secret = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, secret_rel, ar);
     _ = try t.write(ar, "bad.c", try std.fmt.allocPrint(ar, "#include \"{s}\"\nint main(void) {{ return undeclared_var; }}\n", .{secret}));
-    const text = diagnose.check(ar, testing.io, "bad.c", t.dir, .{}) catch return error.SkipZigTest;
+    const text = diagnose.check(ar, testing.io, "bad.c", t.dir, .{ .timeout_ms = 20_000 }) catch return error.SkipZigTest;
     if (text.len == 0) return error.SkipZigTest; // no cc / no bwrap on this box
     try testing.expect(std.mem.indexOf(u8, text, "SECRETLINE") == null);
     // cc stops at the fatal include error, so this is a missing-file error, not
@@ -590,7 +591,7 @@ test "real cc: #include of an absolute path outside the workspace is not leaked"
     // a header INSIDE the workspace is still visible and its error reported
     _ = try t.write(ar, "in.h", "int SECRETINSIDE;\n#endif\n");
     _ = try t.write(ar, "bad2.c", "#include \"in.h\"\nint main(void) { return undeclared_var; }\n");
-    const text2 = diagnose.check(ar, testing.io, "bad2.c", t.dir, .{}) catch return error.SkipZigTest;
+    const text2 = diagnose.check(ar, testing.io, "bad2.c", t.dir, .{ .timeout_ms = 20_000 }) catch return error.SkipZigTest;
     if (text2.len == 0) return error.SkipZigTest;
     try testing.expect(std.mem.indexOf(u8, text2, "undeclared_var") != null);
 }

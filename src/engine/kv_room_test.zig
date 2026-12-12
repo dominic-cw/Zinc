@@ -175,7 +175,8 @@ test "kv room: a session switches at the edge, refuses past it, and starts over 
     try testing.expectEqual(KvCodec.bf16, s.st.kv_codec);
     fake = 1000;
     try testing.expectError(error.ContextTooLargeForMemory, s.generate(gpa, p[0..50], 2, null, .{}));
-    try testing.expectEqual(@as(?usize, 1000 / (nv + key)), kv_room.last_fit); // refused up front, with the fit count
+    // refused up front, with the prompt that fits in its codec (BF16 here) and a 2-token reply
+    try testing.expectEqual(@as(?usize, (1000 / (bf + key)) -| 2), kv_room.last_fit);
     // never: still refused when nothing fits, and BF16-only requests that miss refuse
     // even when NVFP4 would fit (never means never)
     kv_room.nvfp4_after = std.math.maxInt(usize);

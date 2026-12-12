@@ -9,7 +9,7 @@ const Slots = @import("slots.zig").Slots;
 const Scheduler = @import("scheduler.zig").Scheduler;
 
 /// Every id of the tiny model decodes to its own text ("t12 "); the specials are 300, 301.
-fn tokenizer(alloc: std.mem.Allocator) !bpe.Tokenizer {
+pub fn tokenizer(alloc: std.mem.Allocator) !bpe.Tokenizer {
     var j: std.ArrayList(u8) = .empty;
     defer j.deinit(alloc);
     try j.appendSlice(alloc, "{\"added_tokens\":[{\"id\":300,\"content\":\"<|im_end|>\",\"special\":true},{\"id\":301,\"content\":\"<|im_start|>\",\"special\":true}],\"model\":{\"type\":\"BPE\",\"merges\":[],\"vocab\":{");
@@ -21,12 +21,12 @@ fn tokenizer(alloc: std.mem.Allocator) !bpe.Tokenizer {
     return bpe.Tokenizer.loadHuggingFaceJson(alloc, j.items);
 }
 
-const Peer = struct {
+pub const Peer = struct {
     req: []const u8,
     limit: usize = std.math.maxInt(usize), // hang up after this many bytes
     body: std.ArrayList(u8) = .empty,
 
-    fn run(p: *Peer, cfg: http.ServerConfig) void {
+    pub fn run(p: *Peer, cfg: http.ServerConfig) void {
         var fds: [2]libc.fd_t = undefined;
         _ = libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds);
         var small: c_int = 1; // the reply cannot run ahead of the peer

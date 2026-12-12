@@ -54,6 +54,104 @@ test "every (width, T, RW) matvec is in both PTX builds" {
     }
 }
 
+/// A kernel's 16-byte loads, single-byte loads from shared memory, and calls.
+const Mix = struct { v4: usize = 0, b8: usize = 0, calls: usize = 0 };
+
+/// Every kernel's Mix in a PTX module, in one pass.
+fn mixes(a: std.mem.Allocator, ptx: []const u8) !std.StringHashMapUnmanaged(Mix) {
+    var m: std.StringHashMapUnmanaged(Mix) = .empty;
+    var name: ?[]const u8 = null;
+    var k: Mix = .{};
+    var lines = std.mem.tokenizeScalar(u8, ptx, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, ".entry ")) |i| {
+            const rest = line[i + 7 ..];
+            name = rest[0 .. std.mem.indexOfScalar(u8, rest, '(') orelse rest.len];
+            k = .{};
+            continue;
+        }
+        const n = name orelse continue;
+        if (line[0] == '}') {
+            try m.put(a, n, k);
+            name = null;
+            continue;
+        }
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const op = words.next() orelse continue;
+        k.calls += @intFromBool(std.mem.startsWith(u8, op, "call"));
+        if (!std.mem.startsWith(u8, op, "ld.")) continue;
+        k.v4 += @intFromBool(std.mem.indexOf(u8, op, ".v4.") != null);
+        if (std.mem.startsWith(u8, op, "ld.shared.")) for ([_][]const u8{ ".b8", ".u8", ".s8" }) |s| {
+            k.b8 += @intFromBool(std.mem.endsWith(u8, op, s));
+        };
+    }
+    return m;
+}
+
+test "the sm_61 PTX keeps nvcc's 16-byte loads and inlining in the matvecs and GEMMs" {
+    // clang lost int4's alignment on shared tiles (a byte at a time: GEMMs 4-14x slower),
+    // copied uint4s as 8-byte halves, and left mvsQ8G's lambda a call with its weights on
+    // the stack (matvec.cu AL, zu4, ZI); nvcc's PTX is the yardstick
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const nv = try mixes(arena.allocator(), @embedFile("../gpu/matvec.ptx"));
+    const p61 = try mixes(arena.allocator(), @embedFile("../gpu/matvec_sm61.ptx"));
+    const named = [_][]const u8{ "mm_q8q8", "k_xpf_gu", "k_xpf_dn", "k_xloop_copy", "vg_ref_bf16", "vg_ref_f16", "vg_ref_f32" };
+    var n: usize = 0;
+    var it = p61.iterator();
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        const listed = for (named) |s| {
+            if (std.mem.eql(u8, k, s)) break true;
+        } else std.mem.startsWith(u8, k, "mvs_") or std.mem.startsWith(u8, k, "mms_");
+        if (!listed) continue;
+        const want = nv.get(k) orelse return error.NoNvccTwin;
+        const got = e.value_ptr.*;
+        if (got.v4 < want.v4 or got.calls > want.calls or got.b8 > 8) { // (k_xpf_gu's bit planes: 3 bytes)
+            std.debug.print("{s}: sm_61 {any}, nvcc {any}\n", .{ k, got, want });
+            return error.NarrowerThanNvcc;
+        }
+        n += 1;
+    }
+    try testing.expect(n > 100);
+}
+
+fn wide(ptx: []const u8, name: []const u8) ![3]usize {
+    var buf: [64]u8 = undefined;
+    const at = std.mem.indexOf(u8, ptx, try std.fmt.bufPrint(&buf, ".entry {s}(", .{name})) orelse return error.NoKernel;
+    const end = std.mem.indexOfPos(u8, ptx, at, "\n}") orelse return error.NoKernel;
+    var n: [3]usize = .{ 0, 0, 0 }; // v4 loads, v2 loads, calls
+    var lines = std.mem.tokenizeScalar(u8, ptx[at..end], '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const op = words.next() orelse continue;
+        if (std.mem.startsWith(u8, op, "ld.")) {
+            if (std.mem.indexOf(u8, op, ".v4.") != null) n[0] += 1;
+            if (std.mem.indexOf(u8, op, ".v2.") != null) n[1] += 1;
+        }
+        if (std.mem.startsWith(u8, op, "call.")) n[2] += 1;
+    }
+    return n;
+}
+
+test "the sm_61 PTX keeps nvcc's wide loads and inlining in the decode kernels" {
+    // k_xe_mv/k_xloop_mv (xeRows in xexact.cuh): clang read the BP3 tiles a word at a time
+    // (48 v2 loads) where nvcc takes int2 pairs (120); hoisting hr's branch (clang-only)
+    // gives 88. The rest of nvcc's v2 count is it re-loading BP3's middle word overlapped
+    // in both halves, not fewer bytes. k_route*/k_xroute/k_xloop_route called ad_route and
+    // k_attn_attend4 called ad_attend under clang (ZI inlines all three).
+    for ([_][]const u8{ "k_route", "k_route_n", "k_route_t", "k_route_rows", "k_xroute", "k_xloop_route", "k_attn_attend4", "k_attn_attend8" }) |k| {
+        const nv = try wide(@embedFile("../gpu/matvec.ptx"), k);
+        const got = try wide(@embedFile("../gpu/matvec_sm61.ptx"), k);
+        try testing.expect(got[0] + got[1] >= nv[0] + nv[1] or nv[0] + nv[1] == 0);
+        try testing.expect(got[2] <= nv[2]);
+    }
+    for ([_][]const u8{ "k_xe_mv", "k_xloop_mv" }) |k| {
+        const got = try wide(@embedFile("../gpu/matvec_sm61.ptx"), k);
+        try testing.expect(got[0] >= 60 and got[1] >= 88 and got[2] == 0);
+    }
+}
+
 /// y for every T and RW of a shape against the generic kernel: bit for bit at the default T.
 fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: usize, cols: usize) !void {
     const raw = try a.alloc(u16, rows * cols);

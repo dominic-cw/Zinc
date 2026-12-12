@@ -19,6 +19,7 @@ pub const Opts = struct {
     only: []const u8 = "", // comma list of suite name prefixes
     limit: usize = 0, // items a suite at most (0: the manifest's count); --dry
     think_math: bool = false,
+    think_tools: bool = false, // BFCL with thinking on and no budget (the server's own cap)
     math_tokens: usize = 1024,
     code_tokens: usize = 1536,
     lcb_tokens: usize = 2048,
@@ -141,7 +142,7 @@ pub fn Ctx(comptime C: type) type {
                 const ans = byId(bfcl.Answer, answers, id) orelse return error.BadId;
                 var msgs: std.ArrayList(client.Msg) = .empty;
                 if (it.question.len > 0) for (it.question[0]) |m| try msgs.append(x.a, .{ .role = m.role, .content = m.content });
-                const r = x.c.chat(x.a, msgs.items, .{ .max_tokens = x.o.tool_tokens, .tools = try bfcl.tools(x.a, it.function) }) catch |e| {
+                const r = x.c.chat(x.a, msgs.items, .{ .think = x.o.think_tools, .max_tokens = x.o.tool_tokens, .tools = try bfcl.tools(x.a, it.function) }) catch |e| {
                     try t.failed(x, id, e);
                     continue;
                 };

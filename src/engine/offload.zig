@@ -24,9 +24,41 @@ pub const Options = struct {
     q6: bool = false,
     /// With q8: int8 matrices go up as q4g where gpu_prec.q4Role says (ZINC_TRUNK_Q4).
     q4: bool = false,
+    /// The ledger account the matrices count in (mem.zig).
+    acct: @import("../mem/mem.zig").Vram = .trunk,
 };
 
-pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, q8: bool = false, fine_bytes: u64 = 0, raw_bytes: u64 = 0, q6_bytes: u64 = 0 };
+pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, q8: bool = false, fine_bytes: u64 = 0, raw_bytes: u64 = 0, q6_bytes: u64 = 0, missing: u64 = 0, total: u64 = 0 };
+
+/// An upload that did not fit at start left matrices on the CPU (skipped_bytes > 0).
+/// Retry it later (serve's governor tick) once free VRAM covers the missing bytes
+/// plus the reserve upload kept: upload() skips what is already resident, so a
+/// retry moves only the rest, in the same layout.
+pub const Pending = struct {
+    opts: Options = .{},
+    missing: u64 = 0, // device bytes not resident
+    needed: u64 = 0, // total trunk device bytes (resident + missing)
+
+    pub fn of(s: Summary, opts: Options) Pending {
+        return .{ .opts = opts, .missing = s.skipped_bytes, .needed = s.bytes + s.skipped_bytes };
+    }
+
+    pub fn fits(p: *const Pending, free: u64) bool {
+        return p.missing > 0 and free >= p.missing + p.opts.reserve;
+    }
+};
+
+/// The loud line when the trunk did not fit at start: free VRAM then, and what was needed.
+pub fn formatShortfall(out: *std.Io.Writer, free_vram: u64, s: Summary) !void {
+    if (s.skipped_bytes == 0) return;
+    const gib = 1024.0 * 1024.0 * 1024.0;
+    const g = struct {
+        fn f(x: u64) f64 {
+            return @as(f64, @floatFromInt(x)) / gib;
+        }
+    }.f;
+    try out.print("zn: WARNING: only {d:.2} GiB VRAM free at start, but the trunk needs {d:.2} GiB: {d:.2} GiB did not fit and stays on the CPU for now (zn serve retries the upload when VRAM frees; restart zn if decode is slow in the meantime)\n", .{ g(free_vram), g(s.bytes + s.skipped_bytes), g(s.skipped_bytes) });
+}
 
 /// Bytes the per-token weights take on the host (their bf16 size in VRAM).
 pub fn needed(model: *const Model) u64 {
@@ -65,8 +97,15 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
     try collect(gpu.gpa, &list, model, opts.experts);
 
     var s: Summary = .{ .q8 = opts.q8 };
+    const was = gpu.weights;
+    gpu.weights = opts.acct;
+    defer gpu.weights = was;
     var total: u64 = 0;
     for (list.items) |m| total += sizeOf(m, kindOf(model, opts, m));
+    s.total = total;
+    for (list.items) |m| if (gpu.find(m) == null) {
+        s.missing += sizeOf(m, kindOf(model, opts, m));
+    };
     var bar: @import("startup.zig").Progress = .{ .what = "zn: copying weights to the GPU", .total = total };
     defer bar.update(total);
     // matrices that read the same input go up together: the GPU runs each group as one
@@ -196,4 +235,28 @@ pub fn collect(a: std.mem.Allocator, list: *std.ArrayList(Mat), model: *const Mo
 fn hyper(a: std.mem.Allocator, list: *std.ArrayList(Mat), h: *const Hyper) !void {
     try list.appendSlice(a, &.{ h.down, h.up });
     if (h.inject) |m| try list.append(a, m);
+}
+
+test "Pending: fits only when free VRAM covers the missing trunk plus the reserve" {
+    var p: Pending = .{ .opts = .{ .reserve = 100 }, .missing = 1000, .needed = 1500 };
+    try std.testing.expect(!p.fits(0));
+    try std.testing.expect(!p.fits(1099));
+    try std.testing.expect(p.fits(1100));
+    try std.testing.expect(p.fits(1 << 40));
+    p.missing = 0;
+    try std.testing.expect(!p.fits(1 << 40)); // complete: nothing waiting
+}
+
+test "formatShortfall prints WARNING with free and needed, and nothing when complete" {
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try formatShortfall(&w, 0, .{});
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
+    const gib: u64 = 1 << 30;
+    try formatShortfall(&w, 1 * gib, .{ .bytes = 1 * gib, .skipped_bytes = 2 * gib });
+    const txt = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, txt, "WARNING") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "1.00 GiB") != null); // free at start
+    try std.testing.expect(std.mem.indexOf(u8, txt, "3.00 GiB") != null); // needed
+    try std.testing.expect(std.mem.indexOf(u8, txt, "2.00 GiB did not fit") != null);
 }

@@ -21,9 +21,13 @@ pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4', bp4 = 'b', q6 = '6', 
 
 /// The checkpoint the next gpu_opt.setup uploads from (load.model and serve set it).
 pub var source: ?*const @import("checkpoint.zig").Checkpoint = null;
+/// The source is a ZIR package: its q8r64 entries are already the uploaded int8 bytes
+/// and its raw entries the stored bytes, so neither is rewritten to the disk cache.
+pub var source_is_package: bool = false;
 
 /// The cache in ~/.zinc/cache/gpu (ZINC_GPU_CACHE=DIR; =0: none) for `ck`'s files, as `id`.
 pub fn openDefault(gpa: std.mem.Allocator, ck: *const @import("checkpoint.zig").Checkpoint, id: u64) ?*Cache {
+    source_is_package = ck.package;
     if (ck.mappings.items.len == 0 or @import("builtin").is_test) return null;
     const io = std.Io.Threaded.global_single_threaded.io();
     const env = if (libc.getenv("ZINC_GPU_CACHE")) |v| std.mem.span(v) else "";
@@ -288,7 +292,8 @@ pub fn q8Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, gl: u8, r
     const keyed = if (cache) |c| keysOf(c, ms, .q8, gl, rb, &keys, &lens) else false;
     if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
     if (ms.len == 1 and ms[0].enc == .q8r64) {
-        if (keyed) cache.?.put(keys[0], ms[0].data);
+        // already the uploaded int8 bytes: from a package, use them directly, write nothing
+        if (keyed and !source_is_package) cache.?.put(keys[0], ms[0].data);
         return ms[0].data;
     }
     const buf = try gpa.alloc(u8, rows * rb);
@@ -395,7 +400,7 @@ pub fn rawBytes(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, hold: *
     const keyed = if (cache) |c| keysOf(c, ms, .raw, 0, 0, &keys, &lens) else false;
     if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
     if (ms.len == 1) {
-        if (keyed) cache.?.put(keys[0], ms[0].data);
+        if (keyed and !source_is_package) cache.?.put(keys[0], ms[0].data);
         return ms[0].data;
     }
     var len: usize = 0;

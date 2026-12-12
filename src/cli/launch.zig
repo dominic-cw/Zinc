@@ -341,7 +341,10 @@ pub fn ensureServerOpts(io: std.Io, a: std.mem.Allocator, home: []const u8, port
                 try out.print("\nzn: Zinc did not come up on 127.0.0.1:{d} within {d} s (still running; killing it). Last lines of {s}:\n{s}\nRun it by hand to see the full error: zn serve --port {d}\n", .{ port, o.timeout_s, log_path, logTail(io, a, log_path, 2048), port });
                 try out.flush();
                 switch (detached) {
-                    .pid => |p| _ = kill(p, 15),
+                    // comptime: a Debug Windows build keeps the call, and its CRT has no kill
+                    .pid => |p| if (!win) {
+                        _ = kill(p, 15);
+                    },
                     .child => |c| c.kill(io),
                 }
                 return false;

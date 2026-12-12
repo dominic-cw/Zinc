@@ -12,13 +12,14 @@ const gate = @import("../eval/gate.zig");
 
 pub const usage =
     \\usage: zn eval --suite quick|full|dry [--port 8080] [--key KEY] [--local MODEL_DIR [--serve "ARGS"]]
-    \\         [--only gsm8k,humanevalplus,livecodebench,bfcl,ruler] [--limit N] [--think | --no-think]
+    \\         [--only gsm8k,humanevalplus,livecodebench,bfcl,ruler] [--limit N] [--think | --no-think] [--think-tools]
     \\         [--ruler 4096,16384] [--baseline FILE] [--save-baseline FILE] [--json FILE] [--data DIR]
     \\  GSM8K, HumanEval+, LiveCodeBench, BFCL and RULER from evals/manifest.json (`zn eval fetch`
     \\  first). quick: a prefix of every suite (~20 min on the real model); full: all (overnight);
     \\  dry: two items a suite, short replies, for the tiny model. Accuracy with 95% Wilson
     \\  intervals per suite and pooled. --baseline: exit 3 when a suite falls below the
-    \\  baseline's lower bound. Exit: 0 ok, 2 invalid, 3 regression, 4 no server or data.
+    \\  baseline's lower bound. --think-tools: BFCL thinks (no budget, 16K tokens a reply).
+    \\  Exit: 0 ok, 2 invalid, 3 regression, 4 no server or data.
     \\
 ;
 
@@ -41,10 +42,11 @@ const Opts = struct {
 fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
     var o: Opts = .{};
     var think: ?bool = null;
+    var think_tools = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const x = args[i];
-        if (std.mem.eql(u8, x, "--think")) think = true else if (std.mem.eql(u8, x, "--no-think")) think = false else {
+        if (std.mem.eql(u8, x, "--think")) think = true else if (std.mem.eql(u8, x, "--no-think")) think = false else if (std.mem.eql(u8, x, "--think-tools")) think_tools = true else {
             if (i + 1 >= args.len) return null;
             i += 1;
             const v = args[i];
@@ -72,11 +74,16 @@ fn parse(a: std.mem.Allocator, args: []const []const u8) ?Opts {
     if (limit > 0) o.b.limit = limit;
     if (lens.len > 0) o.b.ruler_lengths = lens;
     if (think) |th| o.b.think_math = th;
+    // room for 8K of thinking: under max_tokens a quarter stays for the answer (think_budget)
+    if (think_tools) {
+        o.b.think_tools = true;
+        if (!std.mem.eql(u8, o.suite, "dry")) o.b.tool_tokens = 16384;
+    }
     return o;
 }
 
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const o = parse(a, args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "eval", args, usage, &.{ "--suite", "--key", "--local", "--serve", "--only", "--data", "--baseline", "--save-baseline", "--json", "--port", "--limit", "--ruler", "--think", "--no-think" });
+    const o = parse(a, args) orelse return @import("cli_io.zig").badFlagFromArgsKnown(out, "eval", args, usage, &.{ "--suite", "--key", "--local", "--serve", "--only", "--data", "--baseline", "--save-baseline", "--json", "--port", "--limit", "--ruler", "--think", "--no-think", "--think-tools" });
     const dir = try ev.evalsDir(io, a);
     const src = ev.findData(io, a, o.data);
     const m = man.load(io, a, try std.fs.path.join(a, &.{ src, "manifest.json" })) catch |e| {
@@ -127,7 +134,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
     r.cats = try x.every();
     r.secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
     r.data = try std.fmt.allocPrint(a, "manifest {x:0>16} v{d}", .{ m.hash, scorer_version });
-    r.config = try std.fmt.allocPrint(a, "think{d} m{d} c{d} l{d} t{d} limit{d} only[{s}] ruler{any}", .{ @intFromBool(o.b.think_math), o.b.math_tokens, o.b.code_tokens, o.b.lcb_tokens, o.b.tool_tokens, o.b.limit, o.b.only, o.b.ruler_lengths });
+    r.config = try std.fmt.allocPrint(a, "think{d}{s} m{d} c{d} l{d} t{d} limit{d} only[{s}] ruler{any}", .{ @intFromBool(o.b.think_math), if (o.b.think_tools) "+tools" else "", o.b.math_tokens, o.b.code_tokens, o.b.lcb_tokens, o.b.tool_tokens, o.b.limit, o.b.only, o.b.ruler_lengths });
     r.key = try std.fmt.allocPrint(a, "{s}|{s}|{s}|{s}", .{ r.suite, std.fs.path.basename(r.model), r.config, r.data });
     const stamp = try std.fmt.allocPrint(a, "{d}-{s}", .{ r.time, o.suite });
     r.trace = try std.fmt.allocPrint(a, "{s}/trace/{s}.jsonl", .{ dir, stamp });
@@ -176,6 +183,9 @@ test "eval bench: options" {
     try std.testing.expectEqualSlices(usize, &.{ 4096, 16384 }, f.b.ruler_lengths);
     try std.testing.expectEqualStrings("b.json", f.baseline.?);
     try std.testing.expectEqual(@as(usize, 2), parse(a, &.{ "--suite", "dry" }).?.b.limit);
+    const tt = parse(a, &.{ "--suite", "quick", "--only", "bfcl", "--think-tools" }).?;
+    try std.testing.expect(tt.b.think_tools and !q.b.think_tools);
+    try std.testing.expectEqual(@as(usize, 16384), tt.b.tool_tokens);
     try std.testing.expect(parse(a, &.{ "--suite", "huge" }) == null);
     try std.testing.expect(parse(a, &.{"--port"}) == null);
 }

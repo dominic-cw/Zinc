@@ -295,6 +295,32 @@ test "decode on the CPU is the same with one thread or several, bit for bit" {
     }
 }
 
+test "decode on the CPU gives the same logits with every kernel table, bit for bit" {
+    const gpa = testing.allocator;
+    const kern = @import("../cpu/kern.zig");
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const prev = kern.active();
+    defer kern.use(prev);
+    kern.use(&kern.scalar);
+    const want = try run(&w, null, null, 0, null); // the oracles, one expert a task
+    defer gpa.free(want);
+    // 4 threads: top_k 3 runs as 3 row parts an expert (moe.defaultParts)
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    var buf: [5]*const kern.Table = undefined;
+    for (kern.available(&buf)) |k| {
+        kern.use(k);
+        const got = try run(&w, null, pool, 0, null);
+        defer gpa.free(got);
+        sameBits(want, got) catch |e| {
+            std.debug.print("table {s}\n", .{@tagName(k.isa)});
+            return e;
+        };
+    }
+}
+
 /// Mean KL(p || q) over the positions, and the worst logit difference relative to 1 + |p|.
 pub fn gap(p: []const f32, q: []const f32) [2]f64 {
     const kld = @import("kld.zig");

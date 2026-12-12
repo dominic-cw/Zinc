@@ -75,16 +75,21 @@ pub fn planKeys(s: Shape, layers: usize, n: usize, more: usize, room: usize, min
 
 /// Decode ms a token the plan's partial layers add (zn bench long, a 3070 Ti): a keys-only
 /// layer's pick and CPU attend ~0.6; a CPU layer's attend 0.34 plus its scan and top-k,
-/// ~18 ns a group. Whole layers: ~0.
+/// ~18 ns a group at 16 pool threads. Fewer threads are latency-bound a group, so the scan
+/// costs 18*16/threads ns. Whole layers: ~0.
 fn cost(q: Plan, layers: usize, n: usize) f64 {
     const cpu: f64 = @floatFromInt(layers - q.layers - q.keys);
     const keys: f64 = @floatFromInt(q.keys);
     const pick: f64 = if (prefer_keys) 0 else 0.6;
-    return keys * pick + cpu * (0.34 + @as(f64, @floatFromInt(n / 4)) * 18e-6);
+    const scan_ns: f64 = 18.0 * 16.0 / @as(f64, @floatFromInt(@max(threads, 1)));
+    return keys * pick + cpu * (0.34 + @as(f64, @floatFromInt(n / 4)) * scan_ns * 1e-6);
 }
 
 /// Tests: keys-only layers at any length (short contexts would not pay for the pick).
 pub var prefer_keys = false;
+
+/// Pool threads scoring CPU layers (attn_dev sets it from the pool; 16: the measured box).
+pub var threads: usize = 16;
 
 /// The mirror for n + more tokens in budget bytes: all layers with room to grow (room), then
 /// with what room the budget leaves (at least min_room), then the first few layers (0: none).
@@ -160,6 +165,22 @@ test "planKeys: keys for all layers when the scan costs more than a pick; f32 un
     try std.testing.expectEqual(plan(s, 10, 48 << 10, 1, 12 << 10, 1024, b48), planKeys(s, 10, 48 << 10, 1, 12 << 10, 1024, b48));
     // nothing fits
     try std.testing.expectEqual(@as(usize, 0), planKeys(s, 10, n, 1, n / 4, 1024, 1 << 20).keys);
+}
+
+test "planKeys prices the scan by pool threads: 4 threads mirror keys at 48K, 16 do not" {
+    const s = real;
+    const b48: usize = 850 << 20;
+    const t16 = threads;
+    defer threads = t16;
+    threads = 16; // the box the 18 ns/group was measured on
+    var p = planKeys(s, 10, 48 << 10, 1, 12 << 10, 1024, b48);
+    try std.testing.expectEqual(@as(usize, 0), p.keys);
+    try std.testing.expectEqual(@as(usize, 8), p.layers);
+    threads = 4; // scan priced 4x: keys for the 2 layers left on the CPU win
+    p = planKeys(s, 10, 48 << 10, 1, 12 << 10, 1024, b48);
+    try std.testing.expectEqual(@as(usize, 2), p.keys);
+    try std.testing.expectEqual(@as(usize, 8), p.layers);
+    try std.testing.expect(keysBytes(s, p.layers + p.keys, p.cap) + p.layers * 2 * p.cap * s.kvRow() <= b48);
 }
 
 test "max context the mirror fits, 10 attention layers, trunk loaded" {

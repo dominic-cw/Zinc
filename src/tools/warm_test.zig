@@ -474,3 +474,88 @@ test "warm: pool evicts the least-recently-used shell when full" {
     try t.expect(!has_c1);
     try t.expect(has_c5);
 }
+
+fn collectEmit(ctx: *anyopaque, bytes: []const u8) void {
+    const c: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx));
+    c.appendSlice(std.heap.c_allocator, bytes) catch {};
+}
+
+/// Emitted bytes another thread polls while the pool appends: under a lock
+/// (an unlocked read races the append's realloc).
+const Got = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    buf: std.ArrayList(u8) = .empty,
+    fn put(ctx: *anyopaque, bytes: []const u8) void {
+        const g: *Got = @ptrCast(@alignCast(ctx));
+        while (!g.lock.tryLock()) std.atomic.spinLoopHint();
+        defer g.lock.unlock();
+        g.buf.appendSlice(std.heap.c_allocator, bytes) catch {};
+    }
+    fn seen(g: *Got, needle: []const u8) bool {
+        while (!g.lock.tryLock()) std.atomic.spinLoopHint();
+        defer g.lock.unlock();
+        return has(g.buf.items, needle);
+    }
+};
+
+test "warm stream: two bursts, marker never fed, past-cap output not fed" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    // bursts with a pause: the first burst must arrive while the call still runs
+    {
+        var got: Got = .{};
+        defer got.buf.deinit(std.heap.c_allocator);
+        const Run = struct {
+            pool: *warm.Pool,
+            work: []const u8,
+            got: *Got,
+            res: ?warm.Result = null,
+            err: ?anyerror = null,
+            done: std.atomic.Value(bool) = .init(false),
+            fn go(r: *@This()) void {
+                r.res = r.pool.runEmit(t.allocator, "c1", r.work, .bash, "printf 'burst-one\\n'; sleep 0.8; printf 'burst-two\\n'", .{}, .{ .ctx = r.got, .f = Got.put }, 32 << 10) catch |e| {
+                    r.err = e;
+                    r.done.store(true, .release);
+                    return;
+                };
+                r.done.store(true, .release);
+            }
+        };
+        var run: Run = .{ .pool = &pool, .work = w.path, .got = &got };
+        const th = try std.Thread.spawn(.{}, Run.go, .{&run});
+        var saw_first_early = false;
+        var spins: usize = 0;
+        while (!run.done.load(.acquire) and spins < 500) : (spins += 1) {
+            if (got.seen("burst-one")) {
+                saw_first_early = true;
+                break;
+            }
+            std.Io.sleep(t.io, .fromMilliseconds(10), .awake) catch {};
+        }
+        th.join();
+        if (run.err) |e| return e;
+        var r = run.res.?;
+        defer r.deinit(t.allocator);
+        try t.expect(saw_first_early); // streamed live, not dumped at the end
+        try t.expectEqual(@as(i32, 0), r.exit_code);
+        try t.expectEqualStrings("burst-one\nburst-two\n", r.stdout);
+        try t.expectEqualStrings("burst-one\nburst-two\n", got.buf.items); // joined: no writer left
+    }
+    // past the cap: fed text stops at the cap (and never shows the marker)
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        const cap: usize = 4096;
+        const L: warm.Limits = .{ .output_bytes = 64 << 10, .wall_ms = 15000 };
+        var r = try pool.runEmit(t.allocator, "c1", w.path, .bash, "head -c 200000 /dev/zero | tr '\\0' 'x'; echo; echo done", L, .{ .ctx = &got, .f = collectEmit }, cap);
+        defer r.deinit(t.allocator);
+        try t.expectEqual(@as(i32, 0), r.exit_code);
+        try t.expect(r.stdout.len == 64 << 10);
+        try t.expectEqual(cap, got.items.len);
+        try t.expectEqualSlices(u8, r.stdout[0..cap], got.items);
+        try t.expect(!has(got.items, "done"));
+    }
+}

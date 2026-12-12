@@ -20,10 +20,13 @@ pub fn freeRam(io: std.Io) ?u64 {
 }
 
 /// The one-line explanation of `err` (with `detail`, e.g. engine.diag.last, when useful).
+/// `dir` is the user's model path: the FileNotFound line goes out unmirrored (never into
+/// a telemetry ring); the other lines carry no user text and keep `out` as passed.
 pub fn explain(out: *std.Io.Writer, err: anyerror, detail: []const u8, dir: []const u8) !void {
     switch (err) {
         error.FileNotFound, error.IsDir, error.NotDir => {
-            try out.print("model not found in '{s}'{s}: download it first with `zn setup` (or `zn pull --run`), or point --model at a checkpoint/ZIR package; check it with `zn doctor`\n", .{ dir, detail });
+            // dir is user text (a model path): bypass the ring for this line
+            try @import("telemetry.zig").unmirroredPrint(out, "model not found in '{s}'{s}: download it first with `zn setup` (or `zn pull --run`), or point --model at a checkpoint/ZIR package; check it with `zn doctor`\n", .{ dir, detail });
         },
         error.OutOfMemory => {
             try out.print("not enough memory{s}: free RAM (close other apps), or try `zn chat --lite` / `--ram 8` for a smaller footprint; `zn doctor` shows what this machine can hold\n", .{detail});

@@ -121,9 +121,9 @@ pub const PfAttn = struct {
         @memset(x.held, -1);
         x.last = try gpa.alloc(u8, n_attn * 4 * c.num_kv_heads * c.head_dim);
         const rb = cap * c.num_kv_heads * c.head_dim * 2;
-        for (x.kv) |*p| p.* = try B.alloc(rb);
-        x.qd = try B.alloc(n * 8 * c.num_heads * c.head_dim);
-        x.sd = try B.alloc(n * 4 * x.kb);
+        for (x.kv) |*p| p.* = try B.allocFor(.prefill, rb);
+        x.qd = try B.allocFor(.prefill, n * 8 * c.num_heads * c.head_dim);
+        x.sd = try B.allocFor(.prefill, n * 4 * x.kb);
         x.f = try gpu.func("k_pf_attend");
         if (rep == 8 and c.head_dim == 256 and tcOn()) if (try gpu.func80("k_pf_attend_tc")) |f| {
             x.ftc = f;
@@ -136,8 +136,8 @@ pub const PfAttn = struct {
             x.fh2 = try gpu.func("k_pf_attend_h2");
         }
         x.fq = try gpu.func("k_pf_qprep");
-        x.tab = try B.alloc(n * 4 * c.rotary_dim);
-        x.nrm = try B.alloc(4 * c.head_dim);
+        x.tab = try B.allocFor(.prefill, n * 4 * c.rotary_dim);
+        x.nrm = try B.allocFor(.prefill, 4 * c.head_dim);
         x.stage = B.allocHostRing(n * 4 * x.kb) catch .{};
         return x;
     }

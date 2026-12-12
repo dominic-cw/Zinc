@@ -36,12 +36,24 @@ majority of routed uses.
 free RAM at load, so a 16 GB box with the desktop already holding its share plans the
 tier the free-RAM path would. On the real model's sizes, 13 GiB free (16 GB total
 less ~3 GiB of OS/desktop): 7.76 GiB resident (60% of experts), as `xtier_plan` has
-long planned; `--ram 16` gives 11.76 GiB. `xtier.zig`'s driver (2 s rounds, at most
-256 MB moved a round, counts halved each round) promotes experts that start being
-used and demotes ones that cool off. New: **hysteresis** (`Tiers.hyst`, default 0.5,
-`ZINC_XTIER_HYST` to tune or disable) — a resident expert stays while its decayed
-count is at least half the cutoff count, so a fluid conversation does not swap two
-near-equal experts every round (each swap is a full copy in, a remap out).
+long planned; `--ram 16` gives 11.76 GiB. `xtier.zig`'s driver (2 s rounds) copies
+routed experts in, hottest first, while the budget has room: 256 MB a round, up to
+1 GiB while far from full but never more than 500 ms of copying a round. It drops
+nothing under budget and never copies an expert that was not routed. Scores decay by
+routed uses (half-life 4 uses an expert), not by time, and serve seeds them from the
+last session's saved counts (`xfreq`). When full, a resident expert is **swapped**
+out only for one that beats it by the **hysteresis** (`Tiers.hyst`, default 0.5,
+`ZINC_XTIER_HYST` to tune, 0 for a lead of one use): it stays while its score is at
+least half the candidate's, so a fluid conversation does not swap two near-equal
+experts every round (each swap is a full copy in, a remap out). The rewrite (12-11)
+replaced a round that dropped under budget and filled ties in file order: in replay,
+SSD expert reads a token at steady state fell from 13.7 / 23.2 to 4.8 / 8.8.
+
+Copies stop short of `vm.max_map_count` (each copied expert can add 8 mappings;
+Debian's default 65530 holds about 6,100), counted from `/proc/self/maps`, with one
+line naming the sysctl; at the limit the tier still swaps. The experts' file views
+use the kernel's read-around; `ZINC_EXPERTS_RANDOM=1` advises them `MADV_RANDOM`
+instead (8x slower per cold expert in a probe; for A/B runs only).
 
 ## 3. SSD tier and the layer-ahead prefetch
 

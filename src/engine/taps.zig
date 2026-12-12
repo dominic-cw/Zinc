@@ -81,23 +81,35 @@ pub const Taps = struct {
     pub fn ensureDev(t: *Taps, gpu: anytype, n: usize, hc: usize) !void {
         try t.ensure(n);
         if (t.dev_cap >= n) return;
-        if (t.dev != 0) gpu.freeDev(t.dev);
-        if (t.ones != 0) gpu.freeDev(t.ones);
-        t.dev = 0;
-        t.ones = 0;
-        t.dev_cap = 0;
-        t.gpa.free(t.stage);
-        t.stage = &.{};
         const H = t.hidden;
-        t.dev = try gpu.allocF32(t.layers.len * n * H);
+        const dev = gpu.allocFor(.scratch, t.layers.len * n * H) catch |e| {
+            hal.noteGrowFail("taps.ensureDev", t.layers.len * n * H * 4);
+            if (t.dev != 0) gpu.freeDev(t.dev);
+            if (t.ones != 0) gpu.freeDev(t.ones);
+            t.dev = 0;
+            t.ones = 0;
+            t.dev_cap = 0;
+            return e;
+        };
+        errdefer gpu.freeDev(dev);
+        var ones: Ptr = 0;
         if (t.mean) {
-            t.ones = try gpu.allocF32(n * hc * H);
+            ones = gpu.allocFor(.scratch, n * hc * H) catch |e| {
+                hal.noteGrowFail("taps.ensureDev", n * hc * H * 4);
+                return e;
+            };
             const big = try t.gpa.alloc(f32, n * hc * H);
             defer t.gpa.free(big);
             @memset(big, 1e4);
-            try gpu.put(t.ones, big);
+            try gpu.put(ones, big);
         }
-        t.stage = try t.gpa.alloc(f32, t.layers.len * n * H);
+        const stg = try t.gpa.alloc(f32, t.layers.len * n * H);
+        if (t.dev != 0) gpu.freeDev(t.dev);
+        if (t.ones != 0) gpu.freeDev(t.ones);
+        t.gpa.free(t.stage);
+        t.dev = dev;
+        t.ones = ones;
+        t.stage = stg;
         t.dev_cap = n;
     }
 

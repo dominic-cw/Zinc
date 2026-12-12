@@ -4,6 +4,7 @@
 // --think-ms N slows the thinking (40); --think-art puts code fences and block art in it.
 // --legacy answers only /v1 (an old zn); --key wants a Bearer key; --setup shows the wizard;
 // --rich seeds rich answers (mock/rich.ts), which a turn with settings.rich also gets.
+// --setup-ok: package downloaded; --setup-none: no package offered (the raw fallback).
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { HOSTILE, RICH } from './rich.ts';
@@ -13,6 +14,8 @@ const opt = (n: string) => (argv.includes(n) ? (argv[argv.indexOf(n) + 1] ?? '')
 const PORT = Number(opt('--port') ?? 9932);
 const LEGACY = argv.includes('--legacy');
 const SETUP = argv.includes('--setup');
+const SETUP_OK = argv.includes('--setup-ok');
+const SETUP_NONE = argv.includes('--setup-none');
 const KEY = opt('--key');
 const THINK_MS = Number(opt('--think-ms') ?? 40);
 const THINK = argv.includes('--think-art')
@@ -178,9 +181,13 @@ async function api(req: Request, url: URL): Promise<Response | null> {
 	if (p === '/zinc/mock/reset') return (convs.clear(), always.clear(), seed(), J({ ok: true }));
 	if (p === '/health') return J({ status: 'ok', model_loaded: true });
 	if (p === '/props') return J({ model_path: 'raw', n_ctx: 262144 });
+	if (p === '/zinc/setup/status' && SETUP && SETUP_OK)
+		return J({ set_up: true, serving: false, can_set_up: true, data_dir: '/home/me/.zinc', package: { ok: true, offered: null }, checkpoint: { ok: false, missing_shards: 12 }, experts: false, mtp: false, contexts: [{ tokens: 65536, gib: 6.2 }, { tokens: 262144, gib: 24.8 }], recommended_ctx: 65536, job: { running: false, done: false, step: null, line: '', percent: null, error: null } });
+	if (p === '/zinc/setup/status' && SETUP && SETUP_NONE)
+		return J({ set_up: false, serving: false, can_set_up: true, data_dir: '/home/me/.zinc', package: { ok: false, offered: null }, checkpoint: { ok: false, missing_shards: 12 }, experts: false, mtp: false, contexts: [{ tokens: 65536, gib: 6.2 }, { tokens: 262144, gib: 24.8 }], recommended_ctx: 65536, job: { running: false, done: false, step: null, line: '', percent: null, error: null } });
 	if (p === '/zinc/setup/status' && SETUP)
-		return J({ set_up: false, serving: false, can_set_up: true, data_dir: '/home/me/.zinc', checkpoint: { ok: false, missing_shards: 12 }, experts: false, mtp: false, contexts: [{ tokens: 65536, gib: 6.2 }, { tokens: 262144, gib: 24.8 }], recommended_ctx: 65536, job: { running: false, done: false, step: null, line: '', percent: null, error: null } });
-	if (p === '/zinc/setup/status') return J({ set_up: true, serving: true, can_set_up: false, data_dir: null, checkpoint: { ok: true, missing_shards: 0 }, experts: true, mtp: true, contexts: [], recommended_ctx: 0, job: { running: false, done: false, step: null, line: '', percent: null, error: null } });
+		return J({ set_up: false, serving: false, can_set_up: true, data_dir: '/home/me/.zinc', package: { ok: false, offered: { name: 'lite', bytes: 30836023716, gib: 28.7, repo: 'Zinc-Inference-Runtime/Zinc-Qwen4-35B-A3B' } }, checkpoint: { ok: false, missing_shards: 12 }, experts: false, mtp: false, contexts: [{ tokens: 65536, gib: 6.2 }, { tokens: 262144, gib: 24.8 }], recommended_ctx: 65536, job: { running: false, done: false, step: null, line: '', percent: null, error: null } });
+	if (p === '/zinc/setup/status') return J({ set_up: true, serving: true, can_set_up: false, data_dir: null, package: { ok: true, offered: null }, checkpoint: { ok: true, missing_shards: 0 }, experts: true, mtp: true, contexts: [], recommended_ctx: 0, job: { running: false, done: false, step: null, line: '', percent: null, error: null } });
 	if (p === '/zinc/stats')
 		return J({ cpu: { cores: 16, utilization: 0.31, per_core: Array.from({ length: 16 }, () => Math.random()) }, memory: { total: 64 * 2 ** 30, used: 41 * 2 ** 30, available: 23 * 2 ** 30, swap_total: 0, swap_used: 0, process_rss: 38 * 2 ** 30 }, gpu: { vram_total: 16 * 2 ** 30, vram_used: 14 * 2 ** 30, utilization: 0.8, temperature_c: 61, power_w: 220, power_limit_w: 285 }, engine: { model: 'raw', loaded: true, generating: false, context: { used: 5120, limit: 262144 }, experts: 'locked', expert_cache: { hits: 900, lookups: 1000, fills: 100, hit_rate: 0.9 }, last: { prompt_tokens: 42, cached_tokens: 0, prefill_tok_s: 512.3, decode_tokens: 160, decode_tok_s: 28.4 } } });
 	if (p === '/v1/chat/completions' && m === 'POST') {

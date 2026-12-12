@@ -1,7 +1,9 @@
-//! Zinc's harness repetition guard (token level): a reply is looping when some
-//! n-gram span repeats 3+ times, or the same paragraph is restated 3+ times.
-//! Wired into Session, chat and the HTTP layer so a looping reply stops cleanly.
+//! Zinc's repetition guard (token level): a reply is looping when some n-gram span
+//! repeats 3+ times, or the same paragraph is restated 3+ times. Wired into Session,
+//! chat and the HTTP layer (harness and /v1 turns) so a looping reply stops cleanly.
+//! A tool call's body is not watched (Skip), nor is a grammar-constrained reply (Session).
 const std = @import("std");
+const bpe = @import("bpe.zig");
 
 pub const max_span = 128;
 
@@ -11,11 +13,23 @@ pub const loop_note = "\n\n[Stopped: the reply was repeating itself.]";
 /// Note appended once when the agent loop stops a doom-looping turn.
 pub const doom_note = "\n\n[Stopped: the same tool call kept failing in a loop. Try a different approach.]";
 
+/// A span the guard does not watch, its open token to its close: a tool call's body
+/// (arrays of like objects, repeated edits) is repetitive by nature, and must stay whole.
+pub const Skip = struct { open: u32, close: u32 };
+
+/// `<tool_call>` .. `</tool_call>` in `tok`, when it has both as tokens.
+pub fn toolSpan(tok: *const bpe.Tokenizer) ?Skip {
+    return .{ .open = tok.special_to_id.get("<tool_call>") orelse return null, .close = tok.special_to_id.get("</tool_call>") orelse return null };
+}
+
 pub const Guard = struct {
     /// n-gram length watched for a loop (windows of this many tokens).
     n: usize = 16,
     span: std.ArrayList(u32) = .empty,
     grams: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Not watched: from `skip.open` through `skip.close`.
+    skip: ?Skip = null,
+    inside: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, n: usize) !Guard {
         var g: Guard = .{ .n = if (n == 0) 16 else n };
@@ -30,6 +44,12 @@ pub const Guard = struct {
 
     /// Feed one generated token; true when a span of n tokens has now repeated 3+ times.
     pub fn feed(g: *Guard, alloc: std.mem.Allocator, id: u32) !bool {
+        if (g.skip) |s| {
+            if (g.inside or id == s.open) {
+                g.inside = id != s.close;
+                return false;
+            }
+        }
         if (g.span.items.len >= max_span) g.span.replaceRangeAssumeCapacity(0, 1, &.{});
         try g.span.append(alloc, id);
         if (g.span.items.len < g.n) return false;
@@ -124,4 +144,33 @@ test "a paragraph restated three times is caught; distinct text is not" {
     defer std.testing.allocator.free(text);
     try std.testing.expect(restatedParagraph(text));
     try std.testing.expect(!restatedParagraph("one distinct paragraph of some length here.\n\nanother distinct paragraph follows it.\n"));
+}
+
+test "a tool call's body is not watched; the text after it is" {
+    const a = std.testing.allocator;
+    const open = 900;
+    const close = 901;
+    var obj: [24]u32 = undefined; // one 24-token object, repeated six times
+    for (&obj, 0..) |*t, i| t.* = @intCast(i + 10);
+    var g = try Guard.init(a, 0);
+    defer g.deinit(a);
+    g.skip = .{ .open = open, .close = close };
+    try std.testing.expect(!try g.feed(a, open));
+    for (0..6) |_| for (obj) |t| try std.testing.expect(!try g.feed(a, t));
+    try std.testing.expect(!try g.feed(a, close));
+    try std.testing.expect(!g.inside);
+    // the same six objects as plain text trip it
+    var hit = false;
+    for (0..6) |_| for (obj) |t| {
+        hit = hit or try g.feed(a, t);
+    };
+    try std.testing.expect(hit);
+    // a guard with no span to skip trips inside a tool call too
+    var plain = try Guard.init(a, 0);
+    defer plain.deinit(a);
+    hit = false;
+    for (0..6) |_| for (obj) |t| {
+        hit = hit or try plain.feed(a, t);
+    };
+    try std.testing.expect(hit);
 }

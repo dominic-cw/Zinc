@@ -100,6 +100,22 @@ pub const BatchDev = struct {
         b.* = undefined;
     }
 
+    /// st's VRAM GDN state back on the host (its slot stays): so a host snapshot
+    /// taken now is the state the round started from, and a host replay after a
+    /// GPU failure starts from the right recurrent state.
+    pub fn landGdn(b: *BatchDev, st: *State) !void {
+        const s = b.find(st) orelse return;
+        try b.d.plePull(st);
+        switch (s.where) {
+            .host => {},
+            .slot => for (st.layers, s.gdn) |*ls, g| if (g) |x| {
+                try b.d.gpu.get(ls.gdn.?.s, x.s);
+                try b.d.gpu.get(ls.gdn.?.hist, x.hist);
+            },
+            .resident => try b.d.pull(st),
+        }
+    }
+
     fn freeSlot(b: *BatchDev, s: *Slot) void {
         for (s.gdn) |g| if (g) |x| {
             b.d.gpu.freeDev(x.s);
@@ -164,10 +180,66 @@ pub const BatchDev = struct {
         return if (b.find(st)) |s| s.where else .host;
     }
 
-    /// Whether st has a VRAM slot (it may sit in Dev's buffers now): it can join rounds.
+    /// Whether st has a VRAM slot holding its state (it may sit in Dev's buffers now):
+    /// it can join device rounds. A slot whose uploads failed sits at .host: no.
     pub fn slotted(b: *BatchDev, st: *const State) bool {
         const s = b.find(st) orelse return false;
-        return s.gdn.len > 0;
+        return s.gdn.len > 0 and s.where != .host;
+    }
+
+    /// The GPU failed: free every slot's device state without touching the dead
+    /// context, clear the round buffers, and mark all streams host-resident.
+    /// States rewind from their snapshots (their VRAM GDN copies are gone with it).
+    pub fn retireAll(b: *BatchDev) void {
+        b.d.retire();
+        for (b.slots.items) |s| {
+            for (s.gdn) |g| if (g) |x| {
+                b.d.gpu.freeDev(x.s);
+                b.d.gpu.freeDev(x.hist);
+            };
+            b.gpa.free(s.gdn);
+            s.gdn = &.{};
+            b.freeSaves(s);
+            if (s.ad) |a| {
+                a.dropMirror();
+                a.deinit();
+                s.ad = null;
+            }
+            s.where = .host;
+            s.ga = null;
+            s.len = 0;
+        }
+        b.resident = null;
+        b.freeBufs();
+        b.pp.deinit(b.d.gpu);
+        b.pp = .{};
+        std.debug.print("zn: GPU retired: decode continues on the host\n", .{});
+    }
+
+    /// VRAM the mirror planning must leave for one stream's slot, round buffers and
+    /// saves (before they are made): GDN state+history a layer, save copies, and a
+    /// share of the round buffers. Bytes, counted against free VRAM at planning time.
+    pub fn planBytes(b: *const BatchDev, m: *const Model, rows: usize) u64 {
+        const c = &m.cfg;
+        var gdn: u64 = 0;
+        for (b.d.gdn) |g| gdn += if (g != null) (b.slen + b.hlen) * 4 else 0;
+        const pw = projWidth(c);
+        const vd = c.num_v_heads * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        var bufs: u64 = 0;
+        for (prefill_dev_alloc_bytes(c)) |sz| bufs += 4 * sz;
+        bufs += rows * (pw + c.vocab_size + c.hidden_size) * 4;
+        var gl: u64 = 0;
+        for (m.layers) |l| if (l.gdn != null) {
+            gl += rows * (cd + vd + 2 * c.num_v_heads) * 4;
+        };
+        return gdn * 2 + bufs + gl + (256 << 20);
+    }
+
+    fn prefill_dev_alloc_bytes(c: anytype) [24]u64 {
+        var out: [24]u64 = undefined;
+        for (@import("prefill_dev.zig").Bufs.allocSizes(c), 0..) |sz, i| out[i] = sz;
+        return out;
     }
 
     /// st starts decoding: its host GDN state goes to a VRAM slot, or stays on the host
@@ -227,8 +299,8 @@ pub const BatchDev = struct {
         }
         for (b.d.gdn, gdn) |g, *x| if (g) |shared| {
             var mine = shared;
-            mine.s = try gpu.allocF32(b.slen);
-            mine.hist = gpu.allocF32(b.hlen) catch |e| {
+            mine.s = try gpu.allocFor(.streams, b.slen);
+            mine.hist = gpu.allocFor(.streams, b.hlen) catch |e| {
                 gpu.freeDev(mine.s);
                 return e;
             };
@@ -396,41 +468,95 @@ pub const BatchDev = struct {
         if (!b.room(need)) return error.OutOfMemory;
         try b.d.gpu.segEnd(); // allocations sync the stream
         for (s.gsave) |*g| if (g.*) |*x| if (x.s == 0) {
-            const p = try b.d.gpu.allocF32(b.slen + b.hlen);
+            const p = try b.d.gpu.allocFor(.streams, b.slen + b.hlen);
             x.s = p;
             x.hist = Dev.off(p, b.slen);
         };
     }
 
-    /// Round buffers for n rows.
+    /// Round buffers for n rows. Before growing them, give the expert cache and
+    /// mirrors back what the new buffers need (shrink before, never after): the
+    /// oom_hook's job, done here at plan time so the round does not fail halfway.
     pub fn ensure(b: *BatchDev, m: *const Model, n: usize) !void {
         const c = &m.cfg;
-        try b.d.pf.ensure(b.d, c, n);
+        if (n > b.cap) {
+            const need = b.planBytes(m, n);
+            const free = b.d.gpu.freeVram();
+            if (need > free) {
+                if (hal.oom_hook) |h| _ = h(@intCast(need - free));
+            }
+        }
+        b.d.pf.ensure(b.d, c, n) catch |e| {
+            hal.noteGrowFail("batch_dev.ensure", @intCast(b.planBytes(m, n)));
+            return e;
+        };
         if (n <= b.cap) return;
-        b.freeBufs();
-        errdefer b.freeBufs();
+        // alloc-before-free needs the owned list's pointers to stay untouched while
+        // the new set is made, so the alloc helper took a list to append into.
+        var owned: std.ArrayList(Ptr) = .empty;
+        errdefer {
+            for (owned.items) |p| b.d.gpu.freeDev(p);
+            owned.deinit(b.gpa);
+        }
+        const GpuT = @TypeOf(b.d.gpu);
+        const allocInto = struct {
+            fn f(gpa: std.mem.Allocator, gpu: GpuT, list: *std.ArrayList(Ptr), n2: usize) !Ptr {
+                try list.ensureUnusedCapacity(gpa, 1);
+                const p = try gpu.allocFor(.streams, n2);
+                list.appendAssumeCapacity(p);
+                return p;
+            }
+        }.f;
         const pw = projWidth(c);
         const vd = c.num_v_heads * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
         const nv = c.num_v_heads;
-        b.sc = try batch.Scratch.init(b.gpa, m, n);
-        b.proj = try b.alloc(n * pw);
-        b.logits = try b.alloc(n * c.vocab_size);
-        b.xrow = try b.alloc(c.hidden_size);
-        b.hproj = try b.gpa.alloc(f32, n * pw);
-        b.gproj = try b.gpa.alloc(?Proj, m.layers.len);
-        for (m.layers, b.gproj) |l, *g| {
+        const sc = try batch.Scratch.init(b.gpa, m, n);
+        var proj: Ptr = 0;
+        var logits: Ptr = 0;
+        var xrow: Ptr = 0;
+        var gproj: []?Proj = &[_]?Proj{};
+        var hp: []f32 = &.{};
+        proj = allocInto(b.gpa, b.d.gpu, &owned, n * pw) catch |e| {
+            hal.noteGrowFail("batch_dev.ensure", n * pw * 4);
+            return e;
+        };
+        logits = allocInto(b.gpa, b.d.gpu, &owned, n * c.vocab_size) catch |e| {
+            hal.noteGrowFail("batch_dev.ensure", n * c.vocab_size * 4);
+            return e;
+        };
+        xrow = allocInto(b.gpa, b.d.gpu, &owned, c.hidden_size) catch |e| {
+            hal.noteGrowFail("batch_dev.ensure", c.hidden_size * 4);
+            return e;
+        };
+        hp = try b.gpa.alloc(f32, n * pw);
+        errdefer b.gpa.free(hp);
+        gproj = try b.gpa.alloc(?Proj, m.layers.len);
+        errdefer b.gpa.free(gproj);
+        for (m.layers, gproj) |l, *g| {
             g.* = null;
             if (l.gdn == null) continue;
-            const p = try b.alloc(n * (cd + vd + 2 * nv));
+            const p = allocInto(b.gpa, b.d.gpu, &owned, n * (cd + vd + 2 * nv)) catch |e| {
+                hal.noteGrowFail("batch_dev.ensure", n * (cd + vd + 2 * nv) * 4);
+                return e;
+            };
             g.* = .{ .raw = p, .z = Dev.off(p, n * cd), .a = Dev.off(p, n * (cd + vd)), .b = Dev.off(p, n * (cd + vd + nv)) };
         }
+        b.freeBufs();
+        b.sc = sc;
+        b.proj = proj;
+        b.logits = logits;
+        b.xrow = xrow;
+        b.hproj = hp;
+        b.gproj = gproj;
+        b.owned.deinit(b.gpa);
+        b.owned = owned;
         b.cap = n;
     }
 
     fn alloc(b: *BatchDev, n: usize) !Ptr {
         try b.owned.ensureUnusedCapacity(b.gpa, 1);
-        const p = try b.d.gpu.allocF32(n);
+        const p = try b.d.gpu.allocFor(.streams, n);
         b.owned.appendAssumeCapacity(p);
         return p;
     }

@@ -151,7 +151,7 @@ pub const Slots = struct {
         const s = &self.sessions[i].?;
         const per_token = perConversation(self.model, 1) - perConversation(self.model, 0);
         const snap_state = if (s.snap == null) stateBytes(s) else 0;
-        self.enforce(i, (prompt.len - best_len) * per_token + snap_state);
+        self.enforce(i, (prompt.len - best_len) * per_token + snap_state, prompt.len);
         s.images = images;
         return i;
     }
@@ -221,7 +221,7 @@ pub const Slots = struct {
         // room for the prefill: KV of the tokens to feed, the snapshot's state copy if new
         const per_token = perConversation(self.model, 1) - perConversation(self.model, 0);
         const snap_state = if (s.snap == null) stateBytes(s) else 0;
-        self.enforce(i, (prompt.len - best_len) * per_token + snap_state);
+        self.enforce(i, (prompt.len - best_len) * per_token + snap_state, prompt.len);
         s.images = images;
         return i;
     }
@@ -238,7 +238,7 @@ pub const Slots = struct {
         self.take();
         self.busy[i] = false;
         self.lock.unlock();
-        self.enforce(i, 0);
+        self.enforce(i, 0, self.stats[i].tokens);
         if (self.hook) |h| h.leave(h.ctx);
     }
 
@@ -252,7 +252,7 @@ pub const Slots = struct {
         for (self.sessions, 0..) |s, i| {
             if (s != null and (mru == null or self.stats[i].used > self.stats[mru.?].used)) mru = i;
         }
-        self.enforce(self.active orelse mru orelse return, 0);
+        self.enforce(self.active orelse mru orelse return, 0, null); // a lowered budget: no exception
     }
 
     fn make(self: *Slots) !Session {
@@ -356,17 +356,40 @@ pub const Slots = struct {
     }
 
     /// Evict least recently used slots other than `keep` while they and `extra` bytes to
-    /// come are over budget.
-    fn enforce(self: *Slots, keep: usize, extra: usize) void {
+    /// come are over budget. One exception, for side requests (title, summary, classifier
+    /// between an agent's turns): while the serving slot is short, short idle slots go
+    /// first, and when the only idle slot left is one long conversation the newcomer's
+    /// small overage stands instead of evicting it. The budget is re-enforced on every
+    /// later release; a long newcomer, and a lowered budget, evict least recently used.
+    /// `keep_tokens`: the serving slot's whole history once this request is in (the
+    /// prompt at pick, the recorded history at release); null: no exception.
+    fn enforce(self: *Slots, keep: usize, extra: usize, keep_tokens: ?usize) void {
+        const side = if (keep_tokens) |kt| kt < side_keep_min_tokens else false;
         while (self.usedBytes() +| extra > self.budget) {
             var victim: ?usize = null;
+            var short: ?usize = null;
+            var idle: usize = 0;
             for (self.sessions, 0..) |s, i| {
                 if (s == null or i == keep or self.busy[i]) continue;
+                idle += 1;
                 if (victim == null or self.stats[i].used < self.stats[victim.?].used) victim = i;
+                if (self.stats[i].tokens < side_keep_min_tokens and (short == null or self.stats[i].used < self.stats[short.?].used)) short = i;
             }
-            self.evict(victim orelse return);
+            const v = victim orelse return;
+            if (side) {
+                if (short) |sv| {
+                    self.evict(sv);
+                    continue;
+                }
+                if (idle == 1) return; // only one long conversation left idle: it stays
+            }
+            self.evict(v);
         }
     }
+
+    /// Tokens at or above which a conversation counts as long (a side request's
+    /// whole prompt is far below this; a real conversation passes it quickly).
+    const side_keep_min_tokens: usize = 256;
 
     fn take(self: *Slots) void {
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();

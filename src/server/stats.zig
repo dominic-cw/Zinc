@@ -5,6 +5,7 @@ const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const nvml = @import("nvml.zig");
 const os = @import("../sys/os.zig");
+const ledger = @import("../mem/mem.zig");
 
 /// What the server knows (http.zig fills it in).
 pub const Engine = struct {
@@ -19,6 +20,12 @@ pub const Engine = struct {
     /// The last tool round's phases (ms) and the warm shells (tools/warm.zig).
     round: ?Round = null,
     warm_shells: ?@import("../tools/warm.zig").Stats = null,
+    /// The startup plan's figures, beside what the ledger's accounts hold (memory.ledger).
+    planned: ledger.Planned = .{},
+    /// The retired GPU's failure (@errorName); null: GPU ok or none.
+    gpu_error: ?[]const u8 = null,
+    /// GPU path state: none | ok | retired (derived from gpu_error when unset).
+    gpu_state: []const u8 = "none",
 };
 
 /// The last tool round: decode a call, execute it, prefill its result, next token.
@@ -173,6 +180,15 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
     const self = readFile("/proc/self/status", &sbuf);
 
     const vram = hal.Backend.memInfo();
+    var lrows: [ledger.max_rows]ledger.Row = undefined;
+    var lout: [ledger.max_rows]LedgerRow = undefined;
+    const pa = ledger.procAnon();
+    const tot: ledger.Totals = .{ .vram = if (vram) |v| .{ .total = v.total, .free = v.free } else null, .rss_anon = pa.rss_anon, .swap = pa.swap };
+    const rs = ledger.rows(&lrows, eng.planned, tot);
+    for (rs, lout[0..rs.len]) |r, *o| o.* = .{ .pool = @tagName(r.pool), .account = r.name, .held = r.held, .plan = r.plan, .note = if (r.note.len > 0) r.note else null };
+    var ltext: std.Io.Writer.Allocating = .init(alloc);
+    defer ltext.deinit();
+    try ledger.table(rs, tot, &ltext.writer);
     const g = nvml.read();
     const has_gpu = vram != null or g != null;
     const r: nvml.Reading = g orelse .{};
@@ -191,6 +207,7 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
             .swap_used = swap_total -| swap_free,
             .process_rss = os.macRss() orelse field(self, "VmRSS"),
             .process_swap = field(self, "VmSwap"),
+            .ledger = .{ .accounts = lout[0..rs.len], .table = ltext.written() },
         },
         .gpu = if (has_gpu) @as(?Gpu, .{
             .vram_total = if (vram) |v| v.total else null,
@@ -219,6 +236,9 @@ pub fn json(alloc: std.mem.Allocator, eng: Engine) ![]u8 {
                 .served_rate = if (c.uses > 0) @as(f64, @floatFromInt(c.served)) / @as(f64, @floatFromInt(c.uses)) else null,
             }) else null,
             .vram_plan = eng.vram_plan,
+            .gpu = eng.gpu_state,
+            .gpu_error = eng.gpu_error,
+            .degraded = if (eng.gpu_error != null) @as(?bool, true) else null,
             .last = timing,
             .round = round,
             .warm_shells = eng.warm_shells,
@@ -236,6 +256,8 @@ const Gpu = struct {
     power_w: ?f32,
     power_limit_w: ?f32,
 };
+
+const LedgerRow = struct { pool: []const u8, account: []const u8, held: ?u64, plan: ?u64, note: ?[]const u8 };
 
 const CacheOut = struct { hits: u64, lookups: u64, fills: u64, hit_rate: ?f64, uses: u64, served: u64, served_rate: ?f64 };
 
@@ -269,6 +291,9 @@ test "stats JSON: cpu on the second call, last timings, nulls left out" {
     try std.testing.expect(o.get("cpu").?.object.get("cores").?.integer > 0);
     try std.testing.expect(o.get("memory").?.object.get("total").?.integer > 0);
     try std.testing.expect(o.get("memory").?.object.get("process_rss").?.integer > 0);
+    const led = o.get("memory").?.object.get("ledger").?.object;
+    try std.testing.expect(std.mem.startsWith(u8, led.get("table").?.string, "pool  account   held      plan      note\n"));
+    try std.testing.expectEqualStrings("trunk", led.get("accounts").?.array.items[1].object.get("account").?.string);
     const e = o.get("engine").?.object;
     try std.testing.expectEqual(@as(f64, 0.75), num(e.get("expert_cache").?.object.get("hit_rate").?));
     try std.testing.expectEqual(@as(f64, 2000), num(e.get("last").?.object.get("prefill_tok_s").?));

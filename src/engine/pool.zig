@@ -1,10 +1,53 @@
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const mat = @import("mat.zig");
+const os = @import("../sys/os.zig");
 
-/// Pause iterations a worker spins before sleeping (~0.5 ms): long enough to bridge a
-/// decode layer's GPU phase, so the next dispatch does not pay a futex wake.
-const spin_limit = 40000;
+/// Time a wait spins before sleeping (~0.5 ms): long enough to bridge a decode layer's
+/// GPU phase, so the next dispatch does not pay a futex wake. A time, not a pause count:
+/// PAUSE is ~140 cycles on Skylake/Kaby Lake but a few cycles elsewhere, so 40000 pauses
+/// was ~1.3 ms there and far less on a short-PAUSE core.
+pub const spin_budget_ns: u64 = 500 * std.time.ns_per_us;
+const spin_check_every: u64 = 128; // pauses between clock checks
+
+/// A spin wait against a monotonic clock, checked every `spin_check_every` pauses so
+/// the clock call stays rare. `expired` pauses; it returns true once the budget is spent.
+pub const Spin = struct {
+    t0: u64,
+    now_fn: *const fn () u64 = os.monoNs,
+    n: u64 = 0,
+    spent: bool = false,
+
+    pub fn init(now_fn: *const fn () u64) Spin {
+        return .{ .t0 = now_fn(), .now_fn = now_fn };
+    }
+
+    /// One pause; true (and latched) once the time budget is spent. Does not pause then.
+    pub fn expired(s: *Spin) bool {
+        if (s.spent) return true;
+        s.n += 1;
+        if (s.n % spin_check_every == 0 and s.now_fn() -| s.t0 >= spin_budget_ns) {
+            s.spent = true;
+            return true;
+        }
+        std.atomic.spinLoopHint();
+        return false;
+    }
+};
+
+/// Spin until `cond` holds: yield every 64 pauses (as ple_cache), and yield instead of
+/// spinning past the time budget, so a long wait is bounded and never burns a core.
+fn spinUntil(pool: *Pool, cond: *const fn (*anyopaque) bool, ctx: *anyopaque) void {
+    var s = Spin.init(os.monoNs);
+    var pauses: u64 = 0;
+    while (!cond(ctx)) {
+        pauses += 1;
+        if (pauses % 64 == 0) {
+            _ = pool.f2_gave_up.fetchAdd(1, .monotonic);
+            std.Thread.yield() catch {};
+        } else if (s.expired()) std.Thread.yield() catch {};
+    }
+}
 
 /// Task index of a job being set up: no index is below it, so nothing can be claimed.
 const closed: u64 = std.math.maxInt(u32);
@@ -36,6 +79,7 @@ pub const Pool = struct {
     func: *const fn (*anyopaque, usize) void = undefined,
     ctx: *anyopaque = undefined,
     stop: bool = false,
+    f2_gave_up: std.atomic.Value(u64) = .init(0), // runThen f2 spins that yielded (tests)
     bg: ?u32 = null, // epoch of a started job not waited for (start), its tasks
     bg_n: u32 = 0,
 
@@ -134,14 +178,12 @@ pub const Pool = struct {
     }
 
     fn wait(self: *Pool, n: u32) void {
-        var spins: u32 = 0;
+        var s = Spin.init(os.monoNs);
         while (true) {
             const d = self.done.load(.acquire);
             if (d == n) break;
-            if (spins < spin_limit) {
-                spins += 1;
-                std.atomic.spinLoopHint();
-            } else self.io.futexWaitUncancelable(u32, &self.done.raw, d);
+            if (!s.expired()) continue;
+            self.io.futexWaitUncancelable(u32, &self.done.raw, d);
         }
     }
 
@@ -163,12 +205,10 @@ pub const Pool = struct {
         if (core) |m| _ = topo.pin(m);
         var seen: u32 = 0;
         while (true) {
-            var spins: u32 = 0;
+            var s = Spin.init(os.monoNs);
             while (self.epoch.load(.acquire) == seen) {
-                if (spins < spin_limit) {
-                    spins += 1;
-                    std.atomic.spinLoopHint();
-                } else self.io.futexWaitUncancelable(u32, &self.epoch.raw, seen);
+                if (!s.expired()) continue;
+                self.io.futexWaitUncancelable(u32, &self.epoch.raw, seen);
             }
             seen = self.epoch.load(.acquire);
             if (self.stop) return;
@@ -180,6 +220,7 @@ pub const Pool = struct {
     /// tasks of group i / g (g of them) are done, so no barrier between the two.
     pub fn runThen(self: *Pool, n: usize, g: usize, ctx: *anyopaque, f: *const fn (*anyopaque, usize) void, f2: *const fn (*anyopaque, usize) void) void {
         const T = struct {
+            pool: *Pool,
             n: usize,
             g: usize,
             ctx: *anyopaque,
@@ -194,7 +235,15 @@ pub const Pool = struct {
                     return;
                 }
                 const i = t - j.n;
-                while (j.left[i / j.g].load(.acquire) != 0) std.atomic.spinLoopHint();
+                const C = struct {
+                    left: *std.atomic.Value(u32),
+                    fn holds(q: *anyopaque) bool {
+                        const c: *@This() = @ptrCast(@alignCast(q));
+                        return c.left.load(.acquire) == 0;
+                    }
+                };
+                var holds: C = .{ .left = &j.left[i / j.g] };
+                spinUntil(j.pool, C.holds, &holds);
                 j.f2(j.ctx, i);
             }
         };
@@ -202,7 +251,7 @@ pub const Pool = struct {
             self.run(n, ctx, f);
             return self.run(n, ctx, f2);
         }
-        var t: T = .{ .n = n, .g = g, .ctx = ctx, .f = f, .f2 = f2, .left = undefined };
+        var t: T = .{ .pool = self, .n = n, .g = g, .ctx = ctx, .f = f, .f2 = f2, .left = undefined };
         for (t.left[0 .. n / g]) |*l| l.* = .init(@intCast(g));
         self.run(2 * n, &t, T.work);
     }
@@ -334,6 +383,59 @@ test "every task of every job runs exactly once, whatever the task count" {
         for (job.hits[0..n]) |h| try std.testing.expectEqual(@as(u32, 1), h.load(.monotonic));
         for (job.hits[n..]) |h| try std.testing.expectEqual(@as(u32, 0), h.load(.monotonic));
     }
+}
+
+test "spin budget is a time, not a pause count (fake clock)" {
+    const Fake = struct {
+        var step: u64 = 0;
+        var now_ns: std.atomic.Value(u64) = .init(0);
+        fn now() u64 {
+            return now_ns.fetchAdd(step, .monotonic);
+        }
+    };
+    // step = fake ns between clock checks (128 pauses): ~46 ns/pause (Kaby Lake PAUSE
+    // ~140 cycles), ~3 ns (a short PAUSE), and a very short one. Expiry must land at
+    // ~0.5 ms of fake time in every case, at very different pause counts.
+    var counts: [3]u64 = undefined;
+    for ([_]u64{ 5888, 384, 64 }, 0..) |step, k| {
+        Fake.step = step;
+        Fake.now_ns.store(0, .monotonic);
+        var s: Spin = .{ .t0 = 0, .now_fn = Fake.now };
+        var pauses: u64 = 0;
+        while (!s.expired()) pauses += 1;
+        counts[k] = pauses;
+        const elapsed = Fake.now_ns.load(.monotonic);
+        try std.testing.expect(elapsed >= spin_budget_ns);
+        try std.testing.expect(elapsed < spin_budget_ns + 2 * step);
+        try std.testing.expect(pauses > 0);
+    }
+    try std.testing.expect(counts[0] < counts[1] and counts[1] < counts[2]);
+}
+
+test "runThen: f2 stops spinning past the time budget behind a slow f" {
+    const gpa = std.testing.allocator;
+    const pool = try Pool.create(gpa, std.testing.io, 3);
+    defer pool.destroy();
+    const J = struct {
+        io: std.Io,
+        ok: std.atomic.Value(u32) = .init(0),
+        fn f(p: *anyopaque, i: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            if (i == 0) std.Io.sleep(j.io, .fromMilliseconds(3), .awake) catch {};
+        }
+        fn f2(p: *anyopaque, _: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(p));
+            _ = j.ok.fetchAdd(1, .monotonic);
+        }
+    };
+    var j: J = .{ .io = std.testing.io };
+    const before = pool.f2_gave_up.load(.monotonic);
+    const t0 = os.monoNs();
+    pool.runThen(4, 2, &j, J.f, J.f2);
+    const elapsed = os.monoNs() - t0;
+    try std.testing.expectEqual(@as(u32, 4), j.ok.load(.monotonic));
+    try std.testing.expect(elapsed >= 3 * std.time.ns_per_ms);
+    try std.testing.expect(pool.f2_gave_up.load(.monotonic) > before);
 }
 
 test "a pinned pool runs every task (or runs unpinned where it cannot pin)" {

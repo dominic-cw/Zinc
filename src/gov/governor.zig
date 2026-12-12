@@ -40,6 +40,8 @@ pub const Options = struct {
     period_ms: u32 = 2000,
     /// Adaptive VRAM (engine/xadapt.zig), polled every vram_ms between the RAM ticks.
     vram_adapt: ?VramHook = null,
+    /// Trunk upload left on the CPU at start: retried on the VRAM tick, gate held.
+    trunk_retry: ?*const fn () bool = null,
     vram_ms: u32 = 250,
     /// Releases memory after idle_release_ms with no request, and on pause (idle.zig).
     idle: ?*Idle = null,
@@ -207,6 +209,7 @@ pub const Governor = struct {
             const fired = g.wait();
             if (g.stop.load(.acquire) or shutdown.requested()) break;
             const now = nowMs();
+            if (g.o.trunk_retry) |r| _ = g.trunkTick(r);
             if (g.o.vram_adapt) |h| g.vramTick(h, now);
             if (!fired and now -| last < g.o.period_ms) continue;
             last = now;
@@ -222,9 +225,17 @@ pub const Governor = struct {
         _ = h.apply(h.ctx);
     }
 
+    /// The trunk retry: only with the gate held (no request running); a request
+    /// blocks on the gate rather than stepping onto matrices mid-upload.
+    pub fn trunkTick(g: *Governor, r: *const fn () bool) bool {
+        if (!g.tryGate()) return false;
+        defer g.gate.store(0, .release);
+        return r();
+    }
+
     /// Sleep a period, or less if the PSI trigger fires; whether it fired.
     fn wait(g: *Governor) bool {
-        if (@import("builtin").os.tag == .windows) return @import("../sys/win_mem.zig").waitLow(if (g.o.vram_adapt != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms);
+        if (@import("builtin").os.tag == .windows) return @import("../sys/win_mem.zig").waitLow(if (g.o.vram_adapt != null or g.o.trunk_retry != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms);
         // -1 fds are skipped; a Ctrl+C wakes it through the self-pipe. Slice the
         // sleep (20 ms) so halt()/stop is seen promptly even before install() wrote
         // the pipe... (the pipe byte also wakes us, but only if fd() >= 0).
@@ -232,7 +243,7 @@ pub const Governor = struct {
             .{ .fd = g.psi_fd orelse -1, .events = libc.POLL.PRI, .revents = 0 },
             .{ .fd = shutdown.fd(), .events = libc.POLL.IN, .revents = 0 },
         };
-        const ms = if (g.o.vram_adapt != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms;
+        const ms = if (g.o.vram_adapt != null or g.o.trunk_retry != null) @min(g.o.period_ms, g.o.vram_ms) else g.o.period_ms;
         var left: i32 = @intCast(ms);
         while (left > 0) {
             const slice = @min(left, 20);

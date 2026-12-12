@@ -89,9 +89,11 @@ pub const Client = struct {
     }
 };
 
-/// Each client's reply from a fresh session of its own.
+/// Each client's reply from a fresh session of its own. After a GPU retirement
+/// the shared Gpu/Dev are dead: the reference runs on the host path (null, null).
 fn alone(gpa: std.mem.Allocator, rig: *Rig, c: *const Client) ![]u32 {
-    return aloneOn(gpa, &rig.model, rig.gpu, rig.dev, c);
+    const dead = @import("../gpu/hal.zig").ctxDead();
+    return aloneOn(gpa, &rig.model, if (dead) null else rig.gpu, if (dead) null else rig.dev, c);
 }
 
 pub fn aloneOn(gpa: std.mem.Allocator, m: *const engine.Model, gpu: ?*Gpu, dev: ?*devstep.Dev, c: *const Client) ![]u32 {
@@ -109,7 +111,7 @@ pub fn aloneOn(gpa: std.mem.Allocator, m: *const engine.Model, gpu: ?*Gpu, dev: 
 /// The clients at once: none starts before all are queued, admitted in order (the first
 /// prefills alone, so the next joins it: batches that do not hang on thread timing).
 pub fn runAll(s: *Scheduler, m: *const engine.Model, cs: []Client) !void {
-    var ts: [8]std.Thread = undefined;
+    var ts: [16]std.Thread = undefined;
     s.hold.store(true, .release);
     s.pause(); // waits out a tick already running
     s.unpause();
@@ -126,6 +128,531 @@ pub const long = blk: {
     for (&p, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
     break :blk p;
 };
+
+/// Admit one grow ticket on a held (no-tick) scheduler: begin() runs, its
+/// prompt is owned, and admission is signalled like pfTryBegin waits for.
+fn admitGrow(s: *Scheduler, prompt: []const u32) !*@import("lane.zig").Ticket {
+    const Ticket = @import("lane.zig").Ticket;
+    const t = try testing.allocator.create(Ticket);
+    errdefer testing.allocator.destroy(t);
+    const owned0 = try testing.allocator.dupe(u32, prompt);
+    errdefer testing.allocator.free(owned0);
+    t.* = .{ .prompt = owned0, .images = &.{}, .max_tokens = 0, .stop_id = null, .params = .{}, .prng = .init(0), .grow_mode = true };
+    try s.begin(t, try s.slots.pickIndex(prompt, &.{}));
+    testing.allocator.free(owned0); // begin() copied owned0 into t.owned
+    return t;
+}
+
+fn boundedWait(done: *std.atomic.Value(bool), timeout_ms: u64) bool {
+    var waited: u64 = 0;
+    while (!done.load(.acquire)) {
+        if (waited >= timeout_ms) return false;
+        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+        waited += 5;
+    }
+    return true;
+}
+
+test "grow park: reacquire before parkGrows cancels the park (no hang)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    s.hold.store(true, .release); // no scheduler thread: parkGrows never runs
+    try s.start();
+    defer s.hold.store(false, .release);
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t); // arms parked; the slot is NOT released yet
+    // reacquire now: the old code returned with want_back set and waited forever
+    const reacq: *std.atomic.Value(bool) = try gpa.create(std.atomic.Value(bool));
+    defer gpa.destroy(reacq);
+    reacq.store(false, .release);
+    var slot_taken = false; // readable only after reacq fires (thread join orders it)
+    const Th = struct {
+        fn go(s2: *Scheduler, t2: *@import("lane.zig").Ticket, done: *std.atomic.Value(bool), taken: *bool) void {
+            s2.reacquireGrow(t2) catch {};
+            taken.* = slots_busy(s2.slots);
+            done.store(true, .release);
+        }
+        fn slots_busy(sl: *Slots) bool {
+            for (sl.busy) |b| if (b) return true;
+            return false;
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Th.go, .{ s, t, reacq, &slot_taken });
+    try testing.expect(boundedWait(reacq, 5000));
+    th.join();
+    try testing.expect(slot_taken); // the park was cancelled, the slot never left
+    t.take();
+    const flags = .{ t.parked, t.want_back, t.slot_released };
+    t.lock.unlock();
+    try testing.expectEqual([3]bool{ false, false, false }, flags);
+    // hold stays set: ticks below are called directly, never racing the loop
+    _ = s.tick(); // parkGrows must skip the cancelled park (slot_released stays false)
+    t.take();
+    const still = .{ t.parked, t.slot_released };
+    t.lock.unlock();
+    try testing.expectEqual([2]bool{ false, false }, still);
+    // retire cleanly: cancel, then tick (directly, hold still set) to done
+    t.cancel.store(true, .release);
+    var spins: usize = 0;
+    while (spins < 20000) : (spins += 1) {
+        _ = s.tick();
+        t.take();
+        const d = t.done;
+        t.lock.unlock();
+        if (d) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    t.take();
+    const finished = t.done;
+    t.lock.unlock();
+    try testing.expect(finished);
+    gpa.destroy(t);
+    try testing.expect(!slots.busy[0]);
+}
+
+test "grow park: reacquire in the parkGrows gap sees the release, no strand" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    try s.start();
+    s.hold.store(true, .release); // ticks run directly, never racing the loop
+    defer s.hold.store(false, .release);
+    const t = try admitGrow(s, long[0..6]);
+    // park_hook parks parkGrows (a tick on its own thread) after the want
+    // check: deterministic, no sleeps decide the interleaving
+    const Gate = struct {
+        reached: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+        fn hook(ctx: *anyopaque) void {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            g.reached.store(true, .release);
+            while (!g.proceed.load(.acquire)) std.atomic.spinLoopHint();
+        }
+    };
+    var gate: Gate = .{};
+    s.park_hook = .{ .ctx = &gate, .f = Gate.hook };
+    s.releaseGrow(t);
+    const tick_th = try std.Thread.spawn(.{}, struct {
+        fn go(s2: *Scheduler) void {
+            _ = s2.tick();
+        }
+    }.go, .{s});
+    var spins: usize = 0;
+    while (!gate.reached.load(.acquire)) : (spins += 1) {
+        try testing.expect(spins < 20_000_000);
+        std.atomic.spinLoopHint();
+    }
+    const reacq_done = try gpa.create(std.atomic.Value(bool));
+    defer gpa.destroy(reacq_done);
+    reacq_done.store(false, .release);
+    var reacq_err: ?anyerror = null; // written before reacq_done, read after join
+    const reacq_th = try std.Thread.spawn(.{}, struct {
+        fn go(s2: *Scheduler, t2: *@import("lane.zig").Ticket, done: *std.atomic.Value(bool), err: *?anyerror) void {
+            if (s2.reacquireGrow(t2)) {} else |e| err.* = e;
+            done.store(true, .release);
+        }
+    }.go, .{ s, t, reacq_done, &reacq_err });
+    // reacquire must take slot_released (want_back = true) and wait: it must
+    // NOT return by cancelling the park. Give it a bounded chance to misbehave.
+    try testing.expect(!boundedWait(reacq_done, 50));
+    t.take();
+    const mid = .{ t.parked, t.want_back, t.slot_released };
+    t.lock.unlock();
+    try testing.expectEqual([3]bool{ true, true, true }, mid);
+    gate.proceed.store(true, .release);
+    s.park_hook = null;
+    tick_th.join();
+    var spins2: usize = 0;
+    while (spins2 < 20000) : (spins2 += 1) {
+        _ = s.tick();
+        if (reacq_done.load(.acquire)) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try testing.expect(boundedWait(reacq_done, 5000));
+    reacq_th.join();
+    try testing.expectEqual(@as(?anyerror, null), reacq_err);
+    t.take();
+    const back = .{ t.parked, t.want_back, t.slot_released, t.rd != null };
+    t.lock.unlock();
+    try testing.expectEqual([4]bool{ false, false, false, true }, back);
+    try testing.expect(slots.busy[0]);
+    t.cancel.store(true, .release);
+    var spins3: usize = 0;
+    while (spins3 < 20000) : (spins3 += 1) {
+        _ = s.tick();
+        t.take();
+        const d = t.done;
+        t.lock.unlock();
+        if (d) break;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    t.take();
+    const finished = t.done;
+    t.lock.unlock();
+    try testing.expect(finished);
+    gpa.destroy(t);
+    try testing.expect(!slots.busy[0]);
+}
+
+test "grow unpark: beginParked failure releases the picked slot (no leak)" {
+    const gpa = testing.allocator;
+    const kv_room = engine.kv_room;
+    const saved = .{ kv_room.avail, kv_room.margin, kv_room.nvfp4_after };
+    defer {
+        kv_room.avail = saved[0];
+        kv_room.margin = saved[1];
+        kv_room.nvfp4_after = saved[2];
+    }
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    // first admission fits; ss.room in beginParked then fails: room short.
+    // BF16 is refused, and total <= nvfp4_after so no NVFP4 rescue.
+    kv_room.avail = roomAvail;
+    kv_room.margin = 0;
+    kv_room.nvfp4_after = std.math.maxInt(usize);
+    room_fake = std.math.maxInt(u64);
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the only slot
+    t.take();
+    const parked = .{ t.parked, t.slot_released, t.rd == null };
+    t.lock.unlock();
+    try testing.expectEqual([3]bool{ true, true, true }, parked);
+    try testing.expect(!slots.busy[0]);
+    // reacquire asks back on its own thread; a tick (here) unparks it, its
+    // room fails, and reacquire returns that error
+    room_fake = 0;
+    const reacq_done = try gpa.create(std.atomic.Value(bool));
+    defer gpa.destroy(reacq_done);
+    reacq_done.store(false, .release);
+    var reacq_err: ?anyerror = null; // written before reacq_done, read after join
+    const reacq_th = try std.Thread.spawn(.{}, struct {
+        fn go(s2: *Scheduler, t2: *@import("lane.zig").Ticket, done: *std.atomic.Value(bool), err: *?anyerror) void {
+            if (s2.reacquireGrow(t2)) {} else |e| err.* = e;
+            done.store(true, .release);
+        }
+    }.go, .{ s, t, reacq_done, &reacq_err });
+    var ticks: usize = 0;
+    while (!reacq_done.load(.acquire) and ticks < 20000) : (ticks += 1) {
+        _ = s.tick(); // unparkGrows: pickIndex, beginParked fails, release + retire
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try testing.expect(boundedWait(reacq_done, 5000));
+    reacq_th.join();
+    try testing.expectEqual(@as(?anyerror, error.ContextTooLargeForMemory), reacq_err);
+    t.take();
+    const done1 = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(done1[0]);
+    try testing.expectEqual(@as(?anyerror, error.ContextTooLargeForMemory), done1[1]);
+    try testing.expect(!slots.busy[0]); // the leak: busy forever, later requests hang
+    gpa.destroy(t);
+    // a second request on the one slot must complete
+    room_fake = std.math.maxInt(u64);
+    var one = [_]Client{.{ .prompt = long[0..9], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try s.start();
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    for (slots.busy) |b| try testing.expect(!b);
+}
+
+test "grow park: a cancelled parked ticket finishes without touching the released slot (H2)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the only slot
+    t.take();
+    const parked = .{ t.parked, t.slot_released, t.rd == null };
+    t.lock.unlock();
+    try testing.expectEqual([3]bool{ true, true, true }, parked);
+    try testing.expect(!slots.busy[0]);
+    // another request takes the released slot and runs to completion
+    const slot = try slots.pickIndex(long[0..9], &.{});
+    try testing.expectEqual(@as(usize, 0), slot);
+    // cancel the parked ticket: tick finishes it. Before the fix finish()
+    // ran on the released slot (now the other request's): it appended the
+    // parked fed slice, retired the slot and released it under the owner.
+    t.cancel.store(true, .release);
+    _ = s.tick();
+    t.take();
+    const done1 = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(done1[0]);
+    try testing.expectEqual(@as(?anyerror, error.ClientDisconnected), done1[1]);
+    try testing.expect(slots.busy[0]); // still owned by the second request
+    gpa.destroy(t);
+    try testing.expectEqual(@as(usize, 0), slots.sessions[0].?.history.items.len);
+    slots.release(slot);
+    // the slot serves a fresh request correctly
+    const s2 = s;
+    try s2.start();
+    var one = [_]Client{.{ .prompt = long[0..9], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s2, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    for (slots.busy) |b| try testing.expect(!b);
+}
+
+test "grow park: a stop with a parked ticket whose tool still runs leaves the slot's new owner untouched (H2)" {
+    const shutdown = @import("../sys/shutdown.zig");
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    defer shutdown.reset();
+    const t = try admitGrow(s, long[0..6]);
+    _ = s.tick(); // prefill what arrived: fed > start, so a stray finish would append it
+    try testing.expect(t.fed > t.start);
+    s.releaseGrow(t); // the tool runs on (no want_back)
+    _ = s.tick(); // parkGrows keeps the fed prefix in the slot's history, releases it
+    try testing.expect(!slots.busy[0]);
+    const slot = try slots.pickIndex(long[0..9], &.{}); // another request owns it now
+    const hist = slots.sessions[slot].?.history.items.len;
+    shutdown.request();
+    _ = s.tick(); // a stop cancels every active ticket: the parked one only retires
+    t.take();
+    const after = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(after[0]);
+    try testing.expectEqual(@as(?anyerror, error.ClientDisconnected), after[1]);
+    try testing.expect(slots.busy[slot]); // still the owner's
+    try testing.expectEqual(hist, slots.sessions[slot].?.history.items.len); // no fed slice appended
+    gpa.destroy(t);
+    slots.release(slot);
+}
+
+test "grow unpark: a non-AllBusy pickIndex error ends the ticket, no spin (M1)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the only slot
+    t.take();
+    const parked = .{ t.parked, t.slot_released };
+    t.lock.unlock();
+    try testing.expectEqual([2]bool{ true, true }, parked);
+    // want back, with an empty prompt: pickIndex returns EmptyPrompt (not AllBusy)
+    t.take();
+    t.want_back = true;
+    // empty prompt: pickIndex returns EmptyPrompt (not AllBusy). The tick's
+    // retire frees owned/grow, so there is no restore to do afterwards.
+    t.prompt = &.{};
+    t.lock.unlock();
+    _ = s.tick();
+    // the tick above already ran unparkGrows: before the fix it looped back
+    // (i += 1) and the ticket stayed parked forever; after the fix it is done
+    t.take();
+    const after = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(after[0]);
+    try testing.expectEqual(@as(?anyerror, error.EmptyPrompt), after[1]);
+    try testing.expect(!slots.busy[0]);
+    gpa.destroy(t);
+    // a later request completes on the slot
+    try s.start();
+    var one = [_]Client{.{ .prompt = long[0..9], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    for (slots.busy) |b| try testing.expect(!b);
+}
+
+test "grow unpark: a cancelled ticket that asked back retires, never re-admitted onto a free slot" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the only slot
+    try testing.expect(!slots.busy[0]);
+    // another conversation runs on the free slot and stays cached there
+    try s.start();
+    var one = [_]Client{.{ .prompt = long[20..29], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    s.hold.store(true, .release); // ticks below are direct
+    defer s.hold.store(false, .release); // (before destroy: the loop retires leftovers)
+    s.pause(); // wait out a tick already running
+    s.unpause();
+    const kept = slots.sessions[0].?.history.items.len;
+    try testing.expect(kept > 0);
+    // cancelGrow on a truly parked ticket: want_back and cancel
+    t.take();
+    t.want_back = true;
+    t.lock.unlock();
+    t.cancel.store(true, .release);
+    _ = s.tick();
+    t.take();
+    const after = .{ t.done, t.err };
+    t.lock.unlock();
+    try testing.expect(after[0]);
+    try testing.expectEqual(@as(?anyerror, error.ClientDisconnected), after[1]);
+    try testing.expect(!slots.busy[0]);
+    // before: unparkGrows re-admitted it (reuse cut the cached history) to finish it
+    try testing.expectEqual(kept, slots.sessions[0].?.history.items.len);
+    gpa.destroy(t);
+}
+
+/// A drafter that only counts the prefixes it is told (spec.Drafter.prompt).
+const PromptProbe = struct {
+    calls: usize = 0,
+    last_len: usize = 0,
+    fn drafter(p: *PromptProbe) @import("../engine/spec.zig").Drafter {
+        return .{ .ctx = p, .propose = propose, .prompt = prompt };
+    }
+    fn propose(_: *anyopaque, _: []const u32, _: []u32) usize {
+        return 0;
+    }
+    fn prompt(ctx: *anyopaque, prefix: []const u32, _: bool) void {
+        const p: *PromptProbe = @ptrCast(@alignCast(ctx));
+        p.calls += 1;
+        p.last_len = prefix.len;
+    }
+};
+
+test "grow unpark: the slot's drafters see the reused prefix, as at admission" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var probe: PromptProbe = .{};
+    var set = rig.settings();
+    set.speculative = .{ .drafter = probe.drafter(), .max_draft = 3 };
+    var slots = try Slots.init(gpa, &rig.model, set, 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    try testing.expectEqual(@as(usize, 1), probe.calls); // begin told them
+    _ = s.tick(); // prefill what arrived
+    s.releaseGrow(t);
+    _ = s.tick(); // parkGrows releases the slot
+    t.take();
+    t.want_back = true; // reacquireGrow's ask, without its wait
+    t.lock.unlock();
+    _ = s.tick(); // unparkGrows: beginParked on the free slot
+    t.take();
+    const back = !t.parked and !t.slot_released;
+    t.lock.unlock();
+    try testing.expect(back);
+    try testing.expectEqual(@as(usize, 2), probe.calls); // before: 1, beginParked skipped them
+    try testing.expectEqual(t.start, probe.last_len);
+    t.cancel.store(true, .release);
+    _ = s.tick();
+    t.take();
+    const finished = t.done;
+    t.lock.unlock();
+    try testing.expect(finished);
+    gpa.destroy(t);
+    try testing.expect(!slots.busy[0]);
+}
+
+test "grow park: device kept sel long state is dropped on park (Low)" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{});
+    defer s.destroy();
+    const t = try admitGrow(s, long[0..6]);
+    const dev = rig.dev.?;
+    const st = &s.sessionOf(t.slot).st;
+    // Seed the dev's kept prefill state owned by this slot's State, plus a
+    // long grant on its mirror, as a cut-short GPU prefill would leave them.
+    const PfAttn = @import("../engine/pf_attn.zig").PfAttn;
+    const PfSel = @import("../engine/pf_sel.zig").PfSel;
+    const attn_dev = @import("../engine/attn_dev.zig");
+    const pfa = try gpa.create(PfAttn);
+    pfa.* = .{ .gpa = gpa, .gpu = rig.gpu.?, .lix = &.{}, .kv = &.{}, .have = &.{}, .held = &.{}, .slots = 0, .cap = 0, .n_cap = 0, .nh = 0, .nkv = 0, .hd = 0, .gsz = 0, .rot = 0, .eps = 0, .kb = 0, .owner = st };
+    dev.pfa = pfa;
+    const pfs = try gpa.create(PfSel);
+    pfs.* = .{ .gpa = gpa, .gpu = rig.gpu.?, .lix = &.{}, .keys = &.{}, .have = &.{}, .last = &.{}, .cap = 0, .n_cap = 0, .tb = 0, .ih = 0, .D = 0, .gsz = 0, .kb = 0, .owner = st };
+    dev.pfs = pfs;
+    const ad = try attn_dev.AttnDev.forModel(gpa, rig.gpu.?, &rig.model.cfg, rig.model.layers);
+    dev.ad = ad;
+    ad.st = st;
+    // direct seed (setLong is private): the global total too, as setLong would,
+    // or releaseLong's subtraction wraps long_total for every later test
+    const total0 = attn_dev.AttnDev.long_total.load(.monotonic);
+    _ = attn_dev.AttnDev.long_total.fetchAdd(12345, .monotonic);
+    ad.long_held = 12345;
+    // park: the cleanups finish() does on a normal release must happen here too
+    s.releaseGrow(t);
+    _ = s.tick();
+    try testing.expect(dev.pfa == null);
+    try testing.expect(dev.pfs == null);
+    try testing.expectEqual(@as(usize, 0), ad.long_held);
+    try testing.expectEqual(total0, attn_dev.AttnDev.long_total.load(.monotonic)); // balanced
+    try testing.expect(!slots.busy[0]);
+    // a new request on the slot is correct
+    try s.start();
+    var one = [_]Client{.{ .prompt = long[0..9], .max = 4 }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    const want = try alone(gpa, &rig, &one[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, one[0].got.items);
+    for (slots.busy) |bb| try testing.expect(!bb);
+    // cancel the parked ticket so destroy frees it cleanly (it is done now)
+    t.take();
+    t.lock.unlock();
+    // t is still parked in active; a final tick with cancel retires it (H2 path)
+    t.cancel.store(true, .release);
+    _ = s.tick();
+    gpa.destroy(t);
+}
 
 fn check(on_gpu: bool) !void {
     const gpa = testing.allocator;
@@ -666,6 +1193,78 @@ test "scheduler: overlapping requests through the governor's gate (serve's wirin
     try testing.expectEqual(@as(u32, 0), g.gate.load(.acquire));
 }
 
+// A short side request (title/summary/classifier) between a long conversation's
+// turns must not evict it: with the slots budget scaled to one conversation,
+// B goes to a free slot, and A's next turn reuses its cached prefix instead
+// of re-prefilling the whole long prompt.
+test "scheduler: a side request does not evict a long conversation under a tight budget" {
+    const gpa = testing.allocator;
+    const kv_room = engine.kv_room;
+    const saved_avail = kv_room.avail;
+    const saved_margin = kv_room.margin;
+    defer kv_room.avail = saved_avail;
+    defer kv_room.margin = saved_margin;
+    kv_room.avail = roomAvail;
+    kv_room.margin = 0;
+    room_fake = std.math.maxInt(u64);
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    // A's long prompt (several K tokens on the tiny model) and its next turn.
+    const n_long = 512;
+    var longA: [n_long]u32 = undefined;
+    for (&longA, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
+    var a_first = [_]Client{.{ .prompt = &longA, .max = 6 }};
+    defer a_first[0].got.deinit(gpa);
+    // budget: exactly one conversation's footprint (A after its first turn) --
+    // scaled down from a 16 GB box's default slots budget.
+    var probe = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer probe.deinit();
+    const s_probe = try Scheduler.create(gpa, testing.io, &probe, .{ .prefix_every = 0 });
+    defer s_probe.destroy();
+    try s_probe.start();
+    try runAll(s_probe, &rig.model, &a_first);
+    try testing.expectEqual(@as(?anyerror, null), a_first[0].err);
+    const one = probe.usedBytes();
+    try testing.expect(one > 0);
+    // A's next prompt: the first prompt plus its reply plus a new token.
+    var a_next_buf: [n_long + 8]u32 = undefined;
+    @memcpy(a_next_buf[0..n_long], &longA);
+    @memcpy(a_next_buf[n_long .. n_long + a_first[0].got.items.len], a_first[0].got.items);
+    a_next_buf[n_long + a_first[0].got.items.len] = 99;
+    const a_next = a_next_buf[0 .. n_long + a_first[0].got.items.len + 1];
+    var a_second = [_]Client{.{ .prompt = a_next, .max = 6, .seed = 1 }};
+    defer a_second[0].got.deinit(gpa);
+    // the real rig: 3 slots (the default), budget = one conversation.
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, one);
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 256 });
+    defer s.destroy();
+    try s.start();
+    var a1 = [_]Client{.{ .prompt = &longA, .max = 6 }};
+    defer a1[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &a1);
+    try testing.expectEqual(@as(?anyerror, null), a1[0].err);
+    try testing.expectEqualSlices(u32, a_first[0].got.items, a1[0].got.items);
+    // B: a short unrelated side request.
+    var b = [_]Client{.{ .prompt = &.{ 201, 202, 203, 204 }, .max = 4 }};
+    defer b[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &b);
+    try testing.expectEqual(@as(?anyerror, null), b[0].err);
+    // A's next turn must reuse its cached prefix, not re-prefill it all.
+    var a2 = [_]Client{.{ .prompt = a_next, .max = 6 }};
+    defer a2[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &a2);
+    try testing.expectEqual(@as(?anyerror, null), a2[0].err);
+    try testing.expect(a2[0].reused + 2 >= a_next.len); // only the tail is prefilled, not the whole long prompt
+    // A kept its slot through B (a later turn may evict the side slot itself)
+    var a_live = false;
+    for (slots.sessions) |x0| if (x0) |*x| if (x.history.items.len >= a_next.len - 1) {
+        a_live = true;
+    };
+    try testing.expect(a_live);
+}
+
 test "scheduler: a stop ends decoding and prefilling streams at the next tick, refuses new ones" {
     const shutdown = @import("../sys/shutdown.zig");
     const gpa = testing.allocator;
@@ -705,4 +1304,143 @@ test "scheduler: a stop ends decoding and prefilling streams at the next tick, r
     defer late[0].got.deinit(gpa);
     late[0].run(s, &rig.model);
     try testing.expectEqual(@as(?anyerror, error.ShuttingDown), late[0].err);
+}
+
+test "scheduler: an injected GPU fault mid-decode recovers on the host, later requests still work" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    if (s.bd) |*b| b.margin = 0;
+    try s.start();
+    defer s.stop();
+    // arm one failure: the next device sync/transfer fails (a batched round)
+    hal.fail_ops = 1;
+    defer hal.resetForTest();
+    var cs = [_]Client{
+        .{ .prompt = long[0..30], .max = 20 },
+        .{ .prompt = &.{ 11, 22, 33, 44, 55 }, .max = 20 },
+        .{ .prompt = long[0..9], .max = 16 },
+        .{ .prompt = &.{ 3, 141, 59, 26, 5 }, .max = 16 },
+    };
+    defer for (&cs) |*c| c.got.deinit(gpa);
+    try runAll(s, &rig.model, &cs);
+    hal.fail_ops = 0;
+    for (&cs) |*c| {
+        try testing.expectEqual(@as(?anyerror, null), c.err);
+        const want = try alone(gpa, &rig, c);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u32, want, c.got.items);
+    }
+    // the device path retired: the scheduler is on the host now, and a fresh
+    // request still completes correctly (it is not poisoned)
+    try testing.expect(s.bd == null);
+    try expectAlone(s, &rig, .{ .prompt = long[0..12], .max = 20 });
+    try expectAlone(s, &rig, .{ .prompt = &.{ 9, 8, 7, 6 }, .max = 20 });
+}
+
+test "scheduler: VRAM pressure at admission runs 4 streams on the host path, no NotAttached" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+
+    // no pressure: 4 streams take VRAM slots and decode through the device path
+    {
+        var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        defer s.stop();
+        var cs: [4]Client = undefined;
+        for (cs[0..4], 0..) |*c, i| c.* = .{ .prompt = long[0 .. 6 + i * 3], .max = 32 };
+        defer for (&cs) |*c| c.got.deinit(gpa);
+        try runAll(s, &rig.model, &cs);
+        for (&cs) |*c| {
+            try testing.expectEqual(@as(?anyerror, null), c.err);
+            const want = try alone(gpa, &rig, c);
+            defer gpa.free(want);
+            try testing.expectEqualSlices(u32, want, c.got.items);
+        }
+        try testing.expect(s.bd.?.steps > 0); // the batched device path ran
+        try testing.expectEqual(@as(u64, 0), s.bd.?.on_host);
+        try testing.expect(s.max_batch >= 2);
+    }
+
+    // pressure at admission: planBytes says no room, so no slot is attached; the
+    // decode tick must run those streams on the host path, not the device path
+    // (the branch bug: NotAttached from batch_dev.makeResident / batch_round.run)
+    const saved = hal.refuse_above;
+    defer hal.refuse_above = saved;
+    hal.refuse_above = 1; // every device allocation refused
+    const saved_free = hal.fake_free;
+    defer hal.fake_free = saved_free;
+    hal.fake_free = 0; // planning sees no VRAM: planBytes decides nothing fits
+    {
+        var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        defer s.stop();
+        var cs: [4]Client = undefined;
+        for (cs[0..4], 0..) |*c, i| c.* = .{ .prompt = long[0 .. 6 + i * 3], .max = 32 };
+        defer for (&cs) |*c| c.got.deinit(gpa);
+        try runAll(s, &rig.model, &cs);
+        hal.fake_free = saved_free;
+        hal.refuse_above = saved;
+        for (&cs) |*c| {
+            try testing.expectEqual(@as(?anyerror, null), c.err);
+            const want = try alone(gpa, &rig, c);
+            defer gpa.free(want);
+            try testing.expectEqualSlices(u32, want, c.got.items);
+        }
+        try testing.expect(s.bd.?.on_host > 0); // planned away from VRAM slots
+    }
+}
+
+test "scheduler: 4/8/16 concurrent streams under VRAM pressure all complete (greedy)" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    defer devstep.gpu_attn = false;
+    // pressure: allocations above 1 MiB refused -> slots/buffers stay small, the
+    // host path serves the overflow; every stream must still complete correctly
+    const saved = hal.refuse_above;
+    defer hal.refuse_above = saved;
+    hal.refuse_above = 1 << 20;
+    for ([_]usize{ 4, 8, 16 }) |n| {
+        var slots = try Slots.init(gpa, &rig.model, rig.settings(), n, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        defer s.stop();
+        var cs: [16]Client = undefined;
+        for (cs[0..n], 0..n) |*c, i| {
+            c.* = .{ .prompt = long[0 .. 5 + (i % 20)], .max = 16 };
+        }
+        try runAll(s, &rig.model, cs[0..n]);
+        for (cs[0..n]) |*c| {
+            try testing.expectEqual(@as(?anyerror, null), c.err);
+            const want = try alone(gpa, &rig, c);
+            defer gpa.free(want);
+            try testing.expectEqualSlices(u32, want, c.got.items);
+        }
+        for (cs[0..n]) |*c| c.got.deinit(gpa);
+    }
 }

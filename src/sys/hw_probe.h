@@ -10,6 +10,13 @@ typedef struct {
     int      cc_major, cc_minor, driver_version;
     uint64_t vram_total_bytes, vram_free_bytes, vram_used_bytes;
     double   pcie_h2d_gbs, vram_d2d_gbs;
+    /* every card (up to 16), same order as ordinals; extras beyond the first */
+    int      dev_count;
+    struct {
+        char     name[128];
+        int      cc_major, cc_minor;
+        uint64_t vram_total_bytes, vram_free_bytes;
+    } devs[16];
 } ZincCudaProbe;
 
 typedef struct {

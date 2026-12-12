@@ -92,6 +92,7 @@ pub fn openOnly(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, only: ?[]co
     const set = try stamp.check(io, gpa, dir, pkg.raw, m);
 
     var ck = Checkpoint.init(gpa);
+    ck.package = true;
     errdefer ck.deinit();
     const a = ck.arena.allocator();
     const maps = try a.alloc(?[]const u8, m.shards.len);
@@ -186,7 +187,7 @@ const Shards = struct {
         try s.ck.mappings.append(s.ck.arena.allocator(), res);
         // Interior pages become file-backed; edge bytes stay in the anonymous
         // reservation and are filled below. Demand faults: mmap itself reads nothing.
-        if (!win) _ = vmem.madvise(@ptrCast(@alignCast(@constCast(res.ptr))), res.len, vmem.MADV.RANDOM) catch {};
+        // (Advice for the views goes on each view: filemap.viewAdvice.)
         var at: usize = 0;
         var file_ranges: std.ArrayList([2]usize) = .empty;
         errdefer file_ranges.deinit(s.ck.arena.allocator());
@@ -213,6 +214,7 @@ const Shards = struct {
             const e0, const e1 = partEdges(addr, n, pg, congruent);
             if (e1 > e0) {
                 _ = try vmem.mmap(@alignCast(dst.ptr + e0), e1 - e0, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.handle, @intCast(p.offset + e0));
+                @import("../engine/filemap.zig").viewAdvice(addr + e0, e1 - e0);
                 // Register the file-backed interior only: edge pages are copied,
                 // so lookup must not hand them a file offset (xtier/idle would
                 // remap them from the file and lose the copied bytes).

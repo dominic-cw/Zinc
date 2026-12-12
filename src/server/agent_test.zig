@@ -92,6 +92,30 @@ const Gate = struct {
     }
 };
 
+/// Emits a stable prefix, then blocks; item 6's test proves a grow ticket
+/// exists before this returns (stream_probe_sched, as in ProbeEcho).
+const GateEmit = struct {
+    fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+        c.send("streamed-one ");
+        // the grow ticket exists now (the streamer's worker begins it at
+        // the first byte): record it before blocking, as ProbeEcho does
+        if (stream_probe_sched) |s| {
+            var spins: usize = 0;
+            while (!grow_seen.load(.acquire) and spins < 20000) : (spins += 1) {
+                while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+                for (s.active.items) |tk| if (tk.grow_mode) grow_seen.store(true, .release);
+                for (s.incoming.items) |tk| if (tk.grow_mode) grow_seen.store(true, .release);
+                s.lock.unlock();
+                std.Io.sleep(testing.io, .fromMilliseconds(2), .awake) catch {};
+            }
+        }
+        gate_in.store(true, .release);
+        while (!gate_go.load(.acquire)) std.Thread.yield() catch {};
+        c.send("streamed-two");
+        return .{ .text = try c.arena.dupe(u8, "streamed-one streamed-two"), .summary = "Gated" };
+    }
+};
+
 fn turnInto(cfg: http.ServerConfig, b: []const u8, out: *?tools.loop.Outcome, err: *?anyerror) void {
     var log: Log = .{};
     defer log.log.deinit(testing.allocator);
@@ -177,9 +201,23 @@ const ProbeEcho = struct {
         defer page.deinit(c.arena);
         for (0..60) |i| try page.print(c.arena, "line {d} of the slow page with some words in it here\n", .{i});
         var i: usize = 0;
+        var waited_sess = false;
         while (i < page.items.len) {
             const n = @min(page.items.len, i + 97);
             c.send(page.items[i..n]);
+            if (!waited_sess) {
+                waited_sess = true;
+                if (stream_probe_sess) |ss| {
+                    const t0 = std.Io.Clock.awake.now(testing.io);
+                    while (t0.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() < 10_000) {
+                        if (ss.stream.active) {
+                            stream_began_seen.store(true, .release);
+                            break;
+                        }
+                        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+                    }
+                }
+            }
             if (stream_probe_sess) |ss| if (ss.stream.active) stream_began_seen.store(true, .release);
             if (stream_probe_sched) |s| {
                 while (!s.lock.tryLock()) std.atomic.spinLoopHint();
@@ -284,30 +322,47 @@ test "item 6: a grow ticket releases its slot while its tool runs" {
     try ckpt.addSafetensors(engine.testdata.model);
     var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
     defer model.deinit();
-    // one slot: a second turn can only run if the first's grow ticket parked
-    var slots = try Slots.init(alloc, &model, .{ .max_context = 20000 }, 1, std.math.maxInt(usize));
+    // two slots: the grow ticket admits on the free one while the first
+    // generation runs (one slot would starve admission until the tool ends,
+    // which is the hang-1 scenario the scheduler test covers directly)
+    var slots = try Slots.init(alloc, &model, .{ .max_context = 20000 }, 2, std.math.maxInt(usize));
     defer slots.deinit();
     const s = try Scheduler.create(alloc, testing.io, &slots, .{});
     defer s.destroy();
     try s.start();
     var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 2 };
     defer rt.reg.deinit();
-    try rt.reg.add(.{ .name = "read_file", .description = "Read a file", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"path\"]}", .verb = "Reading", .subject = "path", .untrusted = true, .call = Gate.call });
+    try rt.reg.add(.{ .name = "read_file", .description = "Read a file", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"path\"]}", .verb = "Reading", .subject = "path", .untrusted = true, .call = GateEmit.call });
     const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 400, .tools = &rt, .queue_timeout_ms = 30_000 };
     gate_block.store(true, .release);
     gate_in.store(false, .release);
     gate_go.store(false, .release);
+    stream_probe_sched = s;
+    grow_seen.store(false, .release);
+    defer stream_probe_sched = null;
     var first: ?tools.loop.Outcome = null;
     var e1: ?anyerror = null;
-    const t = try std.Thread.spawn(.{}, turnInto, .{ cfg, body, &first, &e1 });
+    const t = try std.Thread.spawn(.{}, turnInto, .{ cfg, "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"seed\":4,\"max_tokens\":400,\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", &first, &e1 });
     while (!gate_in.load(.acquire)) std.Thread.yield() catch {};
-    // the single slot is free (parked) while the tool blocks: a plain second
-    // turn completes its first generation on it
+    // prove a grow ticket exists (pfTryBegin admitted one before the emit
+    // reached the tool): poll active/incoming as ProbeEcho does
+    var spins0: usize = 0;
+    while (!grow_seen.load(.acquire) and spins0 < 20000) : (spins0 += 1) {
+        while (!s.lock.tryLock()) std.atomic.spinLoopHint();
+        for (s.active.items) |tk| if (tk.grow_mode) grow_seen.store(true, .release);
+        for (s.incoming.items) |tk| if (tk.grow_mode) grow_seen.store(true, .release);
+        s.lock.unlock();
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(grow_seen.load(.acquire)); // a grow ticket was created
+    // while the tool blocks, at least one slot is free (the grow ticket's
+    // parked, the generation's released): a plain second turn completes
+    // its first generation on one
     var second: ?tools.loop.Outcome = null;
     var e2: ?anyerror = null;
     const t2 = try std.Thread.spawn(.{}, turnInto, .{ cfg, "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"seed\":5,\"max_tokens\":400,\"tool_choice\":\"required\",\"messages\":[{\"role\":\"user\",\"content\":\"second\"}]}", &second, &e2 });
     var spins: usize = 0;
-    while (slots.busy[0] and spins < 20000) { // the slot is the parked turn's only if held
+    while (slots.busy[0] and slots.busy[1] and spins < 20000) { // both held: nothing parked yet
         std.Thread.yield() catch {};
         spins += 1;
     }
@@ -320,6 +375,38 @@ test "item 6: a grow ticket releases its slot while its tool runs" {
     defer if (second) |*o| o.deinit();
     try testing.expect(first != null and first.?.gens.len >= 2);
     try testing.expect(second != null and second.?.gens.len >= 2);
+}
+
+const Calc = struct {
+    fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+        return .{ .text = try c.arena.dupe(u8, "4"), .summary = "Added" };
+    }
+};
+
+test "zinc_project_instructions: a client's repo-instructions flag starts the turn tainted" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 2 };
+    defer rt.reg.deinit();
+    // a trusted tool only: nothing but the flag can taint the turn
+    try rt.reg.add(.{ .name = "calc", .description = "Add", .schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"x\"]}", .verb = "Adding", .subject = "x", .call = Calc.call });
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    for ([_]bool{ false, true }) |flag| {
+        var log: Log = .{};
+        defer log.log.deinit(alloc);
+        const b = try std.fmt.allocPrint(alloc, "{{\"chat_template_kwargs\":{{\"enable_thinking\":false}},\"seed\":3,\"max_tokens\":8,\"zinc_project_instructions\":{s},\"tool_choice\":\"none\",\"messages\":[{{\"role\":\"system\",\"content\":\"Use tabs.\"}},{{\"role\":\"user\",\"content\":\"hi\"}}]}}", .{if (flag) "true" else "false"});
+        defer alloc.free(b);
+        var o = try agent.chatTurn(alloc, .{ .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .tools = &rt }, .{ .body = b, .conversation = "t-pi", .mode = .harness }, log.sink());
+        defer o.deinit();
+        try testing.expectEqual(flag, o.tainted);
+    }
 }
 
 test "item 2: a failed stream begin releases the slot (doneWith on every path)" {

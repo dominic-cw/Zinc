@@ -325,3 +325,69 @@ test "slots: setBudget drops idle slots but the latest; the hook brackets reques
     try testing.expectEqual(@as(usize, 0), try a.turn(&sl, .{}));
     try testing.expectEqual(@as(u64, 1), sl.evictions);
 }
+
+// The side-request exception keys on the newcomer's prompt: a long new conversation in a
+// fresh slot (its recorded history is still 0) evicts the long idle one at pick, as before.
+test "slots: a long newcomer in a fresh slot still evicts the long idle conversation at pick" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    var la: [300]u32 = undefined;
+    for (&la, 0..) |*v, i| v.* = @intCast((i * 37 + 5) % 250);
+    var a = try conv(&la);
+    defer a.deinit();
+    _ = try a.turn(&sl, .{});
+    const one = sl.usedBytes();
+    sl.budget = one + one / 2; // room for a only
+    var lc: [300]u32 = undefined;
+    for (&lc, 0..) |*v, i| v.* = @intCast((i * 53 + 11) % 250 + 1);
+    _ = try sl.pick(&lc, &.{});
+    defer sl.finish();
+    try testing.expectEqual(@as(u64, 1), sl.evictions); // before c's prefill, not after it
+}
+
+// A lowered budget (the governor's setBudget) has no side-request exception: a long idle
+// conversation goes even when the latest slot is a short request.
+test "slots: setBudget reclaims a long idle conversation when the latest is short" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    var la: [300]u32 = undefined;
+    for (&la, 0..) |*v, i| v.* = @intCast((i * 37 + 5) % 250);
+    var a = try conv(&la);
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    _ = try a.turn(&sl, .{});
+    _ = try b.turn(&sl, .{});
+    sl.setBudget(0);
+    try testing.expectEqual(@as(u64, 1), sl.evictions); // a went; b, the latest, stays
+    try testing.expect(try b.turn(&sl, .{}) > 0);
+}
+
+// Harnesses send several side requests between turns (title, then summary): the second
+// one must take the first one's slot, not the long conversation's.
+test "slots: two side requests in a row keep the long conversation" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    var la: [300]u32 = undefined;
+    for (&la, 0..) |*v, i| v.* = @intCast((i * 37 + 5) % 250);
+    var a = try conv(&la);
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    var c = try conv(&.{ 200, 201, 202 });
+    defer c.deinit();
+    _ = try a.turn(&sl, .{});
+    sl.budget = sl.usedBytes(); // one conversation
+    _ = try b.turn(&sl, .{});
+    _ = try c.turn(&sl, .{});
+    try testing.expect(try a.turn(&sl, .{}) > 0); // a kept its slot through both
+}

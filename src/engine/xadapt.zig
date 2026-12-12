@@ -245,7 +245,7 @@ pub const Adapt = struct {
     fn growLayer(a: *Adapt, n: usize) void {
         const x = a.x;
         if (a.stage == null) {
-            const p = B.alloc(x.experts * x.slot_bytes) catch {
+            const p = B.allocFor(.experts, x.experts * x.slot_bytes) catch {
                 a.refuse();
                 return;
             };

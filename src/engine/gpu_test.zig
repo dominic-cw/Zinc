@@ -299,6 +299,54 @@ test "decode on the GPU-resident trunk matches the CPU step" {
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
+test "a start with little free VRAM: trunk stays on CPU, retry moves it, tokens identical" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    const Session = @import("session.zig").Session;
+    const samplers = @import("../tok/sampler.zig");
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var cpu = try Session.init(gpa, &model, null);
+    defer cpu.deinit();
+    const want = try cpu.generate(gpa, &prompt, 16, null, .{});
+    defer gpa.free(want);
+    // no free VRAM at start: fake it (a constant fake never drops as the
+    // upload allocates, so any positive figure would still 'fit' tiny groups)
+    hal.fake_free = 0;
+    defer hal.fake_free = null;
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const s1 = try offload.upload(gpu, &model, .{ .reserve = 0 });
+    try offload.formatShortfall(&w, 0, s1);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "WARNING") != null);
+    try std.testing.expect(s1.skipped_bytes > 0);
+    try std.testing.expect(gpu.find(model.lm_head) == null);
+    // VRAM frees: the retry (as serve's governor tick does) moves the whole trunk
+    hal.fake_free = 1 << 34;
+    const pend = offload.Pending.of(s1, .{ .reserve = 0 });
+    try std.testing.expect(pend.fits(gpu.freeVram()));
+    const s2 = try offload.upload(gpu, &model, pend.opts);
+    try std.testing.expectEqual(@as(u64, 0), s2.skipped_bytes);
+    try std.testing.expect(model_zig.devstep.allResident(gpu, &model));
+    // greedy tokens with the trunk resident are identical
+    var st = try model_zig.State.init(gpa, &model);
+    defer st.deinit();
+    st.gpu = gpu;
+    var got: [16]u32 = undefined;
+    var tok = samplers.argmax((try model.prefill(&st, &prompt, true, null)).?);
+    got[0] = tok;
+    for (got[1..]) |*nx| {
+        tok = samplers.argmax((try model.step(&st, tok, true)).?);
+        nx.* = tok;
+    }
+    try testing.expectEqualSlices(u32, want, &got);
+}
+
 test "plain greedy decode: GPU argmax gives the full-logits chain's 32 tokens" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
@@ -2161,4 +2209,187 @@ test "ktune: the tuner picks among real variants; picks match the reference bit 
         for (want, got) |w, g| try testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
     }
     try testing.expect(!gpu.failed);
+}
+
+test "mvDev without an int8 slot under a tuned RW pick computes the generic result" {
+    // Regression (bench round/step rounds fault): mvHit's tuned-RW branch launched the
+    // 5-param mvs_q8q8 kernel with 4 float-x params when no xslot existed. Drop the
+    // slots and force a pick: must either take the generic path or a correct launch.
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest;
+    gpu.act8 = true;
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    gpu.dropSlots();
+    gpu.ktEnable();
+    gpu.kt_done.clearRetainingCapacity();
+    // Seed the cache with an RW=2 pick for this shape (the tuner may or may not pick
+    // it live; the bug is in the branch that consumes it, not the tuner's taste).
+    const seeded = try testing.allocator.alloc(ktune.Entry, gpu.kt_file.entries.len + 1);
+    defer testing.allocator.free(seeded);
+    @memcpy(seeded[0 .. seeded.len - 1], gpu.kt_file.entries);
+    seeded[seeded.len - 1] = .{ .kind = "mv", .fmt = "q8q8", .rows = 12352, .cols = 2048, .choice = 2, .ns_per = 1 };
+    const keep_entries = gpu.kt_file.entries;
+    gpu.kt_file.entries = seeded;
+    defer gpu.kt_file.entries = keep_entries;
+    const rows: usize = 12352;
+    const cols: usize = 2048;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xbeef);
+    const rnd = prng.random();
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.1);
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.uploadQ8(m);
+    defer gpu.drop(m);
+    const xh = try a.alloc(f32, cols);
+    for (xh) |*v| v.* = rnd.floatNorm(f32);
+    const dx = try gpu.allocF32(cols);
+    defer gpu.freeDev(dx);
+    const dy = try gpu.allocF32(rows);
+    defer gpu.freeDev(dy);
+    try gpu.put(dx, xh);
+    // reference: generic kernels (spec and tune off), no slot
+    gpu.spec.off = true;
+    gpu.kt_off = true;
+    gpu.dropSlots();
+    try gpu.mvDev(m, dx, dy);
+    const want = try a.alloc(f32, rows);
+    try gpu.get(want, dy);
+    // tuned pick live, still no slot. With no xslot, mvHit must take the generic
+    // float-x kernel; the tune cache above holds an RW=2 pick for this shape.
+    gpu.spec.off = false;
+    gpu.kt_off = false;
+    gpu.spec.max_rw = 4;
+    gpu.graphs_on = hal.Backend.graphsAvailable(); // as devstep runs: the mis-launch faults in a capture
+    defer gpu.segAbort();
+    defer gpu.graphs_on = false;
+    gpu.dropSlots();
+    gpu.dropSlots();
+    gpu.stepBegin();
+    try gpu.mvDev(m, dx, dy);
+    try gpu.segEnd();
+    try gpu.mvDev(m, dx, dy); // a second segment, replayed: the recorded launch runs again
+    try gpu.segEnd();
+    const got = try a.alloc(f32, rows);
+    try gpu.get(got, dy);
+    for (want, got) |w, g| try testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    try testing.expect(!gpu.failed);
+}
+
+test "hal.DevInfo peak bandwidth is memory clock x bus width, double data rate" {
+    // 3070 Ti: 9501 MHz effective x 256 bit = 608 GB/s (GDDR6 is double data rate:
+    // the reported clock is the effective rate, so peak = clock_khz * bus_bits / 8e6).
+    var info: hal.DevInfo = std.mem.zeroes(hal.DevInfo);
+    info.mem_clock_khz = 9_501_000;
+    info.mem_bus_bits = 256;
+    try testing.expectEqual(@as(f64, 608.064), info.peakGbs().?);
+    info.mem_clock_khz = 0;
+    try testing.expect(info.peakGbs() == null);
+    info.mem_clock_khz = 9_501_000;
+    info.mem_bus_bits = 0;
+    try testing.expect(info.peakGbs() == null);
+}
+
+test "autotune inside an open graph segment does not sync the capturing stream" {
+    // A first-use shape's tune syncs the stream; inside a capture that invalidates it
+    // (900/901) and the whole step fails. Tuning must defer: no sync, no pick.
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (hal.vulkan() or hal.metal or hal.hip) return error.SkipZigTest;
+    gpu.act8 = true;
+    gpu.spec.model = &descr.qwen4_35b_a3b;
+    gpu.ktEnable();
+    gpu.kt_done.clearRetainingCapacity();
+    if (!hal.Backend.graphsAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x177);
+    const rnd = prng.random();
+    // a shape with no cached pick on this machine (any cached pick returns early)
+    const rows: usize = 4096;
+    const cols: usize = 2048;
+    const keep_entries = gpu.kt_file.entries;
+    gpu.kt_file.entries = &.{};
+    defer gpu.kt_file.entries = keep_entries;
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.1);
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.uploadQ8(m);
+    defer gpu.drop(m);
+    const hit = gpu_zig.Gpu.Hit{ .dev = gpu.find(m).?, .q8 = true, .gl = 6 };
+    gpu.graphs_on = true;
+    defer gpu.graphs_on = false;
+    defer gpu.segAbort();
+    gpu.stepBegin();
+    const k = try gpu.func("k_add");
+    const y = try gpu.allocF32(4);
+    defer gpu.freeDev(y);
+    var py = y;
+    var px = y;
+    var n: u32 = 4;
+    var params = [_]?*anyopaque{ &py, &px, &n };
+    try gpu.launch(k, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+    try testing.expectEqual(@as(@TypeOf(gpu.mode), .capturing), gpu.mode);
+    // inside the capture: the pick must come back empty without touching the stream
+    try testing.expect(gpu.ktMvPick(hit, .bf16, rows, cols, y) == null);
+    try testing.expectEqual(@as(@TypeOf(gpu.mode), .capturing), gpu.mode);
+    try gpu.segEnd();
+    try testing.expect(!gpu.failed);
+}
+
+test "a refused scratch grow is logged once and keeps the old scratch working" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xbeef);
+    const rnd = prng.random();
+    // one resident matrix; matvecs drive reserve() through runMany
+    const rows: usize = 64;
+    const cols: usize = 64;
+    const raw = try a.alloc(u16, rows * cols);
+    for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+    try gpu.upload(m);
+    defer gpu.drop(m);
+    const x = try a.alloc(f32, cols);
+    for (x) |*v| v.* = rnd.floatNorm(f32);
+    const want = try a.alloc(f32, rows);
+    const got = try a.alloc(f32, rows);
+    mat.matvec(m, x, want);
+    try testing.expect(gpu.matvec(m, x, got));
+    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
+    try testing.expect(gpu.cap > 0);
+    // Refuse the next grow: a bigger x (cols 128) needs reserve beyond cap. The
+    // old cap-sized scratch must survive (alloc-before-free) and the failure be
+    // logged once per site; the CPU path then still serves via matvecs=false.
+    const m2raw = try a.alloc(u16, rows * 128);
+    for (m2raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32));
+    const m2: Mat = .{ .enc = .bf16, .rows = rows, .cols = 128, .data = std.mem.sliceAsBytes(m2raw) };
+    try gpu.upload(m2);
+    defer gpu.drop(m2);
+    const x2 = try a.alloc(f32, 128);
+    for (x2) |*v| v.* = rnd.floatNorm(f32);
+    const got2 = try a.alloc(f32, rows);
+    const before = hal.growFails("gpu.reserve").n;
+    const saved = hal.refuse_above;
+    defer hal.refuse_above = saved;
+    hal.refuse_above = 256; // refuse the 512-byte grow (the old 256-byte scratch fits)
+    const ok = gpu.matvec(m2, x2, got2);
+    hal.refuse_above = saved;
+    try testing.expect(!ok); // fell back for this matrix
+    try testing.expect(hal.growFails("gpu.reserve").n > before); // logged
+    try testing.expectEqual(@as(usize, 128), hal.growFails("gpu.reserve").last_bytes / 4);
+    // old scratch intact: a refused grow kept dx/dy/cap (alloc-before-free);
+    // the host path serves this call (matmats latched failed on the OOM, by
+    // design: one GPU failure ends GPU use for the process).
+    try testing.expect(gpu.dx != 0 and gpu.dy != 0 and gpu.cap >= 64);
+    @memset(got, 0);
+    mat.matvec(m, x, got);
+    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
 }

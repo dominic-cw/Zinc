@@ -2,6 +2,7 @@ const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
+const mem = @import("../mem/mem.zig");
 const Mat = @import("mat.zig").Mat;
 const diag = @import("diag.zig");
 const tcache = @import("trunk_cache.zig");
@@ -106,6 +107,9 @@ pub const Gpu = struct {
     stream: hal.Stream,
     regions: std.ArrayList(Region) = .empty, // sorted by host address
     resident_bytes: u64 = 0,
+    /// The ledger account weight uploads count in (offload.Options.acct sets it; uploads,
+    /// like `regions`, run on one thread at a time).
+    weights: mem.Vram = .trunk,
     dx: hal.DevPtr = 0,
     dy: hal.DevPtr = 0,
     hx: hal.HostRing = .{},
@@ -201,10 +205,11 @@ pub const Gpu = struct {
         tc_off = libc.getenv("ZINC_NO_TC") != null;
         bf_tc_off = if (libc.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         if (!B.init(ordinal)) {
-            if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
+            if (hal.hip) diag.set("HIP: {s}", .{B.hipStatus()}) else if (ordinal == hal.auto_ordinal) diag.set("no capable GPU (need compute 6.1+; see zn doctor)", .{}) else diag.set("no GPU {d} (no NVIDIA driver or Vulkan device, or ZINC_GPU=cpu)", .{ordinal});
             return error.NoGpu;
         }
         errdefer B.shutdown();
+        const free0 = if (B.memInfo()) |m| m.free else 0;
         var src = ptx;
         const mod = loadMod(&src) orelse {
             diag.set("the driver rejected the kernels (needs compute 6.1+ and a CUDA 10.1+ driver)", .{});
@@ -215,6 +220,7 @@ pub const Gpu = struct {
         self.* = .{ .gpa = gpa, .mod = mod, .src = src, .warp = undefined, .block = undefined, .batch = undefined, .q8 = undefined, .q8g = undefined, .stream = B.createStream() orelse return error.NoGpu };
         errdefer self.params.deinit(gpa);
         self.mod80 = load80(self);
+        if (B.memInfo()) |m| mem.kernels.store(free0 -| m.free, .monotonic); // (the ledger's row)
         self.coop = hal.vulkan() and if (B.info()) |d| d.has_fp16_mma else false;
         errdefer if (self.mod80 != null) B.unloadModule(self.mod80);
         // float encodings only: q8r64 matrices always go up as int8 (uploadQ8)
@@ -424,7 +430,7 @@ pub const Gpu = struct {
 
     /// The cached or freshly tuned RW for a matvec shape at the default T, or null
     /// (today's choice). Runs at most once per (fmt, rows, cols) per process.
-    fn ktMvPick(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr) ?u16 {
+    pub fn ktMvPick(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr) ?u16 {
         if (self.kt_off or hal.vulkan() or hal.metal or hal.hip) return null;
         const sf: ?spec.Fmt = if (w.q6 or w.q4) null else if (w.q8) (if (w.gl == 6 and !w.fact) .q8q8 else if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         const fmt = sf orelse return null;
@@ -437,7 +443,12 @@ pub const Gpu = struct {
             const rw: u16 = @intCast(@max(1, @min(4, e.choice)));
             return if (std.mem.indexOfScalar(u16, spec.rwChoices(fmt, cols_n, t), rw) != null) rw else null;
         };
-        // first use: time the bit-identical RW choices on the real resident weights
+        // first use: time the bit-identical RW choices on the real resident weights.
+        // x == 0 (launchQ8's caller has no float x): never tune; the cached pick above
+        // still applies, and tuning would quantize a null pointer inside ktTuneMv.
+        // Inside an open graph segment: defer too; tuning syncs the stream, and a
+        // sync during capture invalidates it (900/901), failing the whole step.
+        if (x == 0 or self.mode != .direct) return null;
         return self.ktTuneMv(w, fmt, rows_n, cols_n, t, x);
     }
 
@@ -510,6 +521,7 @@ pub const Gpu = struct {
     /// weights already in VRAM; the winner feeds the spec table's `ask` (and the
     /// cache). A variant that errors or mismatches is dropped, never fatal.
     fn ktTuneMv(self: *Gpu, w: Hit, fmt: spec.Fmt, rows_n: usize, cols_n: usize, t: u16, x: hal.DevPtr) ?u16 {
+        if (self.mode != .direct) return null; // tuning syncs: never inside a segment
         if (now() >= self.kt_deadline) return null;
         const rws = spec.rwChoices(fmt, cols_n, t);
         if (rws.len < 2) return null;
@@ -634,6 +646,7 @@ pub const Gpu = struct {
     };
 
     fn ktTuneGemm80(self: *Gpu, heuristic: u1, w: Hit, rows_n: usize, cols_n: usize, n: usize, bq: hal.DevPtr, bs: hal.DevPtr) u1 {
+        if (self.mode != .direct) return heuristic; // tuning syncs: never inside a segment
         if (now() >= self.kt_deadline) return heuristic;
         if (self.k_gemm80 == null) self.k_gemm80 = .{ (self.func80("mm_q8q8_tc80") catch return heuristic).?, (self.func80("mm_q8q8_tc80s") catch return heuristic).? };
         var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -788,7 +801,7 @@ pub const Gpu = struct {
         var hold: ?[]u8 = null;
         defer if (hold) |h| self.gpa.free(h);
         const src = try tcache.rawBytes(self.gpa, self.cache, &.{m}, &hold);
-        const dev = try B.alloc(m.data.len);
+        const dev = try B.allocFor(self.weights, m.data.len);
         errdefer B.free(dev);
         // On the kernels' stream, and waited for: a default-stream copy from pageable memory
         // can return before the data lands, and a non-blocking stream does not wait for it.
@@ -912,7 +925,7 @@ pub const Gpu = struct {
         std.debug.assert(buf.len == rows * rb);
         // room first: the inserts below cannot fail, so no record outlives a freed buffer
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
-        const dev = try B.alloc(buf.len);
+        const dev = try B.allocFor(self.weights, buf.len);
         errdefer B.free(dev);
         try B.upload(dev, buf, self.stream);
         try B.syncStream(self.stream);
@@ -945,7 +958,7 @@ pub const Gpu = struct {
         const buf = try tcache.q6Rows(self.gpa, self.cache, ms, rb, &hold);
         std.debug.assert(buf.len == rows * rb);
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
-        const dev = try B.alloc(buf.len);
+        const dev = try B.allocFor(self.weights, buf.len);
         errdefer B.free(dev);
         try B.upload(dev, buf, self.stream);
         try B.syncStream(self.stream);
@@ -1039,7 +1052,7 @@ pub const Gpu = struct {
         const len = buf.len;
         var at: usize = 0;
         try self.regions.ensureUnusedCapacity(self.gpa, ms.len);
-        const dev = try B.alloc(len);
+        const dev = try B.allocFor(self.weights, len);
         errdefer B.free(dev);
         try B.upload(dev, buf, self.stream);
         try B.syncStream(self.stream);
@@ -1135,11 +1148,27 @@ pub const Gpu = struct {
             return false;
         };
         self.run(w, m, n, x, y) catch |e| {
-            if (!softHostError(e)) self.failed = true;
+            if (!softHostError(e)) self.fail(e);
             std.debug.print("zn: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };
         return true;
+    }
+
+    /// One GPU failure ends GPU use for this process: latch `failed`, abort any open
+    /// capture/buffered segment, and (sticky code) mark the HAL context dead.
+    /// The host path then serves everything; the next request must not re-fail here.
+    pub fn fail(self: *Gpu, e: anyerror) void {
+        self.segAbort();
+        self.failed = true;
+        hal.noteRetired(e);
+        if (e == error.GpuSyncFailed or e == error.GpuTransferFailed or e == error.GpuLaunchFailed or e == error.GpuGraphFailed or e == error.GpuEventFailed or e == error.GpuDead) {
+            hal.ctx_dead = true;
+        }
+        if (hal.stickyCode(hal.Backend.lastError())) hal.ctx_dead = true;
+    }
+    pub fn dead(self: *const Gpu) bool {
+        return self.failed or hal.ctx_dead;
     }
 
     /// Errors a host-path multiply falls back from for that matrix alone: the CPU computes it
@@ -1232,7 +1261,7 @@ pub const Gpu = struct {
         var ws: [max_group]Hit = undefined;
         for (ms, 0..) |m, i| ws[i] = self.findHit(m) orelse return false;
         self.runMany(ws[0..ms.len], ms, n, x, ys) catch |e| {
-            if (!softHostError(e)) self.failed = true;
+            if (!softHostError(e)) self.fail(e);
             std.debug.print("zn: GPU matvec failed ({s}); continuing on the CPU\n", .{@errorName(e)});
             return false;
         };
@@ -1258,9 +1287,14 @@ pub const Gpu = struct {
         return f;
     }
 
-    /// n floats of VRAM, zeroed.
+    /// n floats of VRAM, zeroed (the ledger's `untagged`: allocFor names the account).
     pub fn allocF32(self: *Gpu, n: usize) !hal.DevPtr {
-        const d = try B.alloc(@max(1, n) * 4);
+        return self.allocFor(.untagged, n);
+    }
+
+    /// n floats of VRAM, zeroed, counted in account `a`.
+    pub fn allocFor(self: *Gpu, a: mem.Vram, n: usize) !hal.DevPtr {
+        const d = try B.allocFor(a, @max(1, n) * 4);
         errdefer B.free(d);
         const z = try self.gpa.alloc(f32, @max(1, n));
         defer self.gpa.free(z);
@@ -1565,17 +1599,22 @@ pub const Gpu = struct {
         if (w_bytes <= self.q6w_cap and y_bytes <= self.q6y_cap) return;
         try self.segEnd(); // allocating syncs: not inside a capture
         if (w_bytes > self.q6w_cap) {
+            var p = B.allocFor(.scratch, w_bytes) catch |e| {
+                hal.noteGrowFail("gpu.ensureQ6", w_bytes);
+                return e;
+            };
             B.free(self.q6w);
-            self.q6w = 0;
-            self.q6w_cap = 0;
-            self.q6w = try B.alloc(w_bytes);
+            self.q6w = p;
             self.q6w_cap = w_bytes;
+            _ = &p;
         }
         if (y_bytes > self.q6y_cap) {
+            const p = B.allocFor(.scratch, y_bytes) catch |e| {
+                hal.noteGrowFail("gpu.ensureQ6", y_bytes);
+                return e;
+            };
             B.free(self.q6y);
-            self.q6y = 0;
-            self.q6y_cap = 0;
-            self.q6y = try B.alloc(y_bytes);
+            self.q6y = p;
             self.q6y_cap = y_bytes;
         }
     }
@@ -1670,6 +1709,8 @@ pub const Gpu = struct {
         if (w.q8 and !w.fact and w.gl == 6 and self.act8 and m.cols % 64 == 0 and (dec_rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
             try self.quantRows(x, m.cols, n, keep);
+            // its 16-byte reads: w a cuMemAlloc base + whole q8RowBytes rows, bq a base
+            if (comptime !hal.metal) if (!hal.vulkan()) std.debug.assert(pw % 16 == 0 and self.bq % 16 == 0);
             var pq = self.bq;
             var ps = self.bs;
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
@@ -1737,10 +1778,18 @@ pub const Gpu = struct {
     pub fn ensureBq(self: *Gpu, bytes: usize) !void {
         if (bytes <= self.bcap) return;
         try self.segEnd(); // allocating syncs: not inside a capture
-        // freed and zeroed first: a failed alloc below leaves nothing freed twice
+        const bq = B.allocFor(.scratch, bytes) catch |e| {
+            hal.noteGrowFail("gpu.ensureBq", bytes);
+            return e;
+        };
+        errdefer B.free(bq);
+        const bs = B.allocFor(.scratch, bytes / 16) catch |e| {
+            hal.noteGrowFail("gpu.ensureBq", bytes / 16);
+            return e;
+        };
         self.dropBq();
-        self.bq = try B.alloc(bytes);
-        self.bs = try B.alloc(bytes / 16);
+        self.bq = bq;
+        self.bs = bs;
         self.bcap = bytes;
     }
 
@@ -1851,9 +1900,9 @@ pub const Gpu = struct {
         }
         if (self.n_xslots == self.xslots.len) return null;
         const sl = &self.xslots[self.n_xslots];
-        const xq = try B.alloc(cols);
+        const xq = try B.allocFor(.scratch, cols);
         errdefer B.free(xq);
-        sl.* = .{ .src = x, .cols = cols, .xq = xq, .xs = try B.alloc(cols / 64 * 4) };
+        sl.* = .{ .src = x, .cols = cols, .xq = xq, .xs = try B.allocFor(.scratch, cols / 64 * 4) };
         self.n_xslots += 1;
         return sl;
     }
@@ -2036,6 +2085,12 @@ pub const Gpu = struct {
         return self.launch(k.f, sh.grid, sh.block, 0, &params);
     }
 
+    /// mvs_q8g and mvs_bf16 read w's rows and x 16 bytes at a time: rows of a descriptor width
+    /// (q8gRowBytes, or 2 bytes a column) from a cuMemAlloc base, x a float row.
+    fn vec16(w: hal.DevPtr, x: hal.DevPtr) void {
+        if (comptime !hal.metal) if (!hal.vulkan()) std.debug.assert(w % 16 == 0 and x % 16 == 0);
+    }
+
     fn mvHit(self: *Gpu, w: Hit, enc: Mat.Enc, rows_n: usize, cols_n: usize, x: hal.DevPtr, y: hal.DevPtr) !void {
         if (w.q6) return self.mvQ6(w, rows_n, cols_n, x, y);
         if (w.q4) return self.mmQ4(w, rows_n, cols_n, 1, x, y, false);
@@ -2051,17 +2106,22 @@ pub const Gpu = struct {
         var params = [_]?*anyopaque{ &pw, &px, &py, &rows, &cols, &gl };
         const f = self.funcs(w, enc);
         const np: usize = if (w.q8 and w.gl != 6) 6 else 5;
+        // gl == 6's int8 kernels take the float x (a slot would have gone to launchQ8
+        // above); the tuned-RW branch below must therefore never fire for them: it
+        // launches mvs_<fmt> with params[0..4], right only for a float-x fmt.
         const sf: ?spec.Fmt = if (w.q8) (if (w.gl == 5) .q8g else null) else if (enc == .bf16) .bf16 else null;
         if (sf) |fmt| if (try self.specFor(fmt, rows_n, cols_n)) |k| {
+            vec16(pw, px);
             const sh = spec.shape(rows_n, k.t, k.rw);
             return self.launch(k.f, sh.grid, sh.block, 0, params[0..4]);
         };
         if (!self.spec.off and self.spec.model != null) {
             if (self.ktMvPick(w, enc, rows_n, cols_n, x)) |rw| {
                 if (rw > 1) {
-                    const fmt2 = sf orelse unreachable;
+                    const fmt2 = sf orelse return self.launch(f[if (rows_n >= warp_rows_min) 0 else 1], if (rows_n >= warp_rows_min) .{ (rows + 7) / 8, 1, 1 } else .{ rows, 1, 1 }, .{ 256, 1, 1 }, 0, params[0..np]);
                     const t = spec.default(fmt2, rows_n, cols_n);
                     if (t != 0) {
+                        vec16(pw, px);
                         var b: [64]u8 = undefined;
                         const nm = try std.fmt.bufPrint(&b, "mvs_{s}_{d}_{d}_r{d}", .{ @tagName(fmt2), cols_n, t, rw });
                         const kf = try self.func(b[0..nm.len :0].ptr);
@@ -2092,12 +2152,34 @@ pub const Gpu = struct {
 
     fn reserve(self: *Gpu, n: usize) !void {
         if (n <= self.cap) return;
-        self.freeScratch();
         const cap = std.math.ceilPowerOfTwo(usize, n) catch n;
-        self.dx = try B.alloc(cap * 4);
-        self.dy = try B.alloc(cap * 4);
-        self.hx = try B.allocHostRing(cap * 4);
-        self.hy = try B.allocHostRing(cap * 4);
+        // Alloc-before-free: the new pair first, so a refused grow keeps the old
+        // scratch usable (never traded for a hole that may not fit). The caller
+        // falls back for this call; the next smaller request still runs.
+        const dx = B.allocFor(.scratch, cap * 4) catch |e| {
+            hal.noteGrowFail("gpu.reserve", cap * 4);
+            return e;
+        };
+        errdefer B.free(dx);
+        const dy = B.allocFor(.scratch, cap * 4) catch |e| {
+            hal.noteGrowFail("gpu.reserve", cap * 4);
+            return e;
+        };
+        errdefer B.free(dy);
+        var hx = B.allocHostRing(cap * 4) catch |e| {
+            hal.noteGrowFail("gpu.reserve", cap * 4);
+            return e;
+        };
+        const hy = B.allocHostRing(cap * 4) catch |e| {
+            hal.noteGrowFail("gpu.reserve", cap * 4);
+            B.freeHostRing(&hx);
+            return e;
+        };
+        self.freeScratch();
+        self.dx = dx;
+        self.dy = dy;
+        self.hx = hx;
+        self.hy = hy;
         self.cap = cap;
     }
 

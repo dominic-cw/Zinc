@@ -119,6 +119,21 @@ a smaller experts file built on a Linux box ([docs/32](docs/32-apple-silicon.md)
 - **Quantizer** built in: GPTQ + Hadamard rotation, per-layer mixed precision (`zn quant`, `zn alloc`), quality checks (`zn kld`, `zn gate`).
 - **Speculative decoding** with the MTP head (`--mtp`), and `zn mtp-tune` to adapt the head to your model.
 
+## Telemetry
+
+Off by default, and only ever on if you say so (`zn setup` asks once at a terminal, default No; `--yes` and a
+setup with no terminal never turn it on).
+Turn it on with `zn telemetry on`, off again with `zn telemetry off` (or `ZINC_TELEMETRY=0`, which always wins).
+A report holds only: zn version/commit, OS/arch, CPU model, GPU name + driver, total RAM, the command name
+(not its arguments; "other" for anything that is not a zn command), the error name and stack trace, the time,
+a random install id (made on this machine, from nothing about it, so reports from one install group together),
+and the last 200 lines of zn's own log output — scrubbed
+(home, user and host names, e-mails, IP addresses, token-looking strings and absolute paths outside zn's data
+folder). Never prompts, model output, file contents, tool arguments/results, environment, conversations or
+hostnames. Reports are written to `~/.zinc/telemetry/outbox/` on a crash or fatal error and sent from there
+on the next start (max 5 per start, 64 KB each, deleted after a 2xx; kept at most 20 and 7 days).
+See exactly what would be sent: `zn telemetry preview`. See the state: `zn telemetry status`.
+
 ## Support Zinc
 
 Zinc is made by two people on their own gaming PCs. Sponsoring pays for test hardware (an AMD card, a 16 GB Mac, a 50-series card to compare against), power, and GPU time for the tests: [sponsor on GitHub](https://github.com/sponsors/bybrooklyn).

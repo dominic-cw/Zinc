@@ -148,6 +148,34 @@ pub const Dev = struct {
     k_ple: ?hal.Func = null,
     ple_off: bool = false, // refused once: not asked again
 
+    /// The GPU failed (sticky fault or a failed step): leave the device path for good.
+    /// Frees the mirrors and round buffers' device memory without touching the dead
+    /// context; Device state in VRAM is abandoned (callers rewind from snapshots).
+    pub fn retire(d: *Dev) void {
+        d.gpu.segAbort();
+        d.gpu.graphs_on = false;
+        d.ad_failed = true;
+        if (d.ad) |a| {
+            a.dropMirror();
+            d.ad = null;
+        }
+        if (d.pfa) |x| {
+            x.deinit();
+            d.pfa = null;
+        }
+        if (d.pfs) |x| {
+            x.deinit();
+            d.pfs = null;
+        }
+        d.pf.free(d);
+        d.dropScratch();
+        if (d.xpf) |x| {
+            x.release();
+            d.xpf = null;
+        }
+        d.xpf_off = true;
+    }
+
     /// Needs every per-token weight resident (offload.upload with nothing skipped).
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, model: *const Model) !*Dev {
         const c = &model.cfg;
@@ -220,7 +248,7 @@ pub const Dev = struct {
         errdefer d.deinit();
         const A = struct {
             fn f(dv: *Dev, n: usize) !Ptr {
-                const p = try dv.gpu.allocF32(n);
+                const p = try dv.gpu.allocFor(.step, n);
                 errdefer dv.gpu.freeDev(p);
                 try dv.owned.append(dv.gpa, p);
                 return p;
@@ -391,8 +419,13 @@ pub const Dev = struct {
         const need = nv * ((n + 63) / 64) * 64 * (2 * 128 + 1);
         if (need <= d.scr_cap) return;
         try d.gpu.segEnd(); // allocF32 syncs the stream: not inside a graph capture
+        const p = d.gpu.allocFor(.scratch, need) catch |e| {
+            hal.noteGrowFail("devstep.gdnScratch", need * 4);
+            d.dropScratch();
+            return e;
+        };
         d.dropScratch();
-        d.scr = try d.gpu.allocF32(need);
+        d.scr = p;
         d.scr_cap = need;
     }
 
@@ -489,7 +522,7 @@ pub const Dev = struct {
         errdefer for (made[0..nmade]) |x| d.gpu.freeDev(x);
         const A = struct {
             fn f(dv: *Dev, bag: *[8]Ptr, bn: *usize, n: usize) !Ptr {
-                const x = try dv.gpu.allocF32(n);
+                const x = try dv.gpu.allocFor(.step, n);
                 bag[bn.*] = x;
                 bn.* += 1;
                 return x;
@@ -644,14 +677,23 @@ pub const Dev = struct {
         if (n <= d.cap) return;
         const vd = c.num_v_heads * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        // alloc-before-free: the new set first (contents are scratch); on failure
+        // drop the old set and fail, so pointers are never left freed-but-set.
+        var nb: [6]Ptr = @splat(0);
+        const sz = [_]usize{ cd, vd, c.num_v_heads, c.num_v_heads, vd, cd };
+        for (&nb, sz) |*p, s| p.* = d.gpu.allocFor(.prefill, n * s) catch |e| {
+            hal.noteGrowFail("devstep.ensureChunk", n * s * 4);
+            for (nb) |q| if (q != 0) d.gpu.freeDev(q);
+            d.freeChunk();
+            return e;
+        };
         d.freeChunk();
-        errdefer d.freeChunk(); // a partial set: drop what was made
-        d.c_raw = try d.gpu.allocF32(n * cd);
-        d.c_z = try d.gpu.allocF32(n * vd);
-        d.c_a = try d.gpu.allocF32(n * c.num_v_heads);
-        d.c_b = try d.gpu.allocF32(n * c.num_v_heads);
-        d.c_o = try d.gpu.allocF32(n * vd);
-        d.c_qkv = try d.gpu.allocF32(n * cd);
+        d.c_raw = nb[0];
+        d.c_z = nb[1];
+        d.c_a = nb[2];
+        d.c_b = nb[3];
+        d.c_o = nb[4];
+        d.c_qkv = nb[5];
         d.cap = n;
     }
 

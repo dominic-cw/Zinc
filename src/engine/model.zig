@@ -82,6 +82,8 @@ pub const trunk_cache = @import("trunk_cache.zig");
 pub const warm = @import("warm.zig");
 pub const xtier = @import("xtier.zig");
 pub const xtier3 = @import("xtier3.zig");
+pub const willneed = @import("willneed.zig");
+pub const pf_warm = @import("pf_warm.zig");
 const Mat = mat.Mat;
 const matvec = mat.matvec;
 const Hyper = hyper.Hyper;
@@ -614,6 +616,8 @@ test {
     _ = @import("ple_drop_test.zig");
     _ = @import("ple_gpu_test.zig");
     _ = @import("filemap.zig");
+    _ = @import("willneed.zig");
+    _ = @import("pf_warm.zig");
     _ = @import("linalg.zig");
     _ = @import("gptq.zig");
     _ = @import("refine.zig");

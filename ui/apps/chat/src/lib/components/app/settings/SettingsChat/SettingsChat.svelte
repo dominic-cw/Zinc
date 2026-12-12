@@ -149,7 +149,7 @@
 	].map(([key, label, help]) => ({ help, key, label, placeholder: 'Default', type: SettingsFieldType.INPUT }));
 	const API_KEY: SettingsFieldConfig[] = [
 		{
-			help: 'Only needed from addresses that are neither this machine nor Tailscale.',
+			help: 'Not needed on this machine. Tailscale devices chat without it; history, settings and files need it.',
 			key: SETTINGS_KEYS.API_KEY,
 			label: 'API Key',
 			type: SettingsFieldType.INPUT

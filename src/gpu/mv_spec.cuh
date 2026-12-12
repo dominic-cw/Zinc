@@ -205,7 +205,7 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
             }
         }
     }
-    rowsOut<T, N, 4, RW, O>(y, rows, row0, n, [&](unsigned i, float(&acc)[RW]) {
+    rowsOut<T, N, 4, RW, O>(y, rows, row0, n, [&](unsigned i, float(&acc)[RW]) ZI {
         const float4 *xi = (const float4 *)(x + (size_t)i * C);
 #pragma unroll
         for (unsigned k = 0; k < N; k++) {

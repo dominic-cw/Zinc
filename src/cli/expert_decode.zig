@@ -11,7 +11,23 @@ pub const L = 4; // layers of experts, so the pool is well past L3
 const rounds = 7;
 const steps = 200; // layers a timing
 
-pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer, H: usize, I: usize, layer_bytes: usize, out: *std.Io.Writer) !void {
+/// The two pool sizes timed: `want` (0: os.defaultThreads, zn gen's default: half the logical
+/// CPUs, a Mac's performance cores) and every logical CPU (0 when that is no more).
+pub fn threadCounts(want: usize) [2]usize {
+    const lo = if (want > 0) want else @import("../sys/os.zig").defaultThreads();
+    const all = std.Thread.getCpuCount() catch lo;
+    return .{ lo, if (all > lo) all else 0 };
+}
+
+test "threadCounts: the asked count (else the default), then all CPUs if more" {
+    const all = std.Thread.getCpuCount() catch 1;
+    try std.testing.expectEqual(@import("../sys/os.zig").defaultThreads(), threadCounts(0)[0]);
+    try std.testing.expectEqual(@as(usize, 3), threadCounts(3)[0]);
+    try std.testing.expectEqual(if (all > 3) all else 0, threadCounts(3)[1]);
+    try std.testing.expectEqual(@as(usize, 0), threadCounts(all)[1]); // no row past the machine
+}
+
+pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer, H: usize, I: usize, layer_bytes: usize, threads: usize, out: *std.Io.Writer) !void {
     const K = 8;
     const aq = try gpa.alignedAlloc(i8, .@"64", H);
     const sum = try gpa.alloc(i32, H / bpx.ag);
@@ -22,10 +38,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
     const gu = try gpa.alloc(f32, K * 2 * I);
     const y = try gpa.alloc(f32, K * H);
     const Cfg = struct { threads: usize, parts: usize, read: bool, pin: bool = false, first: bool = false, stream: bool = false, pf: usize = 0 };
-    // 8 and 16 on the Linux box; a Mac's performance cores, and all its cores
-    const os = @import("../sys/os.zig");
-    const lo: usize = if (os.darwin) os.defaultThreads() else 8;
-    const hi: usize = if (os.darwin) std.Thread.getCpuCount() catch lo else 16;
+    const lo, const hi = threadCounts(threads); // 8 and 16 on a 9700X; hi 0: no SMT rows
     const cfgs = [_]Cfg{
         .{ .threads = lo, .parts = 2, .read = true },
         .{ .threads = lo, .parts = 1, .read = false },
@@ -44,9 +57,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
         .{ .threads = lo, .parts = 2, .read = true, .pf = pfRead() },
     };
     var us: [cfgs.len][rounds]f64 = undefined;
-    const pools: [4]*Pool = .{ try Pool.createPinned(gpa, io, lo, .off, false), try Pool.createPinned(gpa, io, hi, .off, false), try Pool.createPinned(gpa, io, lo, .core, false), try Pool.createPinned(gpa, io, lo, .cpu, false) };
+    const pools: [4]*Pool = .{ try Pool.createPinned(gpa, io, lo, .off, false), try Pool.createPinned(gpa, io, @max(hi, 1), .off, false), try Pool.createPinned(gpa, io, lo, .core, false), try Pool.createPinned(gpa, io, lo, .cpu, false) };
     defer for (pools) |p| p.destroy();
     for (0..rounds) |r| for (cfgs, 0..) |c, ci| {
+        if (c.threads == 0) continue;
         const pool = pools[if (c.first) 3 else if (c.pin) 2 else @intFromBool(c.threads == hi and c.threads != lo)];
         var sel: [K]u32 = undefined;
         var seq_state: usize = 0;
@@ -61,6 +75,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, ls: [L]bpx.Layer
     };
     try out.print("decode expert phase: {d} random experts a layer ({d:.2} MB), {d} MB pool; best / median of {d}\n", .{ K, @as(f64, @floatFromInt(layer_bytes)) / 1e6, L * ls[0].gu.len * layer_bytes / K / 1_000_000, rounds });
     for (cfgs, &us) |c, *u| {
+        if (c.threads == 0) continue;
         std.mem.sort(f64, u, {}, std.sort.asc(f64));
         const gb = @as(f64, @floatFromInt(layer_bytes)) / 1e3;
         try out.print("  {d:>2} threads{s}, {d} part(s), {s}: {d:>6.1} / {d:>6.1} us a layer ({d:>5.1} / {d:>5.1} GB/s; x40 = {d:.1} ms a token)\n", .{ c.threads, if (c.stream) " stream" else if (c.first) " pin cpu" else if (c.pin) " pinned" else "", c.parts, if (c.read) "read  " else "kernel", u[0], u[rounds / 2], gb / u[0], gb / u[rounds / 2], u[0] * 40 / 1e3 });

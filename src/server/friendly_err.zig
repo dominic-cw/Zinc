@@ -15,27 +15,38 @@ pub fn noModelBody(alloc: std.mem.Allocator) ![]u8 {
 
 pub const oom = "not enough memory for this request: free some RAM (close other apps), or start the server with --lite (a smaller footprint)";
 
-/// KV did not fit, with the fit count when known.
+/// KV did not fit: the prompt that would (Session.room's count, a short reply's room
+/// kept), and what to do about it.
 pub fn kvRefused(out: *std.Io.Writer, fits: ?usize, mode: turn_mode.Mode) !void {
-    const harness = mode == .harness;
-    if (fits) |n| {
-        if (harness) try out.print("the KV cache for this conversation does not fit in free RAM (about {d} tokens fit): free some RAM, /undo or /clear, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n", .{n}) else try out.print("the KV cache for this conversation does not fit in free RAM (about {d} tokens fit): free some RAM, start a new conversation, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n", .{n});
-    } else {
-        if (harness) try out.writeAll("the KV cache for this conversation does not fit in free RAM: free some RAM, /undo or /clear, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n") else try out.writeAll("the KV cache for this conversation does not fit in free RAM: free some RAM, start a new conversation, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n");
-    }
+    const fix = if (mode == .harness) "/undo or /clear" else "lower max_tokens or shorten the prompt (a new conversation)";
+    try out.writeAll("the KV cache for this conversation does not fit in free RAM");
+    if (fits) |n| try out.print(": a prompt of about {d} tokens fits, with room for a reply", .{n});
+    try out.print("; {s}, free some RAM, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n", .{fix});
 }
+
+/// serve set the context to what its RAM budget holds (kv_room.budgetFit): past it, a
+/// larger --ctx only trades this error for a memory refusal, so the fix is RAM.
+pub var ctx_from_ram: bool = false;
 
 /// The context the conversation needs vs the limit.
 pub fn tooLong(out: *std.Io.Writer, need: usize, limit: usize, mode: turn_mode.Mode) !void {
     if (mode == .harness) {
-        try out.print("this conversation needs about {d} tokens but the limit is {d}: shorten it (/undo or /clear in zn chat) or restart the server with a larger --ctx\n", .{ need, limit });
+        try out.print("this conversation needs about {d} tokens but the limit is {d}: shorten it (/undo or /clear in zn chat) or {s}\n", .{ need, limit, more() });
     } else {
-        try out.print("this conversation is longer than the context limit: shorten it (a new conversation) or restart the server with a larger --ctx\n", .{});
+        try out.print("this conversation is longer than the context limit: shorten it (a new conversation) or {s}\n", .{more()});
     }
+}
+
+fn more() []const u8 {
+    return if (ctx_from_ram) "give the server more RAM (--ram N; the context is what its RAM budget holds)" else "restart the server with a larger --ctx";
 }
 
 /// Static too-long text for callers that know only the mode (no token counts).
 pub fn tooLongText(mode: turn_mode.Mode) []const u8 {
+    if (ctx_from_ram) return if (mode == .harness)
+        "this conversation is longer than the context the RAM budget holds: shorten it (/undo or /clear in zn chat) or give the server more RAM (--ram N)"
+    else
+        "this conversation is longer than the context the RAM budget holds: shorten it (a new conversation) or give the server more RAM (--ram N)";
     return if (mode == .harness)
         "this conversation is longer than the context limit: shorten it (/undo or /clear in zn chat) or restart the server with a larger --ctx"
     else
@@ -57,7 +68,8 @@ test "each friendly message names its fix; API wording never mentions zn chat" {
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     try kvRefused(&aw.writer, 4096, .api);
-    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "4096 tokens fit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "a prompt of about 4096 tokens fits") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "lower max_tokens or shorten the prompt") != null);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "zn chat") == null and std.mem.indexOf(u8, aw.written(), "/undo") == null);
     aw.clearRetainingCapacity();
     try kvRefused(&aw.writer, 4096, .harness);
@@ -69,4 +81,11 @@ test "each friendly message names its fix; API wording never mentions zn chat" {
     try tooLong(&aw.writer, 9000, 8192, .harness);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "9000") != null and std.mem.indexOf(u8, aw.written(), "--ctx") != null and std.mem.indexOf(u8, aw.written(), "/undo") != null);
     try std.testing.expect(std.mem.indexOf(u8, gpu_fallback, "zn doctor") != null);
+    // a context set by the RAM budget: more RAM, not a larger --ctx
+    ctx_from_ram = true;
+    defer ctx_from_ram = false;
+    try std.testing.expect(std.mem.indexOf(u8, tooLongText(.api), "--ram") != null and std.mem.indexOf(u8, tooLongText(.api), "--ctx") == null);
+    aw.clearRetainingCapacity();
+    try tooLong(&aw.writer, 9000, 8192, .harness);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "--ram") != null);
 }

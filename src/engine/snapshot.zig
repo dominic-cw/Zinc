@@ -2,6 +2,7 @@
 //! prompt (an agent's next turn) skips the shared part. Recurrent state is copied; the KV
 //! and index key pages are shared (kv/pages.zig: a fork of the page tables).
 const std = @import("std");
+const mem = @import("../mem/mem.zig");
 const State = @import("state.zig").State;
 const KvCodec = @import("state.zig").KvCodec;
 const Rows = @import("../kv/pages.zig").Rows;
@@ -20,6 +21,7 @@ const LayerSnap = struct {
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
+    ledgered: usize = 0, // the arena's bytes in the ledger's `states` (mem.zig)
     pos: usize = 0,
     spans_len: usize = 0, // images so far (they only grow)
     codec: KvCodec = .bf16, // the state's at save (kv_room may switch it later)
@@ -60,11 +62,14 @@ pub const Snapshot = struct {
                 std.mem.sliceAsBytes(l.tail).len + std.mem.sliceAsBytes(l.ple_hist).len +
                 std.mem.sliceAsBytes(l.ple_ring).len;
         }
-        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes, .gdn = gdn };
+        const held = arena.queryCapacity();
+        mem.ram.getPtr(.states).take(held);
+        return .{ .arena = arena, .gpa = gpa, .layers = layers, .copy_bytes = copy_bytes, .gdn = gdn, .ledgered = held };
     }
 
     pub fn deinit(self: *Snapshot) void {
         for (self.layers) |*l| if (l.kv) |*kv| for (kv) |*r| r.deinit(self.gpa);
+        mem.ram.getPtr(.states).give(self.ledgered);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -84,6 +89,9 @@ pub const Snapshot = struct {
             for (&l.kv.?, as.tables()) |*r, src| try r.reserve(self.gpa, src.pages.items.len);
         };
         self.pos = st.pos;
+        // only images this position has reached: a span past it must not survive a restore
+        self.spans_len = 0;
+        while (self.spans_len < st.spans.items.len and st.spans.items[self.spans_len].start < st.pos) self.spans_len += 1;
         self.codec = st.kv_codec;
         self.kv_f32 = st.kv_f32;
         for (self.layers, st.layers) |*l, *ls| {
@@ -95,7 +103,6 @@ pub const Snapshot = struct {
                 for (&l.kv.?, as.tables()) |*r, src| r.assign(src);
                 @memcpy(l.tail, as.tail);
                 l.tail_n = as.tail_n;
-                self.spans_len = st.spans.items.len;
             }
             if (ls.ple) |p| {
                 @memcpy(l.ple_hist, p.hist);

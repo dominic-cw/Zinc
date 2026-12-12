@@ -5,6 +5,8 @@ name: ci
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 env:
   ZIG_VER: "0.17.1"
 jobs:
@@ -16,6 +18,7 @@ jobs:
           git init --object-format=sha256 .
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git fetch --depth=1 origin "${{ github.sha }}"
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
           git checkout --detach FETCH_HEAD
       - name: Zig
         run: |
@@ -47,6 +50,7 @@ jobs:
           git init --object-format=sha256 .
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git fetch --depth=1 origin "${{ github.sha }}"
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
           git checkout --detach FETCH_HEAD
       - name: Zig
         run: |

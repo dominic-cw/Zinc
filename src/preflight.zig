@@ -61,7 +61,7 @@ pub const Sizing = struct {
     threads: u8 = 8,
 };
 
-const CudaProbe = extern struct {
+pub const CudaProbe = extern struct {
     gpu_available: bool,
     gpu_name: [128]u8,
     cc_major: c_int,
@@ -72,6 +72,16 @@ const CudaProbe = extern struct {
     vram_used_bytes: u64,
     pcie_h2d_gbs: f64,
     vram_d2d_gbs: f64,
+    dev_count: c_int = 0,
+    devs: [16]Dev = @splat(.{}),
+
+    pub const Dev = extern struct {
+        name: [128]u8 = @splat(0),
+        cc_major: c_int = 0,
+        cc_minor: c_int = 0,
+        vram_total_bytes: u64 = 0,
+        vram_free_bytes: u64 = 0,
+    };
 };
 
 const CpuFlags = extern struct {
@@ -288,11 +298,28 @@ fn sizeMachine(pf: *Result) void {
     pf.sizing = s;
 }
 
-/// CPU, memory and GPU facts without benchmarks or renicing (zn doctor).
+/// CPU, memory and GPU facts without benchmarks or renicing.
 pub fn probeBasic(io: std.Io, pf: *Result) void {
+    probeHost(io, pf);
+    probeCuda(&pf.cuda, false);
+}
+
+/// CPU and memory only (zn doctor asks the GPU in a child: doctor_gpu.zig).
+pub fn probeHost(io: std.Io, pf: *Result) void {
     probeCpu(io, pf);
     probeMemory(io, pf);
-    zinc_probe_cuda(&pf.cuda, false);
+}
+
+/// hw_probe.c's CUDA probe (a new context), with the stuck-driver line (gpu/init_watch.zig).
+pub fn probeCuda(out: *CudaProbe, bench: bool) void {
+    @import("gpu/init_watch.zig").run(.cuda, zinc_probe_cuda, .{ out, bench });
+}
+
+/// The CUDA driver version code (cuDriverGetVersion, e.g. 12080), or 0 when no driver answered.
+pub fn driverVersionMaybe() u32 {
+    var p = std.mem.zeroes(CudaProbe);
+    probeCuda(&p, false);
+    return @intCast(@max(0, p.driver_version));
 }
 
 pub fn run(io: std.Io, w: *std.Io.Writer, bench: bool, json: bool) !ExitCode {
@@ -303,7 +330,7 @@ pub fn run(io: std.Io, w: *std.Io.Writer, bench: bool, json: bool) !ExitCode {
     probeCpu(io, &pf);
     probeMemory(io, &pf);
     zinc_probe_hugepages(&pf.hugepages);
-    zinc_probe_cuda(&pf.cuda, bench);
+    probeCuda(&pf.cuda, bench);
     zinc_probe_storage(&pf.storage, bench);
     sizeMachine(&pf);
     if (bench) zinc_bench_ddr(pf.sizing.threads, &pf.phys_ids, &pf.ddr_triad_gbs, &pf.ddr_read_gbs);

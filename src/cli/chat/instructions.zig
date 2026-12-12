@@ -15,7 +15,16 @@ pub const Loaded = struct {
     path: []const u8,
     bytes: usize,
     truncated: bool = false,
+    /// The user's own file (or its import), not the project's.
+    home: bool = false,
 };
+
+/// Any file came from the project (the repo, not the user's home): untrusted
+/// text, so the turn starts tainted (the injection gate, tools/loop.zig).
+pub fn fromProject(labels: []const Loaded) bool {
+    for (labels) |l| if (!l.home) return true;
+    return false;
+}
 
 pub const Instructions = struct {
     labels: []Loaded = &.{},
@@ -171,7 +180,7 @@ fn file(st: *State, path: []const u8, origin: Origin, depth: usize, exact: ?[]co
     }
     if (included.len == 0) return;
     try st.blocks.append(a, included);
-    try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated });
+    try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated, .home = origin == .home });
     st.total += included.len;
     if (depth > 0) {
         var lines = std.mem.splitScalar(u8, clean, '\n');
@@ -185,13 +194,13 @@ fn file(st: *State, path: []const u8, origin: Origin, depth: usize, exact: ?[]co
             const target = if (std.fs.path.isAbsolute(rest)) rest else try join(a, parent(path) orelse "/", rest);
             // a project file's imports stay under the project root; a home
             // file's imports stay under home. Never the other way round.
-            try imported(st, target, if (origin == .project) st.root else st.home);
+            try imported(st, target, if (origin == .project) st.root else st.home, origin);
         }
     }
 }
 
 /// An @import: the file's (capped) text as its own headed block, no further expansion.
-fn imported(st: *State, path: []const u8, root: ?[]const u8) !void {
+fn imported(st: *State, path: []const u8, root: ?[]const u8, origin: Origin) !void {
     const a = st.a;
     const raw = (try st.readFile(path, root, null)) orelse return;
     var clean: []u8 = raw;
@@ -207,7 +216,7 @@ fn imported(st: *State, path: []const u8, root: ?[]const u8) !void {
     }
     if (included.len == 0) return;
     try st.blocks.append(a, included);
-    try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated });
+    try st.labels.append(a, .{ .path = path, .bytes = included.len, .truncated = truncated, .home = origin == .home });
     st.total += included.len;
 }
 
@@ -275,6 +284,12 @@ test "loading: home first, git root down to the cwd, nearest last; @imports one 
     }
     try std.testing.expect(std.mem.indexOf(u8, got.text, "second level") == null); // one level only
     try std.testing.expect(std.mem.endsWith(u8, got.labels[got.labels.len - 1].path, "sub/AGENTS.md"));
+    // the two home files are the user's own; the rest (imports too) are the repo's
+    for (got.labels, 0..) |l, i| try std.testing.expectEqual(i < 2, l.home);
+    try std.testing.expect(fromProject(got.labels));
+    // the user's own files alone never taint
+    try std.testing.expect(!fromProject(got.labels[0..2]));
+    try std.testing.expect(!fromProject(&.{}));
 }
 
 test "caps: a long file is cut, the block is cut at the total cap" {

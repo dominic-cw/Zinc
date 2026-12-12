@@ -58,6 +58,7 @@ const Opts = struct {
     gpu: gpu_opt.Spec = .{},
     threads: usize = 1,
     ctx: usize = 1 << 20, // a cap: KV grows as used
+    ctx_given: bool = false, // --ctx: kept as given, even past what a RAM budget holds
     mtp: ?[]const u8 = null,
     spec: usize = 0,
     prompt: ?[]const u8 = null,
@@ -105,7 +106,7 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
     const saved = wizard.loadDeviceConfig(io, home);
     var o: Opts = .{ .threads = @import("../sys/os.zig").defaultThreads(), .ascii_only = saved.ascii_only };
     if (saved.ctx > 0) o.ctx = saved.ctx;
-    if (saved.cpu_only) o.gpu = .{ .mode = .off } else o.gpu.ordinal = saved.gpu_ordinal;
+    if (saved.cpu_only) o.gpu = .{ .mode = .off } else if (saved.n_ordinals > 0) o.gpu = .{ .mode = .on, .ordinal = saved.gpu_ordinal };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -175,7 +176,10 @@ fn parseArgs(io: std.Io, home: []const u8, args: []const []const u8) ?Opts {
             continue;
         }
         o.local = true; // the rest configure the engine
-        if (std.mem.eql(u8, a, "--gpu")) o.gpu = gpu_opt.Spec.parse(v) orelse return null else if (std.mem.eql(u8, a, "--threads")) o.threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return null) else if (std.mem.eql(u8, a, "--ctx")) o.ctx = std.fmt.parseInt(usize, v, 10) catch return null else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return null else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return null else if (std.mem.eql(u8, a, "--spec")) o.spec = std.fmt.parseInt(usize, v, 10) catch return null else return null;
+        if (std.mem.eql(u8, a, "--gpu")) o.gpu = gpu_opt.Spec.parse(v) orelse return null else if (std.mem.eql(u8, a, "--threads")) o.threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return null) else if (std.mem.eql(u8, a, "--ctx")) {
+            o.ctx = std.fmt.parseInt(usize, v, 10) catch return null;
+            o.ctx_given = true;
+        } else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return null else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return null else if (std.mem.eql(u8, a, "--spec")) o.spec = std.fmt.parseInt(usize, v, 10) catch return null else return null;
     }
     return o;
 }
@@ -318,11 +322,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
         return @backingInt(config.ExitCode.pack_invalid);
     };
     engine.startup.mark("experts");
+    // under a RAM budget (zn chat runs local then) the context is what its KV share holds
+    const fit = engine.kv_room.budgetFit(&model);
+    const ctx_cap = engine.kv_room.contextCap(o.ctx, o.ctx_given, fit);
+    engine.placement.want.ctx = ctx_cap; // before the GPU plan
+    @import("../server/friendly_err.zig").ctx_from_ram = fit != null and !o.ctx_given and ctx_cap == fit.?;
     const pool = try engine.Pool.create(gpa, io, o.threads);
     defer pool.destroy();
     var session = try engine.Session.init(gpa, &model, pool);
     defer session.deinit();
-    session.max_context = o.ctx;
+    session.max_context = ctx_cap;
     // a /load-ed or repeated long conversation comes back from disk; this one goes there at exit
     session.conv = try conv_setup.store(io, arena, gpa, home, conv_setup.variant(&ckpt, &model, xbytes orelse &.{}), null);
     defer session.saveConv();
@@ -331,6 +340,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, stdout:
     session.prng = .init(@bitCast(seed_bytes));
     const gpu = gpu_opt.setup(gpa, &model, o.gpu, log) catch return @backingInt(config.ExitCode.usage);
     defer if (gpu) |g| g.deinit();
+    if (!o.ctx_given) if (engine.kv_room.budgetFit(&model)) |f2| {
+        session.max_context = engine.kv_room.contextCap(o.ctx, false, f2);
+    };
     engine.warm.start();
     session.st.gpu = gpu;
     model.preload(gpu);
@@ -438,6 +450,8 @@ const Ctx = struct {
         };
         const got = try instructions_zig.load(x.arena, x.io, x.home, cwd);
         c.instructions = .{ .labels = got.labels, .text = got.text };
+        // a server cannot tell repo files from the user's own system text: say so
+        if (c.eng == .remote) c.eng.remote.project_instructions = instructions_zig.fromProject(got.labels);
         try c.setSystemText(c.system_user);
     }
 
@@ -520,6 +534,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     // the local instructions, loaded exactly as a local -p loads them;
     // --system prepends to them below
     var instructions: []const u8 = "";
+    var from_project = false; // the repo's files (not only the user's own): the turn starts tainted
     {
         const cwd = x.o.cwd orelse blk: {
             var buf: [4096]u8 = undefined;
@@ -528,6 +543,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
         };
         const got = try instructions_zig.load(a, io, x.home, cwd);
         instructions = got.text;
+        from_project = instructions_zig.fromProject(got.labels);
     }
     // the message: -p - already resolved to stdin text in run(); only a bare
     // "-" reaching here means stdin was never read
@@ -569,6 +585,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     // tools gated by --no-tools (the server's saved settings still apply)
     var settings: std.json.ObjectMap = .empty;
     if (instructions.len > 0) try settings.put(a, "instructions", .{ .string = instructions });
+    if (from_project) try settings.put(a, "project_instructions", .{ .bool = true });
     if (x.o.no_tools) try settings.put(a, "tools", .{ .bool = false });
     if (x.o.system) |s| try settings.put(a, "instructions", .{ .string = try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ s, instructions }) });
     if (x.o.think) |th| {
@@ -587,7 +604,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     // stream the turn, rendering in the chosen format; the deadline stops the
     // request by hanging up (the server ends the turn, keeps the partial reply)
     var hl: headless_zig.Headless = .{ .fmt = x.o.out_format, .out = x.stdout, .gpa = x.gpa };
-    var acc: RemoteAcc = .{ .hl = &hl, .deadline = deadline, .io = io };
+    var acc: RemoteAcc = .{ .hl = &hl, .deadline = deadline, .io = io, .port = t.port, .key = t.key };
     acc.a = acc.arena_state.allocator();
     const body = blk: {
         var outer: std.json.ObjectMap = .empty;
@@ -639,6 +656,22 @@ const RemoteAcc = struct {
     truncated: bool = false,
     failed: bool = false,
     err_msg: []const u8 = "",
+    /// The server, for answering a tool_approval (deny: nobody here can ask).
+    port: u16 = 0,
+    key: ?[]const u8 = null,
+    deny: *const fn (r: *RemoteAcc, id: []const u8, conv: []const u8) void = postDeny,
+
+    /// POST /zinc/tools/approve with "deny": the server refuses the call now (the
+    /// model sees why) instead of waiting out its approval timeout (10 min). A 404
+    /// is a wait not registered yet (the event goes out first): try again shortly.
+    fn postDeny(r: *RemoteAcc, id: []const u8, conv: []const u8) void {
+        const body = std.json.Stringify.valueAlloc(r.a, .{ .conversation = conv, .id = id, .decision = "deny" }, .{}) catch return;
+        for (0..40) |_| {
+            const resp = hc.fetch(r.a, "POST", r.port, "/zinc/tools/approve", r.key, body, 10) catch return;
+            if (resp.status != 404) return;
+            @import("../tools/approvals.zig").sleepMs(50);
+        }
+    }
 
     fn deinit(r: *RemoteAcc) void {
         r.text.deinit(r.a);
@@ -689,12 +722,15 @@ const RemoteAcc = struct {
                 if (v != .object) continue;
                 if (is_zinc) {
                     // tool_start/tool_end ride as zinc events: forward them in
-                    // stream-json (the headless sink writes the line); a
-                    // tool_approval here means the server's manual mode asked
-                    // and nobody can answer: surface it as a failed outcome
-                    if (std.mem.indexOf(u8, d, "\\\"tool_approval\\\"") != null) {
-                        r.failed = true;
-                        r.err_msg = "a tool call needs approval; headless mode cannot ask";
+                    // stream-json (the headless sink writes the line). A
+                    // tool_approval (the server's manual mode, or the injection
+                    // gate in any mode) nobody here can answer: deny it at once,
+                    // as a local headless run refuses such a call, and go on
+                    const typ = v.object.get("type") orelse .null;
+                    if (typ == .string and std.mem.eql(u8, typ.string, "tool_approval")) {
+                        const id = v.object.get("id") orelse .null;
+                        const conv = v.object.get("conversation") orelse .null;
+                        if (id == .string) r.deny(r, id.string, if (conv == .string) conv.string else "");
                         continue;
                     }
                     if (r.hl.fmt == .stream_json) try r.hl.sink().send(.{ .zinc = d });
@@ -754,6 +790,33 @@ const RemoteAcc = struct {
         r.decode_ns = @intFromFloat(@max(0, dms * 1e6));
     }
 };
+
+test "remote -p: a tool_approval is denied at once, not left to the server's timeout" {
+    const Rec = struct {
+        var calls: usize = 0;
+        var id_ok = false;
+        var conv_ok = false;
+        fn deny(_: *RemoteAcc, id: []const u8, conv: []const u8) void {
+            calls += 1;
+            id_ok = std.mem.eql(u8, id, "t1");
+            conv_ok = std.mem.eql(u8, conv, "c9");
+        }
+    };
+    Rec.calls = 0;
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var hl: headless_zig.Headless = .{ .fmt = .text, .out = &w, .gpa = std.testing.allocator };
+    var acc: RemoteAcc = .{ .hl = &hl, .deadline = .{}, .io = std.testing.io, .deny = Rec.deny };
+    acc.a = acc.arena_state.allocator();
+    defer acc.deinit();
+    // the conversations SSE carries zinc events as plain JSON
+    try std.testing.expect(!try acc.event("event: zinc\ndata: {\"type\":\"tool_approval\",\"id\":\"t1\",\"name\":\"mcp__x__y\",\"args\":{},\"conversation\":\"c9\"}"));
+    try std.testing.expectEqual(@as(usize, 1), Rec.calls);
+    try std.testing.expect(Rec.id_ok and Rec.conv_ok);
+    try std.testing.expect(!acc.failed); // the model sees the refusal; the run goes on
+    _ = try acc.event("event: zinc\ndata: {\"type\":\"tool_start\",\"id\":\"t2\"}");
+    try std.testing.expectEqual(@as(usize, 1), Rec.calls); // only approvals are answered
+}
 
 test "item 8: -p never auto-starts; --prompt may" {
     var o: Opts = .{};

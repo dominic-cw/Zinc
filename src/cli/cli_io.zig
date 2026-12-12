@@ -4,15 +4,22 @@ const std = @import("std");
 const config = @import("../config.zig");
 
 /// `zn <cmd>: unknown flag '<flag>'\n<usage>` (usage as-is, one line or more), exit code.
+/// The flag name is the user's own text: it goes out unmirrored (never into a
+/// telemetry ring), whatever writer the caller passes.
 pub fn badFlag(out: *std.Io.Writer, cmd: []const u8, flag: []const u8, usage: []const u8) !u8 {
-    if (flag.len > 0) try out.print("zn {s}: unknown flag '{s}'\n", .{ cmd, flag });
-    try out.writeAll(usage);
-    try out.flush();
+    // the flag name is user text: never let it into a telemetry ring
+    var ub: [256]u8 = undefined;
+    var un = @import("telemetry.zig").Unmirrored.init(out, &ub);
+    const w = &un.w;
+    if (flag.len > 0) try w.print("zn {s}: unknown flag '{s}'\n", .{ cmd, flag });
+    try w.writeAll(usage);
+    try w.flush();
     return @backingInt(config.ExitCode.usage);
 }
 
 /// The error for a `?Opts` parse that failed: name the first dash arg (the usual
-/// `-n` [value] typo); with none, just the usage. Callers pass one or more lines.
+/// `-n` [value] typo); with none, just the usage (unmirrored: callers pass it as
+/// stderr, and the usage itself carries no user text).
 pub fn badFlagFromArgs(out: *std.Io.Writer, cmd: []const u8, args: []const []const u8, usage: []const u8) !u8 {
     for (args) |a| if (std.mem.startsWith(u8, a, "-") and a.len > 1) return badFlag(out, cmd, a, usage);
     try out.writeAll(usage);
@@ -62,12 +69,29 @@ pub fn badBenchNoArgs(sub: []const u8, args: []const []const u8, out: *std.Io.Wr
     return @as(?u8, try badFlag(out, cmd, args[0], usage));
 }
 
-/// `zn bench experts`: no arguments, or exactly `--prefill-gpu`.
-pub fn badBenchExperts(args: []const []const u8, out: *std.Io.Writer) !?u8 {
-    if (args.len == 0) return null;
-    if (args.len == 1 and std.mem.eql(u8, args[0], "--prefill-gpu")) return null;
-    const bad = if (std.mem.eql(u8, args[0], "--prefill-gpu")) args[1] else args[0];
-    return @as(?u8, try badFlag(out, "bench experts", bad, "usage: zn bench experts [--prefill-gpu]\n"));
+pub const BenchExperts = struct { threads: usize = 0, prefill_gpu: bool = false }; // threads 0: the default
+const bench_experts_usage = "usage: zn bench experts [--threads N] [--prefill-gpu]\n" ++
+    "  --threads N  pool threads (default: zn gen's here, half the logical CPUs; a Mac's P-cores)\n";
+
+/// `zn bench experts [--threads N] [--prefill-gpu]`; null: bad arguments (badBenchExperts).
+pub fn parseBenchExperts(args: []const []const u8) ?BenchExperts {
+    var o: BenchExperts = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--prefill-gpu")) {
+            o.prefill_gpu = true;
+        } else if (std.mem.eql(u8, args[i], "--threads") and i + 1 < args.len) {
+            i += 1;
+            o.threads = std.fmt.parseInt(usize, args[i], 10) catch return null;
+            if (o.threads == 0) return null;
+        } else return null;
+    }
+    return o;
+}
+
+/// The usage error for arguments parseBenchExperts refused.
+pub fn badBenchExperts(args: []const []const u8, out: *std.Io.Writer) !u8 {
+    return badFlagFromArgsKnown(out, "bench experts", args, bench_experts_usage, &.{ "--threads", "--prefill-gpu" });
 }
 
 /// stdout/stderr as streaming writers. The default File.Writer is positional:
@@ -135,12 +159,15 @@ test "bench subcommands: extra args name the flag, show usage, exit nonzero" {
     }
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
+    try testing.expect(parseBenchExperts(&.{"--bogus"}) == null);
     const code = try badBenchExperts(&.{"--bogus"}, &out.writer);
-    try testing.expectEqual(@as(u8, @backingInt(config.ExitCode.usage)), code.?);
+    try testing.expectEqual(@as(u8, @backingInt(config.ExitCode.usage)), code);
     try testing.expect(std.mem.indexOf(u8, out.written(), "zn bench experts: unknown flag '--bogus'\n") != null);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn bench experts") != null);
-    var ok: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer ok.deinit();
-    try testing.expect(try badBenchExperts(&.{"--prefill-gpu"}, &ok.writer) == null);
-    try testing.expect(try badBenchExperts(&.{}, &ok.writer) == null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn bench experts [--threads N] [--prefill-gpu]") != null);
+    try testing.expectEqual(BenchExperts{}, parseBenchExperts(&.{}).?);
+    try testing.expectEqual(BenchExperts{ .prefill_gpu = true }, parseBenchExperts(&.{"--prefill-gpu"}).?);
+    try testing.expectEqual(BenchExperts{ .threads = 4 }, parseBenchExperts(&.{ "--threads", "4" }).?);
+    try testing.expectEqual(BenchExperts{ .threads = 4, .prefill_gpu = true }, parseBenchExperts(&.{ "--prefill-gpu", "--threads", "4" }).?);
+    for ([_][]const []const u8{ &.{"--threads"}, &.{ "--threads", "0" }, &.{ "--threads", "x" }, &.{ "--prefill-gpu", "--x" } }) |a|
+        try testing.expect(parseBenchExperts(a) == null);
 }

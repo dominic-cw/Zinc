@@ -596,7 +596,7 @@ test "experts split into row ranges give exactly the whole-matrix result" {
     const pool = try Pool.create(gpa, std.testing.io, 4);
     defer pool.destroy();
     for ([_]?*Pool{ null, pool }) |pl| {
-        for ([_]usize{ 1, 3, 4 }) |parts| {
+        for ([_]usize{ 1, 2, 3, 4 }) |parts| {
             var gu: [sel.len * 2 * I]f32 = undefined;
             var got: [sel.len * H]f32 = undefined;
             experts(pl, l, &sel, &aq, &sum, &scale, I, H, parts, &gu, &got);

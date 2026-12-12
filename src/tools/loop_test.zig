@@ -601,7 +601,7 @@ test "manual mode: a denied call reaches the model as denied" {
     try testing.expect(std.mem.indexOf(u8, p1, "The user denied this tool call.") != null);
 }
 
-test "auto mode: an MCP tool runs without asking, before and after untrusted content" {
+test "auto mode: an MCP tool runs without asking until untrusted content taints the turn" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -619,12 +619,12 @@ test "auto mode: an MCP tool runs without asking, before and after untrusted con
     var o1 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s1, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &d1, .f = Allow.f, .tick = Allow.tick });
     defer o1.deinit();
     try testing.expect(std.mem.indexOf(u8, d1.log.log.items, "tool_approval") == null);
-    // a file read taints the turn: the MCP call after it still runs, marked untrusted
+    // a file read taints the turn: the MCP call after it now asks (and runs on allow)
     var s2: Script = .{ .tok = &tok, .replies = &.{ call_rf, mcp, "done" } };
     var d2: Allow = .{ .log = .{ .a = a } };
     var o2 = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &s2, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &d2, .f = Allow.f, .tick = Allow.tick });
     defer o2.deinit();
-    try testing.expect(std.mem.indexOf(u8, d2.log.log.items, "tool_approval") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, d2.log.log.items, "\"type\":\"tool_approval\""));
     try testing.expect(o2.tainted and o2.steps[1].ok);
 }
 
@@ -662,45 +662,124 @@ const Allow = struct {
     }
 };
 
-/// How many approvals one call of `name` asks for in `mode`, with untrusted content in or not.
-fn asks(name: []const u8, mode: @import("settings.zig").Mode, tainted: bool) !usize {
+/// One gated call's outcome: approvals asked, whether it ran, the model-facing text.
+const GateRes = struct { approvals: usize, ok: bool, text: []const u8, starts: usize, tainted: bool };
+
+fn gateAsks(a: std.mem.Allocator, name: []const u8, mode: @import("settings.zig").Mode, tainted: bool, can_ask: bool, allowed_url: ?[]const u8, instructions_tainted: bool, parallel: bool) !GateRes {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    const aa = arena.allocator();
     var tok = try fixture.tokenizer(testing.allocator);
     defer tok.deinit();
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     const schema = "{}";
     try reg.add(.{ .name = "web_search", .description = "s", .schema = schema, .untrusted = true, .free = true, .call = Echo.call });
-    try reg.add(.{ .name = "fetch_url", .description = "f", .schema = schema, .untrusted = true, .free = true, .call = Echo.call });
+    try reg.add(.{ .name = "fetch_url", .description = "f", .schema = schema, .verb = "Reading", .subject = "url", .untrusted = true, .free = true, .call = Echo.call });
     try reg.add(.{ .name = "read_file", .description = "r", .schema = schema, .untrusted = true, .call = Echo.call });
     try reg.add(.{ .name = "run_code", .description = "c", .schema = schema, .call = Echo.call });
     try reg.add(.{ .name = "mcp__s__t", .description = "m", .schema = schema, .untrusted = true, .call = Echo.call });
     const tenv: tool.Env = .{};
-    const call = try std.fmt.allocPrint(a, "<tool_call>\n<function={s}>\n</function>\n</tool_call>", .{name});
+    const call = if (std.mem.eql(u8, name, "fetch_url"))
+        try aa.dupe(u8, "<tool_call>\n<function=fetch_url>\n<parameter=url>\nhttps://example.org/new\n</parameter>\n</function>\n</tool_call>")
+    else
+        try std.fmt.allocPrint(aa, "<tool_call>\n<function={s}>\n</function>\n</tool_call>", .{name});
     var s: Script = .{ .tok = &tok, .replies = &.{ call, "done" } };
-    var d: Allow = .{ .log = .{ .a = a } };
+    var d: Allow = .{ .log = .{ .a = aa } };
+    var ev: Events = .{ .a = aa };
     var o: loop.Outcome = .{ .arena = .init(testing.allocator) };
     defer o.deinit();
     o.tainted = tainted;
-    try loop.runInto(&o, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = Script.step }, .reg = &reg, .tenv = &tenv, .mode = mode }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false, .conversation = "m1" }, .{ .ctx = &d, .f = Allow.f, .tick = Allow.tick });
-    try testing.expect(o.steps[0].ok);
-    return std.mem.count(u8, d.log.log.items, "\"type\":\"tool_approval\"");
+    if (allowed_url) |u| try o.allowUrl(u);
+    try loop.runInto(&o, .{ .tok = &tok, .gen = .{ .ctx = &s, .step = Script.step }, .reg = &reg, .tenv = &tenv, .mode = mode, .parallel = parallel }, .{ .prompt = try tok.encode(aa, "hi"), .thinking = false, .conversation = "m1", .project_instructions = instructions_tainted }, if (can_ask) .{ .ctx = &d, .f = Allow.f, .tick = Allow.tick } else .{ .ctx = &ev, .f = Events.f, .can_ask = false });
+    const log = if (can_ask) d.log.log.items else ev.log.items;
+    return .{ .approvals = std.mem.count(u8, log, "\"type\":\"tool_approval\""), .ok = o.steps.len > 0 and o.steps[0].ok, .text = try a.dupe(u8, if (o.steps.len > 0) o.steps[0].text else ""), .starts = std.mem.count(u8, log, "\"type\":\"tool_start\""), .tainted = o.tainted };
 }
 
-test "approvals per tool per mode: search and fetch never ask, the rest follow the mode" {
-    for ([_]bool{ false, true }) |tainted| {
-        for ([_][]const u8{ "web_search", "fetch_url" }) |n| {
-            try testing.expectEqual(@as(usize, 0), try asks(n, .manual, tainted));
-            try testing.expectEqual(@as(usize, 0), try asks(n, .auto, tainted));
-        }
-        for ([_][]const u8{ "read_file", "run_code", "mcp__s__t" }) |n| try testing.expectEqual(@as(usize, 1), try asks(n, .manual, tainted));
-        for ([_][]const u8{ "read_file", "run_code", "mcp__s__t" }) |n| try testing.expectEqual(@as(usize, 0), try asks(n, .auto, tainted));
+/// How many approvals one call of `name` asks for in `mode`, with untrusted content in or not.
+fn asks(name: []const u8, mode: @import("settings.zig").Mode, tainted: bool) !usize {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const r = try gateAsks(arena.allocator(), name, mode, tainted, true, null, false, false);
+    try testing.expect(r.ok);
+    return r.approvals;
+}
+
+test "approvals per tool per mode: the taint gate asks for new fetches and MCP in every mode" {
+    // untainted: exactly as before (search/fetch free; the rest follow the mode)
+    for ([_][]const u8{ "web_search", "fetch_url" }) |n| {
+        try testing.expectEqual(@as(usize, 0), try asks(n, .manual, false));
+        try testing.expectEqual(@as(usize, 0), try asks(n, .auto, false));
     }
-    // Auto mode never prompts, MCP included
-    try testing.expectEqual(@as(usize, 0), try asks("mcp__s__t", .auto, false));
-    try testing.expectEqual(@as(usize, 0), try asks("mcp__s__t", .auto, true));
+    for ([_][]const u8{ "read_file", "run_code", "mcp__s__t" }) |n| try testing.expectEqual(@as(usize, 1), try asks(n, .manual, false));
+    for ([_][]const u8{ "read_file", "run_code", "mcp__s__t" }) |n| try testing.expectEqual(@as(usize, 0), try asks(n, .auto, false));
+    // tainted: web_search still free; fetch_url to a new URL and any MCP call ask
+    // in every mode; everything else follows the mode as before
+    try testing.expectEqual(@as(usize, 0), try asks("web_search", .manual, true));
+    try testing.expectEqual(@as(usize, 0), try asks("web_search", .auto, true));
+    try testing.expectEqual(@as(usize, 1), try asks("fetch_url", .manual, true));
+    try testing.expectEqual(@as(usize, 1), try asks("fetch_url", .auto, true));
+    try testing.expectEqual(@as(usize, 1), try asks("mcp__s__t", .manual, true));
+    try testing.expectEqual(@as(usize, 1), try asks("mcp__s__t", .auto, true));
+    for ([_][]const u8{ "read_file", "run_code" }) |n| {
+        try testing.expectEqual(@as(usize, 1), try asks(n, .manual, true));
+        try testing.expectEqual(@as(usize, 0), try asks(n, .auto, true));
+    }
+}
+
+test "taint gate: an allowed URL does not ask, a new one does; instructions taint counts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = "https://example.org/new";
+    for ([_]@import("settings.zig").Mode{ .auto, .manual }) |mode| {
+        // tainted + already-allowed URL: no prompt, runs
+        var r = try gateAsks(a, "fetch_url", mode, true, true, url, false, false);
+        try testing.expectEqual(@as(usize, 0), r.approvals);
+        try testing.expect(r.ok);
+        // tainted + new URL: one prompt, then runs on allow (also in parallel, via runRound)
+        r = try gateAsks(a, "fetch_url", mode, true, true, null, false, false);
+        try testing.expectEqual(@as(usize, 1), r.approvals);
+        try testing.expect(r.ok);
+        r = try gateAsks(a, "fetch_url", mode, true, true, null, false, true);
+        try testing.expectEqual(@as(usize, 1), r.approvals);
+        try testing.expect(r.ok);
+        // untainted + new URL: unchanged, no prompt
+        r = try gateAsks(a, "fetch_url", mode, false, true, null, false, false);
+        try testing.expectEqual(@as(usize, 0), r.approvals);
+        try testing.expect(r.ok);
+    }
+    // AGENTS.md/CLAUDE.md instructions in the prompt taint the turn from the start
+    const ri = try gateAsks(a, "fetch_url", .auto, false, true, null, true, false);
+    try testing.expectEqual(@as(usize, 1), ri.approvals);
+    try testing.expect(ri.ok and ri.tainted);
+    const rm = try gateAsks(a, "mcp__s__t", .auto, false, true, null, true, false);
+    try testing.expectEqual(@as(usize, 1), rm.approvals);
+    try testing.expect(rm.ok);
+}
+
+test "taint gate: a client that cannot ask is refused with the reason, nothing runs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rf = try gateAsks(a, "fetch_url", .auto, true, false, null, false, false);
+    try testing.expectEqual(@as(usize, 0), rf.approvals);
+    try testing.expectEqual(@as(usize, 0), rf.starts); // never started
+    try testing.expect(!rf.ok);
+    try testing.expect(std.mem.indexOf(u8, rf.text, "blocked: this turn read untrusted content; fetch_url to example.org needs approval") != null);
+    const rm = try gateAsks(a, "mcp__s__t", .auto, true, false, null, false, false);
+    try testing.expect(!rm.ok and rm.starts == 0);
+    try testing.expect(std.mem.indexOf(u8, rm.text, "blocked: this turn read untrusted content; mcp__s__t needs approval") != null);
+    // instructions-tainted, no-ask client: same refusal
+    const ri = try gateAsks(a, "fetch_url", .auto, false, false, null, true, false);
+    try testing.expect(!ri.ok and ri.starts == 0);
+    try testing.expect(std.mem.indexOf(u8, ri.text, "blocked: this turn read untrusted content; fetch_url to example.org") != null);
+    // untainted + no-ask client in auto: unchanged, the fetch runs
+    const ru = try gateAsks(a, "fetch_url", .auto, false, false, null, false, false);
+    try testing.expect(ru.ok and ru.starts == 1);
+    // tainted + allowed URL + no-ask client: runs (no approval needed)
+    const ra = try gateAsks(a, "fetch_url", .auto, true, false, "https://example.org/new", false, false);
+    try testing.expect(ra.ok and ra.starts == 1);
 }
 
 const Slow = struct {
@@ -785,7 +864,7 @@ test "parallel round: 3 calls meet at a barrier, order kept, run_code stays seri
         }
     };
     _ = slowTool;
-    try reg.add(.{ .name = "fetch_url", .description = "f", .schema = "{}", .verb = "Reading", .subject = "path", .untrusted = true, .free = true, .ctx = &slow, .call = struct {
+    try reg.add(.{ .name = "fetch_url", .description = "f", .schema = "{}", .verb = "Reading", .subject = "path", .free = true, .ctx = &slow, .call = struct {
         fn f(t: *const tool.Tool, c: *tool.Ctx, args: std.json.ObjectMap) anyerror!tool.Result {
             const s: *Slow = @ptrCast(@alignCast(t.ctx.?));
             return s.work(false, c, args);

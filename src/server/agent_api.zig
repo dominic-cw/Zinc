@@ -23,11 +23,17 @@ pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, 
     if (cfg.tools == null or api == .openai) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    if (turn_mode.classify(arena.allocator(), req).tools == .all) return true;
-    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |o| req[o + 4 ..] else return false;
-    const v = std.json.parseFromSliceLeaky(Value, arena.allocator(), body, .{}) catch return false;
-    if (v != .object) return false;
-    const opt = srv_tools.parse(arena.allocator(), api, v.object) catch return true; // its 400
+    const root = turn_mode.bodyJson(arena.allocator(), req);
+    return wantsWith(arena.allocator(), cfg, turn_mode.classifyWith(req, root), root, api);
+}
+
+/// wants, for a request classified and parsed already (`root`: its object, else null;
+/// `a`: an arena).
+pub fn wantsWith(a: std.mem.Allocator, cfg: http.ServerConfig, t: turn_mode.Turn, root: ?Value, api: chat.Api) bool {
+    if (cfg.tools == null or api == .openai) return false;
+    if (t.tools == .all) return true;
+    const r = root orelse return false;
+    const opt = srv_tools.parse(a, api, r.object) catch return true; // its 400
     return opt.any();
 }
 

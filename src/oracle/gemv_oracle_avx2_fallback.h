@@ -6,7 +6,6 @@
 #include <string.h>
 
 void quarry_gemv_bp3_avx2(const QuarryBp3Matrix *m, const int8_t *a, const int32_t *s, const float *c, float *y) { quarry_gemv_bp3_oracle(m, a, s, c, y); }
-void quarry_gemv_bp2_avx2(const QuarryBp2Matrix *m, const int8_t *a, const int32_t *s, float c, float *y) { quarry_gemv_bp2_oracle(m, a, s, c, y); }
 void zinc_gemv_bp2g_avx2(const QuarryBp2Matrix *m, const int8_t *a, const int32_t *s, const float *c, float *y) { zinc_gemv_bp2g_oracle(m, a, s, c, y); }
 void zinc_gemv_q4_avx2(const ZincQ4Matrix *m, const int8_t *a, const int32_t *s, const float *c, float *y) { zinc_gemv_q4_oracle(m, a, s, c, y); }
 void zinc_gemv_q8_avx2(const ZincQ8Matrix *m, const int8_t *a, const int32_t *s, const float *c, float *y) { zinc_gemv_q8_oracle(m, a, s, c, y); }

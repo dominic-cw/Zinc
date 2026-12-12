@@ -156,11 +156,34 @@ pub fn sysctlInt(name: [*:0]const u8) ?i64 {
     return if (v < 0) null else v;
 }
 
-/// Worker threads by default: one a core (CPUs / 2 with SMT); on Apple chips the
-/// performance cores only, as a barrier waits for the slowest thread.
+/// Worker threads by default: one a core (CPUs / 2 with SMT, all CPUs without it); on Apple
+/// chips the performance cores only, as a barrier waits for the slowest thread.
 pub fn defaultThreads() usize {
     if (darwin) if (sysctlInt("hw.perflevel0.physicalcpu")) |p| return @intCast(@max(1, p));
-    return @max(1, (std.Thread.getCpuCount() catch 2) / 2);
+    const n = std.Thread.getCpuCount() catch 2;
+    return @max(1, if (linux and !smtActive()) n else n / 2);
+}
+
+/// Linux: whether SMT siblings run (/sys/devices/system/cpu/smt/active). A 4-core/4-thread
+/// CPU reports 0 and must not lose half its cores. Unknown (old kernel): assume SMT.
+fn smtActive() bool {
+    if (!linux) return true;
+    const fd = std.c.open("/sys/devices/system/cpu/smt/active", .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return true;
+    defer _ = std.c.close(fd);
+    var b: [8]u8 = undefined;
+    const n = std.c.read(fd, &b, b.len);
+    return smtFromText(if (n > 0) b[0..@intCast(n)] else "");
+}
+
+fn smtFromText(t: []const u8) bool {
+    return !(t.len > 0 and t[0] == '0');
+}
+
+test "SMT off halves nothing; on or unknown halves" {
+    try std.testing.expect(!smtFromText("0\n"));
+    try std.testing.expect(smtFromText("1\n"));
+    try std.testing.expect(smtFromText(""));
 }
 
 extern "c" fn zinc_free_bytes(path: [*:0]const u8) u64;

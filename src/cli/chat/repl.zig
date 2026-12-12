@@ -214,7 +214,7 @@ pub const Chat = struct {
         var r = (if (more) c.eng.local.cont(c.disp.sink()) else c.eng.reply(&c.convo, c.disp.sink())) catch |e| {
             c.disp.end() catch {};
             switch (e) {
-                error.ContextTooLong => try c.fail("this conversation is longer than the context ({d} tokens): /undo or /clear, or restart with a larger --ctx", .{c.eng.limit()}),
+                error.ContextTooLong => try c.fail("this conversation is longer than the context ({d} tokens): /undo or /clear, or restart with {s}", .{ c.eng.limit(), if (@import("../../server/friendly_err.zig").ctx_from_ram) "more RAM (--ram N; the context is what the RAM budget holds)" else "a larger --ctx" }),
                 error.Server => try c.fail("{s}", .{c.eng.remote.err_msg}),
                 error.ContextTooLargeForMemory => {
                     var buf: [512]u8 = undefined;

@@ -19,6 +19,8 @@ pub fn findNvcc(io: std.Io) ?[]const u8 {
     return null;
 }
 
+pub const Telemetry = enum { off, on };
+
 pub const DeviceMode = enum { auto, cpu, single_gpu, multi_gpu };
 
 pub const max_gpus = 16;
@@ -52,6 +54,10 @@ pub const SavedConfig = struct {
     /// Caps on the RAM and VRAM serve plans with, MiB (0: what is free).
     ram_mib: u64 = 0,
     vram_mib: u64 = 0,
+    /// Opt-in error reports (cli/telemetry.zig): off unless explicitly turned on.
+    telemetry: Telemetry = .off,
+    /// `zn setup` asked the telemetry question once and remembers the answer.
+    telemetry_asked: bool = false,
 
     pub fn experts(self: *const SavedConfig) []const u8 {
         return self.experts_buf[0..self.experts_len];
@@ -136,6 +142,12 @@ pub fn parseConfig(raw: []const u8) SavedConfig {
     if (o.get("mtp")) |x| if (x == .string) {
         cfg.mtp = std.meta.stringToEnum(@TypeOf(cfg.mtp), x.string) orelse .auto;
     };
+    if (o.get("telemetry")) |x| if (x == .string) {
+        cfg.telemetry = std.meta.stringToEnum(Telemetry, x.string) orelse .off;
+    };
+    if (o.get("telemetry_asked")) |x| if (x == .bool) {
+        cfg.telemetry_asked = x.bool;
+    };
     inline for (.{ "ram_mib", "vram_mib" }) |k| if (o.get(k)) |x| if (x == .integer) {
         @field(cfg, k) = std.math.cast(u64, x.integer) orelse 0;
     };
@@ -155,7 +167,7 @@ pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
     }
     try w.print(",\n  \"ascii_only\": {},\n  \"ctx\": {d},\n  \"host\": \"{d}.{d}.{d}.{d}\",\n  \"tailscale\": {},\n  \"experts\": ", .{ cfg.ascii_only, cfg.ctx, cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.tailscale });
     try std.json.Stringify.value(cfg.experts(), .{}, &w);
-    try w.print(",\n  \"mtp\": \"{t}\",\n  \"ram_mib\": {d},\n  \"vram_mib\": {d}\n}}\n", .{ cfg.mtp, cfg.ram_mib, cfg.vram_mib });
+    try w.print(",\n  \"mtp\": \"{t}\",\n  \"ram_mib\": {d},\n  \"vram_mib\": {d},\n  \"telemetry\": \"{t}\",\n  \"telemetry_asked\": {}\n}}\n", .{ cfg.mtp, cfg.ram_mib, cfg.vram_mib, cfg.telemetry, cfg.telemetry_asked });
     return w.buffered();
 }
 
@@ -172,6 +184,9 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
     var dir_buf: [512]u8 = undefined;
     const dir_path = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ home, config.dataDirName(io, home) });
     try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    @import("../server/settings_api.zig").privateDir(arena.allocator(), io, dir_path);
 
     var file_buf: [512]u8 = undefined;
     const file_path = try std.fmt.bufPrint(&file_buf, "{s}/config.json", .{dir_path});
@@ -181,11 +196,15 @@ pub fn saveDeviceConfig(io: std.Io, home: []const u8, cfg: SavedConfig) !void {
     // keys this version does not know (another tool's) are kept
     var old_buf: [64 << 10]u8 = undefined;
     const old = std.Io.Dir.cwd().readFile(io, file_path, &old_buf) catch "";
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
     const merged = mergeJson(arena.allocator(), old, content) catch content;
     const tmp = try std.fmt.allocPrint(arena.allocator(), "{s}.tmp", .{file_path});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = merged });
+    // 0600: it may hold the API key (api_key)
+    const win = @import("builtin").os.tag == .windows;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = merged, .flags = .{ .permissions = if (win) .default_file else .fromMode(0o600) } });
+    if (comptime !win) {
+        const z = try arena.allocator().dupeSentinel(u8, tmp, 0);
+        _ = std.c.chmod(z, 0o600); // an old .tmp left behind keeps its mode otherwise
+    }
     try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), file_path, io);
 }
 
@@ -309,13 +328,17 @@ pub fn runWizard(io: std.Io, alloc: std.mem.Allocator, list_only: bool, auto: bo
     cfg.tailscale = try tailscaleAsk(ask, out, cfg.tailscale);
     try showPlan(io, alloc, cfg, gpus, data_dir, out);
     try saveDeviceConfig(io, home, cfg);
+    // telemetry: asked once, after the main setup (cli/telemetry.zig); --yes never turns it on
+    _ = @import("telemetry.zig").setupAsk(ask, out, home, io, alloc, cfg.telemetry == .on) catch {};
+    // the answer is already in the file; re-read so the saved line below stays true
+    cfg = loadDeviceConfig(io, home);
     if (cfg.n_ordinals == 0) {
         try out.print("zn: saved {t}{s} -> {s}/config.json\n", .{ cfg.mode, if (cfg.cpu_only) "" else " (all GPUs)", data_dir });
     } else {
         try out.print("zn: saved {t} {any} -> {s}/config.json\n", .{ cfg.mode, cfg.gpus(), data_dir });
     }
     if (try @import("running.zig").ensureKey(io, alloc, data_dir)) |p| {
-        try out.print("zn: made an API key (needed for MCP edits and restarts, and remote clients) -> {s}\n", .{p});
+        try out.print("zn: made an API key (needed for MCP edits, restarts, remote clients, and Tailscale devices beyond chat) -> {s}\n", .{p});
         alloc.free(p);
     }
     if (try setup.smokeTest(io, alloc, data_dir, out)) {
@@ -333,14 +356,16 @@ fn keepServeChoices(cfg: *SavedConfig, old: SavedConfig) void {
     cfg.mtp = old.mtp;
     cfg.ram_mib = old.ram_mib;
     cfg.vram_mib = old.vram_mib;
+    cfg.telemetry = old.telemetry;
+    cfg.telemetry_asked = old.telemetry_asked;
 }
 
 /// "Also reachable over Tailscale?" when this machine has a Tailscale address.
 fn tailscaleAsk(ask: setup.Ask, out: *std.Io.Writer, current: bool) !bool {
     const a = @import("../server/access.zig").tailscaleAddr() orelse return current;
     if (ask.auto) return current;
-    var q: [128]u8 = undefined;
-    const text = try std.fmt.bufPrint(&q, "\nAlso reachable over Tailscale (http://{d}.{d}.{d}.{d}:8080, no key on the tailnet)?", .{ a[0], a[1], a[2], a[3] });
+    var q: [160]u8 = undefined;
+    const text = try std.fmt.bufPrint(&q, "\nAlso reachable over Tailscale (http://{d}.{d}.{d}.{d}:8080; tailnet devices chat without the key, the rest needs it)?", .{ a[0], a[1], a[2], a[3] });
     return ask.yes(out, text, current);
 }
 
@@ -351,7 +376,8 @@ fn showPlan(io: std.Io, alloc: std.mem.Allocator, cfg: SavedConfig, gpus: []cons
     const mtp_path = try std.fmt.allocPrint(alloc, "{s}/models/mtp.safetensors", .{data_dir});
     const mtp = if (std.Io.Dir.cwd().statFile(io, mtp_path, .{})) |_| true else |_| false;
     try out.writeAll("\n\x1b[36mPlan\x1b[0m \x1b[2m(VRAM and RAM free now; `zn plan` shows it again)\x1b[0m\n  ");
-    try plan.dry(io, alloc, .{ .ctx = cfg.ctx, .sessions = 3, .mtp = mtp }, vram, null, false, out);
+    // ctx 0: what the RAM budget holds (serve's default on a small box), at most 1M
+    try plan.dry(io, alloc, .{ .ctx = if (cfg.ctx > 0) cfg.ctx else 1 << 20, .sessions = 3, .mtp = mtp }, vram, null, false, out);
 }
 
 test {
@@ -375,6 +401,8 @@ test "config: current format round trip" {
     try std.testing.expectEqual(@as(usize, 131072), back.ctx);
     cfg.host = .{ 0, 0, 0, 0 };
     cfg.tailscale = true;
+    cfg.telemetry = .on;
+    cfg.telemetry_asked = true;
     try std.testing.expect(cfg.setExperts("/x/\"e\".q4x"));
     cfg.mtp = .off;
     cfg.ram_mib = 24576;
@@ -382,6 +410,8 @@ test "config: current format round trip" {
     try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, more.host);
     try std.testing.expect(more.tailscale and more.mtp == .off and more.ram_mib == 24576 and more.vram_mib == 0);
     try std.testing.expectEqualStrings("/x/\"e\".q4x", more.experts());
+    try std.testing.expectEqual(Telemetry.on, more.telemetry);
+    try std.testing.expect(more.telemetry_asked);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const m = try mergeJson(arena.allocator(), "{\"other\": 1, \"ctx\": 5}", "{\"ctx\": 7}");

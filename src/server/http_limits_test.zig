@@ -71,6 +71,107 @@ test "a body that stops short of Content-Length gets 408 at the deadline" {
     try std.testing.expect(ms >= 250 and ms < 5000);
 }
 
+test "a refused peer gets its 401 after the headers: a 16 MB body is never waited for" {
+    try http.ignoreSigpipe(null);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
+    const req = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 16000000\r\n\r\n[0,";
+    try std.testing.expectEqual(@as(isize, req.len), libc.write(fds[1], req, req.len));
+    const t0 = std.Io.Clock.awake.now(std.testing.io);
+    http.connection(std.testing.allocator, .{ .api_key = "k", .test_peer = .other, .read_timeout_ms = 4000 }, fds[0]);
+    const ms = t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds();
+    var buf: [64]u8 = undefined;
+    const n = libc.read(fds[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expectEqualStrings("401", status(buf[0..@intCast(n)]));
+    try std.testing.expect(ms < 2500); // not the 4 s read deadline
+}
+
+/// `[0,0,...,0]`, `n` values.
+fn zeros(a: std.mem.Allocator, n: usize) ![]u8 {
+    const b = try a.alloc(u8, 2 * n + 1);
+    @memset(b, ',');
+    b[0] = '[';
+    for (0..n) |i| b[1 + 2 * i] = '0';
+    b[b.len - 1] = ']';
+    return b;
+}
+
+fn post(a: std.mem.Allocator, path: []const u8, extra: []const u8, body: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: localhost\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ path, extra, body.len, body });
+}
+
+test "a refused 1 MB JSON body costs no allocation past the headers (no read, no parse)" {
+    const gpa = std.testing.allocator;
+    try http.ignoreSigpipe(null);
+    const body = try zeros(gpa, 500_000);
+    defer gpa.free(body);
+    // a remote peer without the key, and a web page's POST to loopback (a foreign Origin)
+    const T = struct { cfg: http.ServerConfig, extra: []const u8, want: []const u8 };
+    for ([_]T{
+        .{ .cfg = .{ .api_key = "k", .test_peer = .other }, .extra = "", .want = "401" },
+        .{ .cfg = .{}, .extra = "Origin: https://evil.com\r\n", .want = "403" },
+    }) |c| {
+        const req = try post(gpa, "/v1/chat/completions", c.extra, body);
+        defer gpa.free(req);
+        var cap: @import("../fuzz.zig").Capped = .{ .back = gpa, .cap = 64 << 20 };
+        const reply = try hf.exchange(cap.allocator(), c.cfg, req);
+        defer gpa.free(reply);
+        try std.testing.expectEqualStrings(c.want, status(reply));
+        try std.testing.expect(cap.peak < 64 << 10);
+    }
+}
+
+test "a JSON body of more than 262144 values is 413 before it is parsed; uploads are bytes" {
+    const gpa = std.testing.allocator;
+    try http.ignoreSigpipe(null);
+    const big = try zeros(gpa, 300_000);
+    defer gpa.free(big);
+    const ok = try zeros(gpa, 200_000);
+    defer gpa.free(ok);
+    for ([_][]const u8{ "/v1/chat/completions", "/v1/messages", "/zinc/settings", "/zinc/conversations" }) |p| {
+        const req = try post(gpa, p, "", big);
+        defer gpa.free(req);
+        try expectStatus(.{}, req, "413");
+    }
+    const under = try post(gpa, "/v1/chat/completions", "", ok);
+    defer gpa.free(under);
+    const r = try hf.exchange(gpa, .{}, under);
+    defer gpa.free(r);
+    try std.testing.expect(!std.mem.eql(u8, status(r), "413"));
+    const up = try post(gpa, "/zinc/files", "X-Filename: zeros.json\r\n", big);
+    defer gpa.free(up);
+    const u = try hf.exchange(gpa, .{}, up);
+    defer gpa.free(u);
+    try std.testing.expect(!std.mem.eql(u8, status(u), "413"));
+}
+
+test "a tailnet device without the key gets plain chat: Zinc's tools and harness mode need it" {
+    const gpa = std.testing.allocator;
+    try http.ignoreSigpipe(null);
+    const T = struct { extra: []const u8, body: []const u8, key: bool, refused: bool };
+    for ([_]T{
+        .{ .extra = "X-Zinc-Tools: true\r\n", .body = "{\"messages\":[]}", .key = false, .refused = true },
+        .{ .extra = "", .body = "{\"zinc_tools\":true,\"messages\":[]}", .key = false, .refused = true },
+        .{ .extra = "X-Zinc-Mode: harness\r\n", .body = "{\"messages\":[]}", .key = false, .refused = true },
+        .{ .extra = "", .body = "{\"messages\":[]}", .key = false, .refused = false },
+        .{ .extra = "", .body = "{\"tools\":[{\"type\":\"web_search\"}],\"messages\":[]}", .key = false, .refused = false },
+        .{ .extra = "X-Zinc-Tools: true\r\n", .body = "{\"messages\":[]}", .key = true, .refused = false },
+    }) |c| {
+        const extra = try std.mem.concat(gpa, u8, &.{ c.extra, if (c.key) "x-api-key: k\r\n" else "" });
+        defer gpa.free(extra);
+        const req = try post(gpa, "/v1/chat/completions", extra, c.body);
+        defer gpa.free(req);
+        const r = try hf.exchange(gpa, .{ .api_key = "k", .test_peer = .tailscale }, req);
+        defer gpa.free(r);
+        std.testing.expectEqual(c.refused, std.mem.eql(u8, status(r), "401")) catch |e| {
+            std.debug.print("{s} {s}: {s}\n", .{ c.extra, c.body, r });
+            return e;
+        };
+    }
+}
+
 fn pathOne(_: void, _: std.mem.Allocator, in: []const u8) !void {
     var buf: [4096]u8 = undefined;
     const rel = static_ui.path(in, &buf) catch return;

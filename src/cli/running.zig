@@ -162,6 +162,7 @@ pub fn pidState(io: std.Io, a: std.mem.Allocator, t: Target) PidState {
 // --- the systemd user service ---
 
 pub fn serviceInstalled(io: std.Io, t: Target) bool {
+    if (!@import("service.zig").supported(@import("builtin").os.tag)) return false;
     std.Io.Dir.cwd().access(io, t.unit, .{}) catch return false;
     return true;
 }

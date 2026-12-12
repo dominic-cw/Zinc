@@ -45,14 +45,21 @@ extern "c" fn zinc_mtl_param_sizes(f: Func, sizes: *[24]u8) c_int;
 extern "c" fn zinc_mtl_launch(f: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: Stream, params: [*]?*anyopaque) bool;
 
 pub const Backend = struct {
+    /// Auto-pick bookkeeping, same shape as the Dispatch Backend (hal.zig);
+    /// Metal has one device, so auto always means ordinal 0 there.
+    pub var picked_ordinal: c_int = hal.auto_ordinal;
+    pub var picked_why: []const u8 = "";
     pub fn init(ordinal: c_int) bool {
-        return zinc_mtl_init(ordinal);
+        return zinc_mtl_init(if (ordinal == hal.auto_ordinal) 0 else ordinal);
+    }
+    pub fn candidatesInto(buf: []hal.Cand) []hal.Cand {
+        return buf[0..0];
     }
     pub fn deviceCount() c_int {
         return zinc_mtl_device_count();
     }
     pub fn setDevice(ordinal: c_int) bool {
-        return zinc_mtl_set_device(ordinal);
+        return zinc_mtl_set_device(if (ordinal == hal.auto_ordinal) 0 else ordinal);
     }
     /// HIP is not on Apple; gpu.zig names this in a branch Metal never takes.
     pub fn hipStatus() []const u8 {
@@ -60,6 +67,7 @@ pub const Backend = struct {
     }
     pub fn shutdown() void {
         zinc_mtl_shutdown();
+        hal.ledger.clear();
     }
     pub fn info() ?hal.DevInfo {
         var d: hal.DevInfo = undefined;
@@ -68,7 +76,8 @@ pub const Backend = struct {
     pub fn memInfo() ?struct { free: u64, total: u64 } {
         var f: u64 = 0;
         var t: u64 = 0;
-        return if (zinc_mtl_mem_info(&f, &t)) .{ .free = f, .total = t } else null;
+        if (!zinc_mtl_mem_info(&f, &t)) return null;
+        return if (hal.fake_free) |x| .{ .free = x, .total = t } else .{ .free = f, .total = t };
     }
     /// The largest single buffer, and whether memory is unified.
     pub fn limits() struct { max_buffer: u64, unified: bool } {
@@ -77,12 +86,23 @@ pub const Backend = struct {
         zinc_mtl_limits(&m, &u);
         return .{ .max_buffer = m, .unified = u };
     }
+    pub fn lastError() c_int {
+        return 0; // Metal has no sticky context code; failures are per-call
+    }
     pub fn alloc(bytes: usize) !DevPtr {
+        return allocFor(.untagged, bytes);
+    }
+    /// As hal's: counted in account `a` until free.
+    pub fn allocFor(a: @import("../mem/mem.zig").Vram, bytes: usize) !DevPtr {
+        if (hal.ctxDead()) return error.GpuDead;
         if (hal.refuse_above) |r| if (bytes > r) return error.GpuOom;
         const p = zinc_mtl_buf_alloc(bytes);
-        return if (p != 0) p else error.GpuOom;
+        if (p == 0) return error.GpuOom;
+        hal.ledger.note(p, a, bytes);
+        return p;
     }
     pub fn free(ptr: DevPtr) void {
+        hal.ledger.drop(ptr);
         zinc_mtl_buf_free(ptr);
     }
     /// No virtual memory here: xslab.zig falls back to one fixed allocation.
@@ -96,14 +116,20 @@ pub const Backend = struct {
     pub fn vmmMap(_: DevPtr, _: usize) !u64 {
         return error.Unsupported;
     }
+    pub fn vmmMapFor(_: @import("../mem/mem.zig").Vram, _: DevPtr, _: usize) !u64 {
+        return error.Unsupported;
+    }
     pub fn vmmUnmap(_: DevPtr, _: usize, _: u64) void {}
     pub fn upload(dst: DevPtr, src: []const u8, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_mtl_buf_upload(dst, src.ptr, src.len, s)) return error.GpuTransferFailed;
     }
     pub fn download(dst: []u8, src: DevPtr, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_mtl_buf_download(dst.ptr, src, dst.len, s)) return error.GpuTransferFailed;
     }
     pub fn copy(dst: DevPtr, src: DevPtr, bytes: usize, s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuTransferFailed;
         if (!zinc_mtl_buf_copy(dst, src, bytes, s)) return error.GpuTransferFailed;
     }
     pub fn createStream() Stream {
@@ -113,6 +139,7 @@ pub const Backend = struct {
         zinc_mtl_stream_destroy(s);
     }
     pub fn syncStream(s: Stream) !void {
+        if (hal.injectFailure()) return error.GpuSyncFailed;
         if (!zinc_mtl_stream_sync(s)) return error.GpuSyncFailed;
     }
     /// The flag is set once s drains (handoff.zig takes copies on Metal).

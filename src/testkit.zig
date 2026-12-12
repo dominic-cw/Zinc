@@ -124,6 +124,7 @@ pub fn zincTestGlobal(i: usize) ?Global {
     const ttft = engine.ttft;
     const shutdown = @import("sys/shutdown.zig");
     const load = @import("cli/load.zig");
+    const compact_run = @import("server/compact_run.zig");
     var h = std.hash.Wyhash.init(0);
     return switch (i) {
         0 => blk: {
@@ -164,6 +165,15 @@ pub fn zincTestGlobal(i: usize) ?Global {
         8 => blk: {
             hPtr(&h, hal.oom_hook);
             break :blk .{ .name = "hal.oom_hook", .hash = h.final() };
+        },
+        23 => blk: {
+            hBool(&h, hal.ctx_dead);
+            h64(&h, hal.fail_ops);
+            break :blk .{ .name = "hal.ctx_dead", .hash = h.final() };
+        },
+        24 => blk: {
+            hOptU(&h, hal.fake_free);
+            break :blk .{ .name = "hal.fake_free", .hash = h.final() };
         },
         9 => blk: {
             hBool(&h, load.qch_off);
@@ -223,6 +233,14 @@ pub fn zincTestGlobal(i: usize) ?Global {
         22 => blk: {
             hBool(&h, xroute.loop);
             break :blk .{ .name = "xroute.loop", .hash = h.final() };
+        },
+        25 => blk: {
+            hBool(&h, compact_run.test_writer != null);
+            break :blk .{ .name = "compact_run.test_writer", .hash = h.final() };
+        },
+        26 => blk: {
+            hOptUsize(&h, compact_run.test_max_tokens);
+            break :blk .{ .name = "compact_run.test_max_tokens", .hash = h.final() };
         },
         else => null,
     };

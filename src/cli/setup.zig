@@ -48,11 +48,56 @@ pub const Ask = struct {
         try out.print("{s} [{s}]: ", .{ q, if (default) "Y/n" else "y/N" });
         try out.flush();
         var buf: [16]u8 = undefined;
-        const a = self.line(&buf);
-        if (a.len == 0) return default;
-        return a[0] == 'y' or a[0] == 'Y';
+        return decide(self.auto, self.line(&buf), default);
+    }
+
+    /// A download/compile gate: only a typed `y` (or --yes) proceeds. Enter, EOF
+    /// and a --yes-less non-terminal never start a large download or a long compile.
+    pub fn download(self: Ask, out: *std.Io.Writer, q: []const u8) !bool {
+        if (self.auto) {
+            try out.print("{s} yes (--yes)\n", .{q});
+            return true;
+        }
+        try out.print("{s} [y/N]: ", .{q});
+        try out.flush();
+        var buf: [16]u8 = undefined;
+        return setupDecision(self.auto, self.line(&buf));
     }
 };
+
+/// Pure answer for a plain y/n question: --yes always yes, else the typed
+/// answer, else (Enter/EOF) `default`.
+pub fn decide(auto: bool, answer: []const u8, default: bool) bool {
+    if (auto) return true;
+    if (answer.len == 0) return default;
+    return answer[0] == 'y' or answer[0] == 'Y';
+}
+
+/// Pure answer for a download/compile gate: --yes, or a typed `y` only.
+/// Enter and EOF (including a --yes-less non-terminal at EOF) mean No.
+pub fn setupDecision(auto: bool, answer: []const u8) bool {
+    if (auto) return true;
+    return answer.len > 0 and (answer[0] == 'y' or answer[0] == 'Y');
+}
+
+test "setupDecision: download gates need --yes or a typed y" {
+    // --yes downloads without asking (even on an empty/EOF answer)
+    try std.testing.expect(setupDecision(true, ""));
+    try std.testing.expect(setupDecision(true, "n"));
+    // typed yes proceeds, on a terminal or a pipe alike
+    try std.testing.expect(setupDecision(false, "y"));
+    try std.testing.expect(setupDecision(false, "Y"));
+    try std.testing.expect(setupDecision(false, "yes"));
+    // Enter, EOF and an explicit no never download/compile
+    try std.testing.expect(!setupDecision(false, ""));
+    try std.testing.expect(!setupDecision(false, "n"));
+    try std.testing.expect(!setupDecision(false, "no"));
+    // the plain-question default still honours Enter/EOF when the default is yes
+    try std.testing.expect(decide(false, "", true));
+    try std.testing.expect(!decide(false, "", false));
+    try std.testing.expect(decide(true, "", false));
+    try std.testing.expect(!decide(false, "n", true));
+}
 
 pub const Paths = struct {
     home: []const u8,
@@ -90,14 +135,43 @@ fn freeDiskGib(path: []const u8) f64 {
     return @as(f64, @floatFromInt(st[4])) * @as(f64, @floatFromInt(st[1])) / (1 << 30);
 }
 
-fn onPath(a: std.mem.Allocator, name: []const u8) bool {
-    const path = std.mem.span(libc.getenv("PATH") orelse return false);
-    var it = std.mem.tokenizeScalar(u8, path, ':');
+/// Pure PATH lookup: split on `delim`, join with `sep`, try `name` (and on Windows-style
+/// `;`/`\\` paths also `name.exe` / `name.cmd`) through `exists`.
+fn pathHas(path_env: []const u8, delim: u8, sep: u8, name: []const u8, exists_fn: *const fn ([]const u8) bool) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var it = std.mem.tokenizeScalar(u8, path_env, delim);
     while (it.next()) |d| {
-        const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ d, name }, 0) catch return false;
-        if (libc.access(p, libc.X_OK) == 0) return true;
+        const p = std.fmt.bufPrint(&buf, "{s}{c}{s}", .{ d, sep, name }) catch continue;
+        if (exists_fn(p)) return true;
+        if (delim != ';') continue;
+        const p2 = std.fmt.bufPrint(&buf, "{s}{c}{s}.exe", .{ d, sep, name }) catch continue;
+        if (exists_fn(p2)) return true;
+        const p3 = std.fmt.bufPrint(&buf, "{s}{c}{s}.cmd", .{ d, sep, name }) catch continue;
+        if (exists_fn(p3)) return true;
     }
     return false;
+}
+
+fn onPath(a: std.mem.Allocator, name: []const u8) bool {
+    _ = a;
+    const path = std.mem.span(libc.getenv("PATH") orelse return false);
+    const Exe = struct {
+        fn exe(p: []const u8) bool {
+            var b: [std.fs.max_path_bytes]u8 = undefined;
+            const z = std.fmt.bufPrintSentinel(&b, "{s}", .{p}, 0) catch return false;
+            return libc.access(z, libc.X_OK) == 0;
+        }
+    };
+    return pathHas(path, std.fs.path.delimiter, std.fs.path.sep, name, &Exe.exe);
+}
+
+/// The Memory-section lines for an OS/RAM size, as one text block (no trailing newline).
+fn memoryText(os: std.Target.Os.Tag, total_ram: u64, memlock: u64) []const u8 {
+    if (os == .windows) return "ZINC_MLOCK=1 locks the experts with VirtualLock instead (needs the RAM free)";
+    if (os == .macos) return "no mlock on macOS: the experts stay file-mapped";
+    if (@import("../engine/ram_budget.zig").autoLite(total_ram) != null) return "experts tiered: the hottest part in RAM, the rest read from the file";
+    if (memlock >= 16 << 30) return "the memlock limit is high enough to lock the experts";
+    return "under 16 GiB memlock: experts are copied into RAM at start (6 s) instead of locked; optional: raise it in /etc/security/limits.conf and log in again (`zn doctor`: residency)";
 }
 
 fn memlockBytes() u64 {
@@ -184,37 +258,51 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     if (model_ok and !steps.expertsOk(io, a, p.model, p.experts)) {
         const cores = @max(1, (std.Thread.getCpuCount() catch 2) / 2);
         const q = try std.fmt.allocPrint(a, "Compile the experts file (GPTQ, rotation, mixed precision; reads ~60 GB, writes 15 GB, about {d} min here)?", .{steps.gptqMinutes(@intCast(cores))});
-        if (try ask.yes(out, q, true)) {
+        // only a typed yes or --yes compiles; Enter/EOF do not start the long run
+        if (try ask.download(out, q)) {
             const work = try std.fmt.allocPrint(a, "{s}/compile", .{data_dir});
             const args = [_][]const u8{ "compile", "--model", p.model, "--experts", p.experts, "--work", work };
             if (!runSelf(io, a, &args, out)) try out.writeAll("zn: compiling the experts file failed; `zn setup` resumes it\n");
         }
     }
-    if (model_ok and !exists(io, p.mtp) and try ask.yes(out, "Download the MTP head (1.7 GB, only its tensors)?", true)) {
+    if (model_ok and !exists(io, p.mtp) and try ask.download(out, "Download the MTP head (1.7 GB, only its tensors)?")) {
         if (!runSelf(io, a, &.{ "pull", "--mtp" }, out)) try out.writeAll("zn: the MTP download failed; `zn setup` retries it\n");
     }
 
     // memory: the experts stay in RAM; locking them keeps a busy desktop from evicting them
     try out.print("\n{s}Memory{s}\n", .{ cyan, reset });
     const lock = memlockBytes();
-    const lock_ok = lock >= 16 << 30;
-    try out.print("  {s}memlock limit   {s}\n", .{ mark(lock_ok), if (lock_ok) "high enough to lock the experts" else "under 16 GiB: experts are copied into RAM at start (6 s) instead of locked" });
-    if (!lock_ok) try out.print("  {s}fine without root; optional: add `{s} - memlock 16777216` to /etc/security/limits.conf and log in again (`zn doctor`: residency){s}\n", .{ dim, std.mem.span(libc.getenv("USER") orelse "you"), reset });
+    const total_ram: u64 = @intFromFloat(@max(0, ram_gib) * (1 << 30));
+    const mem_ok = lock >= 16 << 30 or @import("builtin").os.tag != .linux;
+    try out.print("  {s}memlock limit   {s}\n", .{ mark(mem_ok), memoryText(@import("builtin").os.tag, total_ram, lock) });
+    if (@import("builtin").os.tag == .linux and lock < 16 << 30 and @import("../engine/ram_budget.zig").autoLite(total_ram) == null) try out.print("  {s}fine without root; optional: add `{s} - memlock 16777216`" ++ " to /etc/security/limits.conf and log in again (`zn doctor`: residency){s}\n", .{ dim, std.mem.span(libc.getenv("USER") orelse "you"), reset });
 
     // context: the model handles 1M tokens natively; the limit is a cap, KV grows as used
     try out.print("\n{s}Context limit{s} {s}(native 1M; a cap, nothing reserved: KV takes 20 KiB of RAM a token, ~6 KiB as NVFP4 past 128K when RAM runs short){s}\n", .{ cyan, reset, dim, reset });
-    const opts = [_]usize{ 32768, 131072, 262144, 1048576 };
-    const spare = @max(0, ram_gib - 13 - 6); // experts and the rest of the system
-    const best: usize = opts.len - 1; // the cap: a long conversation fails cleanly, never swaps
-    for (opts, 0..) |n, i| {
-        const gib = @as(f64, @floatFromInt(n * kv_bytes_per_token)) / (1 << 30);
-        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB at full length{s}\n", .{ i + 1, n, gib, if (gib > spare) "  (more than this machine can spare in BF16)" else "" });
+    const ctx = ctxChoice(ram_gib);
+    const fixed = [_]usize{ 32768, 131072, 262144, 1048576 };
+    var opts: [5]usize = undefined;
+    var n_opts: usize = 0;
+    if (ctx.fit) |f| { // a small box: the RAM budget's fit first, saved as 0 (it follows --ram)
+        try out.print("    [1] {d:>7} tokens  what the {d:.0} GB RAM budget holds (follows --ram; recommended)\n", .{ f, ctx.budget_gib });
+        opts[0] = 0;
+        n_opts = 1;
     }
-    try out.print("Choose [1-4] (Enter = {d}): ", .{best + 1});
+    for (fixed) |n| {
+        const gib = @as(f64, @floatFromInt(n * kv_bytes_per_token)) / (1 << 30);
+        const over = if (ctx.fit) |f| n > f else gib > ctx.spare;
+        try out.print("    [{d}] {d:>7} tokens  {d:>5.1} GiB at full length{s}\n", .{ n_opts + 1, n, gib, if (!over) "" else if (ctx.fit != null) "  (more than the RAM budget holds: refused or cut past it)" else "  (more than this machine can spare in BF16)" });
+        opts[n_opts] = n;
+        n_opts += 1;
+    }
+    // the default: the budget's fit on a small box (a 1M cap there refused agents' prompts
+    // at ~22K tokens), else the cap (a long conversation fails cleanly, never swaps)
+    const best: usize = if (ctx.fit != null) 0 else n_opts - 1;
+    try out.print("Choose [1-{d}] (Enter = {d}): ", .{ n_opts, best + 1 });
     try out.flush();
     var cb: [8]u8 = undefined;
     const c = ask.line(&cb);
-    const pick = if (c.len == 1 and c[0] >= '1' and c[0] <= '4') c[0] - '1' else best;
+    const pick = if (c.len == 1 and c[0] >= '1' and c[0] < '1' + n_opts) c[0] - '1' else best;
 
     // coding agents
     try out.print("\n{s}Coding agents{s} {s}(each runs against `zn serve` on localhost:8080){s}\n", .{ cyan, reset, dim, reset });
@@ -224,6 +312,47 @@ pub fn run(io: std.Io, a: std.mem.Allocator, ask: Ask, home: []const u8, data_di
     }
     try out.flush();
     return opts[pick];
+}
+
+/// What setup offers for the context: on a box that takes automatic lite, the RAM budget's
+/// fit (serve's default there: kv_room.budgetFit); else the RAM spare beside the experts.
+const CtxChoice = struct { fit: ?usize = null, budget_gib: f64 = 0, spare: f64 = 0 };
+
+fn ctxChoice(ram_gib: f64) CtxChoice {
+    const rb = @import("../engine/ram_budget.zig");
+    const z = @import("../engine/placement.zig").qwen4;
+    const spare = @max(0, ram_gib - 13 - 6); // experts in RAM and the rest of the system
+    const n = rb.autoLite(@intFromFloat(@max(0, ram_gib) * (1 << 30))) orelse return .{ .spare = spare };
+    const b = rb.split(z, n, 1 << 20, .{}) catch return .{ .spare = spare };
+    return .{ .fit = rb.fitAt(b, z.conv_tok + z.keys_tok), .budget_gib = @as(f64, @floatFromInt(n)) / (1 << 30) };
+}
+
+fn fakeWinExists(p: []const u8) bool {
+    return std.mem.eql(u8, p, "C:\\b\\claude.exe");
+}
+
+test "pathHas: Windows PATH finds claude.exe" {
+    try std.testing.expect(pathHas("C:\\a;C:\\b", ';', '\\', "claude", &fakeWinExists));
+    try std.testing.expect(!pathHas("C:\\a;C:\\b", ';', '\\', "codex", &fakeWinExists));
+}
+
+test "memoryText per OS and RAM size" {
+    const tiered = memoryText(.linux, 16 << 30, 0);
+    try std.testing.expect(std.mem.indexOf(u8, tiered, "tiered") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered, "copied") == null);
+    const big = memoryText(.linux, 64 << 30, 0);
+    try std.testing.expect(std.mem.indexOf(u8, big, "limits.conf") != null);
+    const win = memoryText(.windows, 64 << 30, 0);
+    try std.testing.expect(std.mem.indexOf(u8, win, "ZINC_MLOCK") != null);
+    const mac = memoryText(.macos, 64 << 30, 0);
+    try std.testing.expect(std.mem.indexOf(u8, mac, "no mlock on macOS") != null);
+}
+
+test "setup's context: a 16 GB box offers the RAM budget's fit; a big one the spare" {
+    const small = ctxChoice(15.5);
+    try std.testing.expect(small.fit != null and small.fit.? > 32768 and small.fit.? < 131072);
+    const big = ctxChoice(64);
+    try std.testing.expect(big.fit == null and big.spare == 45);
 }
 
 test "runArgv passes arguments as-is and reports the exit status" {

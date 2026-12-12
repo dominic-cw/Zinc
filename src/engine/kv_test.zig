@@ -213,6 +213,31 @@ fn run(gpa: std.mem.Allocator, model: *const Model, m: Mode, toks: []const u32, 
     } else for (toks, 0..) |t, i| @memcpy(out[i * V ..][0..V], (try model.step(&st, t, true)).?);
 }
 
+test "snapshot: spans past pos are not recorded" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    var model = try loadTiny(gpa, &ckpt);
+    defer model.deinit();
+    const H = model.cfg.hidden_size;
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    const emb = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(emb);
+    for (emb, 0..) |*e, i| e.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    try st.addImage(10, 1, 2, emb);
+    _ = try model.prefill(&st, &.{ 11, 22, 33, 44 }, false, null);
+    try testing.expectEqual(@as(usize, 4), st.pos);
+    var snap = try Snapshot.init(gpa, &st);
+    defer snap.deinit();
+    try snap.save(&st);
+    try testing.expectEqual(@as(usize, 0), snap.spans_len);
+    // at pos 11 the image at 10 has been reached, so it counts
+    _ = try model.prefill(&st, &.{ 7, 7, 7, 7, 7, 7, 7 }, false, null);
+    try snap.save(&st);
+    try testing.expectEqual(@as(usize, 1), snap.spans_len);
+}
+
 test "paged kv: 4-token pages give the logits of 256-token pages" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);

@@ -23,6 +23,9 @@ pub const Remote = struct {
     last: turn.Stats = .{},
     /// Opt in to Zinc's tools (zinc_tools); off once the server's context proved too small for them.
     tools: bool = true,
+    /// The system text carries AGENTS.md/CLAUDE.md (chat.zig loadInstructions): the
+    /// server starts each turn tainted (zinc_project_instructions, the injection gate).
+    project_instructions: bool = false,
     /// the server's message for the last failed reply
     err_buf: [256]u8 = undefined,
     err_msg: []const u8 = "",
@@ -97,6 +100,7 @@ pub const Remote = struct {
         const think = think_level.budget(convo.think, if (last) |m| m.content else "") orelse 0;
 
         try w.print("{{\"stream\":true,{s}\"zinc_conversation\":\"{s}\",\"stream_options\":{{\"include_usage\":true}},\"max_tokens\":{d},", .{ if (r.tools) "\"zinc_tools\":true," else "", r.conv_id, r.answer() + think });
+        if (r.project_instructions) try w.writeAll("\"zinc_project_instructions\":true,");
         if (r.seed) |s| try w.print("\"seed\":{d},", .{@as(i64, @bitCast(s))});
         // send only the sampling fields the user set (given bits): per-turn defaults are the server's
         {
@@ -258,6 +262,11 @@ const Stream = struct {
             if (s.sink.tool) |f| try f(s.sink.ctx, json, str(o.get("summary")) orelse "", str(o.get("preview")) orelse "", ok, ms);
             return;
         }
+        if (std.mem.eql(u8, typ, "context_full")) { // the stats line says why the turn was cut
+            s.stats.context_full = true;
+            s.stats.truncated = true;
+            return;
+        }
         if (std.mem.eql(u8, typ, "tool_approval")) {
             const id = str(o.get("id")) orelse return;
             const conv = str(o.get("conversation")) orelse "";
@@ -349,6 +358,12 @@ test "the request carries the settings and the conversation" {
     const b3 = try r.body(a, &c);
     const v3 = try std.json.parseFromSliceLeaky(std.json.Value, a, b3, .{});
     try std.testing.expect(v3.object.get("zinc_tools") == null and v3.object.get("stream").?.bool);
+    // repo instructions in the system text: the server must start the turn tainted
+    try std.testing.expect(v3.object.get("zinc_project_instructions") == null);
+    r.project_instructions = true;
+    const b4 = try r.body(a, &c);
+    const v4 = try std.json.parseFromSliceLeaky(std.json.Value, a, b4, .{});
+    try std.testing.expect(v4.object.get("zinc_project_instructions").?.bool);
 }
 
 test "a stream that drops before [DONE] is an error" {

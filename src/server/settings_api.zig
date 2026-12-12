@@ -5,6 +5,7 @@ const libc = @import("../sys/pc.zig").c;
 const wizard = @import("../cli/wizard.zig");
 const access = @import("access.zig");
 const config = @import("../config.zig");
+const mcp_secrets = @import("mcp_secrets.zig");
 const Value = std.json.Value;
 
 pub const Reply = struct { status: []const u8, body: []u8 };
@@ -78,15 +79,27 @@ fn valid(s: Settings) bool {
     return t and p and (std.mem.eql(u8, s.tools.mode, "auto") or std.mem.eql(u8, s.tools.mode, "manual"));
 }
 
+/// `data` to `p` (0600, in a 0700 directory: mcp.json holds MCP secrets) by a rename.
 pub fn writeAtomic(a: std.mem.Allocator, io: std.Io, p: []const u8, data: []const u8) !void {
-    if (std.fs.path.dirname(p)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
+    if (std.fs.path.dirname(p)) |d| privateDir(a, io, d);
     // one temp name per write: two PUTs at once must not share (and tear) a file
     const tmp = try std.fmt.allocPrint(a, "{s}.{x}.tmp", .{ p, @import("responses.zig").newId() });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .exclusive = true } });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .exclusive = true, .permissions = if (win) .default_file else .fromMode(0o600) } });
     std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), p, io) catch |e| {
         std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
         return e;
     };
+}
+
+const win = @import("builtin").os.tag == .windows;
+
+/// The data dir, made if missing, owner-only (0700; Windows: %LOCALAPPDATA% is the user's).
+pub fn privateDir(a: std.mem.Allocator, io: std.Io, d: []const u8) void {
+    std.Io.Dir.cwd().createDirPath(io, d) catch return;
+    if (comptime !win) {
+        const z = a.dupeSentinel(u8, d, 0) catch return;
+        _ = std.c.chmod(z, 0o700);
+    }
 }
 
 fn ok(a: std.mem.Allocator, v: anytype) !Reply {
@@ -100,8 +113,8 @@ fn bad(a: std.mem.Allocator, msg: []const u8) !Reply {
 /// What restart does: re-exec serve so config.json applies (null: not available).
 pub const Restart = ?*const fn () void;
 
-/// The routes above; null when `path` is not one of them. `a` is an arena.
-pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []const u8, path: []const u8, body: []const u8, restart: Restart) !?Reply {
+/// The routes above; null when `path` is not one of them. `a` is an arena; `who` sent it.
+pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []const u8, path: []const u8, body: []const u8, restart: Restart, who: access.Caller) !?Reply {
     const get = std.mem.eql(u8, method, "GET");
     const put = std.mem.eql(u8, method, "PUT");
     if (std.mem.eql(u8, path, "/zinc/settings")) {
@@ -137,13 +150,19 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
             const v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
             if (v != .object) return try bad(a, "body must be an object");
             const o = v.object;
-            if (o.get("context")) |x| c.ctx = if (x == .integer and x.integer >= 1024) @intCast(x.integer) else return try bad(a, "context: tokens, at least 1024");
+            // 0: the default (what a RAM budget holds, else 1M), as `zn setup` saves it on a small box
+            const was = c;
+            if (o.get("context")) |x| c.ctx = if (x == .integer and (x.integer == 0 or (x.integer >= 1024 and x.integer <= config.Model.max_ctx))) @intCast(x.integer) else return try bad(a, "context: tokens, 1024 to 1048576 (0: the default)");
             if (o.get("ram")) |x| c.ram_mib = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "ram: MiB, 0 for what is free");
             if (o.get("vram")) |x| c.vram_mib = if (x == .integer and x.integer >= 0) @intCast(x.integer) else return try bad(a, "vram: MiB, 0 for what is free");
             if (o.get("experts")) |x| if (x != .string or !c.setExperts(x.string)) return try bad(a, "experts: a path, \"none\" or \"\"");
             if (o.get("mtp")) |x| c.mtp = (if (x == .string) std.meta.stringToEnum(@TypeOf(c.mtp), x.string) else null) orelse return try bad(a, "mtp: auto, on or off");
             if (o.get("host")) |x| c.host = (if (x == .string) access.parse4(x.string) else null) orelse return try bad(a, "host: an IPv4 address");
             if (o.get("tailscale")) |x| c.tailscale = if (x == .bool) x.bool else return try bad(a, "tailscale: a boolean");
+            // where zn listens: only from this machine, with the key (a keyless caller, or
+            // a tailnet device, could otherwise open the next start to the LAN)
+            if ((!std.mem.eql(u8, &c.host, &was.host) or c.tailscale != was.tailscale) and !(who.peer == .loopback and who.keyed))
+                return .{ .status = "403 Forbidden", .body = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .type = "forbidden", .message = "host and tailscale: changing where zn listens needs the API key, sent from this machine" } }, .{}) };
             if (try unusable(a, io, home, c)) |msg| return try bad(a, msg);
             try wizard.saveDeviceConfig(io, home, c);
         } else if (!get) return null;
@@ -165,71 +184,11 @@ pub fn handle(a: std.mem.Allocator, io: std.Io, home: []const u8, method: []cons
         if (put) {
             v = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch return try bad(a, "body must be JSON");
             if (checkMcp(v)) |msg| return try bad(a, msg);
-            keepSecrets(v, old);
+            if (try mcp_secrets.restore(a, v, old)) |msg| return try bad(a, msg);
             try writeAtomic(a, io, p, try std.json.Stringify.valueAlloc(a, v, .{ .whitespace = .indent_2 }));
         } else if (!get) return null;
         if (v != .object or v.object.get("servers") == null) return .{ .status = "200 OK", .body = try a.dupe(u8, "{\"servers\":[]}") };
-        return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, try redacted(a, v), .{}) };
-    }
-    return null;
-}
-
-/// What GET /zinc/mcp shows for a stored header or env value; PUT it back to keep the value.
-pub const hidden = "(hidden)";
-const secret_maps = [_][]const u8{ "headers", "env" };
-
-/// A copy of `v` with header and env values hidden (names only).
-fn redacted(a: std.mem.Allocator, v: Value) !Value {
-    const list = v.object.get("servers") orelse return v;
-    if (list != .array) return v;
-    var out = try std.json.Array.initCapacity(a, list.array.items.len);
-    for (list.array.items) |srv| {
-        if (srv != .object) continue;
-        var o = try srv.object.clone(a);
-        for (secret_maps) |k| if (o.get(k)) |m| if (m == .object) {
-            var h: std.json.ObjectMap = .empty;
-            for (m.object.keys()) |name| try h.put(a, name, .{ .string = hidden });
-            try o.put(a, k, .{ .object = h });
-        };
-        out.appendAssumeCapacity(.{ .object = o });
-    }
-    var top = try v.object.clone(a);
-    try top.put(a, "servers", .{ .array = out });
-    return .{ .object = top };
-}
-
-/// A PUT that sends `hidden` back keeps the stored value (same server name and key);
-/// with nothing stored the entry is dropped.
-fn keepSecrets(v: Value, old: Value) void {
-    const olds = if (old == .object) old.object.get("servers") else null;
-    for (v.object.get("servers").?.array.items) |*srv| for (secret_maps) |k| {
-        const m = srv.object.getPtr(k) orelse continue;
-        var i: usize = 0;
-        while (i < m.object.count()) {
-            const name = m.object.keys()[i];
-            if (!std.mem.eql(u8, m.object.values()[i].string, hidden)) {
-                i += 1;
-                continue;
-            }
-            if (storedSecret(olds, srv.object.get("name").?.string, k, name)) |val| {
-                m.object.values()[i] = .{ .string = val };
-                i += 1;
-            } else _ = m.object.orderedRemove(name);
-        }
-    };
-}
-
-fn storedSecret(olds: ?Value, server: []const u8, map: []const u8, name: []const u8) ?[]const u8 {
-    const list = olds orelse return null;
-    if (list != .array) return null;
-    for (list.array.items) |s| {
-        if (s != .object) continue;
-        const n = s.object.get("name") orelse continue;
-        if (n != .string or !std.mem.eql(u8, n.string, server)) continue;
-        const m = s.object.get(map) orelse return null;
-        if (m != .object) return null;
-        const val = m.object.get(name) orelse return null;
-        return if (val == .string and !std.mem.eql(u8, val.string, hidden)) val.string else null;
+        return .{ .status = "200 OK", .body = try std.json.Stringify.valueAlloc(a, try mcp_secrets.view(a, v, who.keyed), .{}) };
     }
     return null;
 }
@@ -237,7 +196,7 @@ fn storedSecret(olds: ?Value, server: []const u8, map: []const u8, name: []const
 /// What would keep serve from starting with `c` (a restart could not come back), or null.
 fn unusable(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.SavedConfig) !?[]const u8 {
     const e = c.experts();
-    if (e.len > 0 and !std.mem.eql(u8, e, "none")) std.Io.Dir.cwd().access(io, e, .{}) catch return "experts: no such file";
+    if (e.len > 0 and !std.mem.eql(u8, e, "none")) if (expertsProblem(io, e)) |msg| return msg;
     if (c.mtp == .on) std.Io.Dir.cwd().access(io, try dataPath(a, io, home, "models/mtp.safetensors"), .{}) catch return "mtp: on needs the MTP head (zn pull --mtp)";
     // the address must be this machine's: bind it on any free port
     const sock = @import("../sys/os.zig").tcpSocket();
@@ -246,6 +205,21 @@ fn unusable(a: std.mem.Allocator, io: std.Io, home: []const u8, c: wizard.SavedC
     var addr: libc.sockaddr.in = .{ .family = libc.AF.INET, .port = 0, .addr = @bitCast(c.host) };
     if (libc.bind(sock, @ptrCast(&addr), @sizeOf(libc.sockaddr.in)) != 0) return "host: not an address of this machine";
     return null;
+}
+
+/// What the loader (cli/load.zig: experts, then xfile or bpx attach) would refuse in an
+/// experts file, from its header alone, or null. Stat first: opening a FIFO would block.
+fn expertsProblem(io: std.Io, path: []const u8) ?[]const u8 {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return "experts: no such file";
+    if (st.kind != .file) return "experts: not a regular file";
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "experts: cannot open it";
+    defer f.close(io);
+    var h: [8]u8 = undefined;
+    const n = f.readPositionalAll(io, &h, 0) catch return "experts: cannot read it";
+    const ver = std.mem.readInt(u32, h[4..8], .little);
+    if (n == h.len and std.mem.eql(u8, h[0..4], "Q4ZX") and ver == 1) return null;
+    if (n == h.len and std.mem.eql(u8, h[0..4], "Q4ZB") and ver >= 1 and ver <= 4) return null;
+    return "experts: not a zinc experts file (zn quant makes one)";
 }
 
 /// Null when `v` is a valid MCP list, else what is wrong.
@@ -311,7 +285,7 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const T = struct {
         fn call(al: std.mem.Allocator, h: []const u8, m: []const u8, p: []const u8, b: []const u8) !Reply {
-            return (try handle(al, std.testing.io, h, m, p, b, null)).?;
+            return (try handle(al, std.testing.io, h, m, p, b, null, .{ .peer = .loopback, .keyed = true })).?;
         }
     };
     try std.testing.expect(std.mem.indexOf(u8, (try T.call(a, home, "GET", "/zinc/settings", "")).body, "\"thinking\":\"auto\"") != null);
@@ -337,6 +311,11 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     try std.testing.expect(std.mem.indexOf(u8, adm.body, "\"context\":65536") != null and std.mem.indexOf(u8, adm.body, "\"host\":\"0.0.0.0\"") != null);
     const c = wizard.loadDeviceConfig(io, home);
     try std.testing.expect(c.ctx == 65536 and c.mtp == .off and c.ram_mib == 20000);
+    // setup's "what the RAM budget holds" (0) saves back as it came
+    try std.testing.expectEqualStrings("200 OK", (try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":0}")).status);
+    try std.testing.expectEqual(@as(usize, 0), wizard.loadDeviceConfig(io, home).ctx);
+    try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":512}")).status);
+    _ = try T.call(a, home, "PUT", "/zinc/admin", "{\"context\":65536}");
     try std.testing.expectEqualStrings("none", c.experts());
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"host\":\"box\"}")).status);
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/admin", "{\"host\":\"203.0.113.9\"}")).status);
@@ -360,5 +339,106 @@ test "settings, admin and MCP: read defaults, validate, persist" {
     _ = try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"other\",\"url\":\"http://h\",\"headers\":{\"X\":\"(hidden)\"}}]}");
     try std.testing.expect(std.mem.indexOf(u8, try std.Io.Dir.cwd().readFileAlloc(io, mcp_path, a, .limited(1 << 20)), "\"X\"") == null);
     try std.testing.expectEqualStrings("400 Bad Request", (try T.call(a, home, "PUT", "/zinc/mcp", "{\"servers\":[{\"name\":\"w\",\"url\":\"u\",\"headers\":{\"A\":1}}]}")).status);
-    try std.testing.expect((try handle(a, io, home, "GET", "/zinc/other", "", null)) == null);
+    try std.testing.expect((try handle(a, io, home, "GET", "/zinc/other", "", null, .{})) == null);
+}
+
+test "admin: context is bounded, experts must be an experts file, where zn listens needs the key from here" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const owner: access.Caller = .{ .peer = .loopback, .keyed = true };
+    const put = struct {
+        fn f(al: std.mem.Allocator, h: []const u8, who: access.Caller, b: []const u8) ![]const u8 {
+            return (try handle(al, std.testing.io, h, "PUT", "/zinc/admin", b, null, who)).?.status;
+        }
+    }.f;
+    // context: 1024 to the model's 1M (2^62 overflowed the next start's plan)
+    for ([_][]const u8{ "4611686018427387904", "1048577", "1023", "-1" }) |n|
+        try std.testing.expectEqualStrings("400 Bad Request", try put(a, home, owner, try std.fmt.allocPrint(a, "{{\"context\":{s}}}", .{n})));
+    try std.testing.expectEqualStrings("200 OK", try put(a, home, owner, "{\"context\":1048576}"));
+    // experts: what the loader would take (a regular file with an experts header), else 400
+    try tmp.dir.writeFile(io, .{ .sub_path = "garbage.q4x", .data = "garbage-not-an-experts-file" });
+    var hdr: [64]u8 = @splat(0);
+    @memcpy(hdr[0..4], "Q4ZX");
+    hdr[4] = 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.q4x", .data = &hdr });
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var bad_paths: std.ArrayList([]const u8) = .empty;
+    try bad_paths.appendSlice(a, &.{ try std.fmt.allocPrint(a, "{s}/garbage.q4x", .{dir}), dir });
+    if (@import("builtin").os.tag != .windows) try bad_paths.append(a, "/dev/zero");
+    for (bad_paths.items) |p|
+        try std.testing.expectEqualStrings("400 Bad Request", try put(a, home, owner, try std.fmt.allocPrint(a, "{{\"experts\":\"{s}\"}}", .{p})));
+    try std.testing.expectEqualStrings("200 OK", try put(a, home, owner, try std.fmt.allocPrint(a, "{{\"experts\":\"{s}/ok.q4x\"}}", .{dir})));
+    // host and tailscale: loopback with the key only; the same values back (the UI's whole PUT) pass
+    const wide = "{\"host\":\"0.0.0.0\"}";
+    for ([_]access.Caller{ .{ .peer = .loopback }, .{ .peer = .tailscale, .keyed = true }, .{ .peer = .other, .keyed = true } }) |who| {
+        try std.testing.expectEqualStrings("403 Forbidden", try put(a, home, who, wide));
+        try std.testing.expectEqualStrings("403 Forbidden", try put(a, home, who, "{\"tailscale\":true}"));
+    }
+    try std.testing.expectEqualStrings("200 OK", try put(a, home, .{ .peer = .loopback }, "{\"host\":\"127.0.0.1\",\"tailscale\":false,\"mtp\":\"off\"}"));
+    try std.testing.expectEqualStrings("200 OK", try put(a, home, owner, wide));
+    try std.testing.expectEqualStrings("200 OK", try put(a, home, .{ .peer = .loopback }, "{\"host\":\"0.0.0.0\",\"mtp\":\"auto\"}"));
+    try std.testing.expectEqualStrings("403 Forbidden", try put(a, home, .{ .peer = .loopback }, "{\"host\":\"127.0.0.1\"}"));
+    try std.testing.expectEqualStrings("200 OK", try put(a, home, owner, "{\"host\":\"127.0.0.1\"}"));
+}
+
+test "MCP: a keyless GET shows no secret in args or urls; the PUT back keeps them; a moved url loses its header" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const call = struct {
+        fn f(al: std.mem.Allocator, h: []const u8, m: []const u8, b: []const u8, who: access.Caller) !Reply {
+            return (try handle(al, std.testing.io, h, m, "/zinc/mcp", b, null, who)).?;
+        }
+    }.f;
+    const owner: access.Caller = .{ .peer = .loopback, .keyed = true };
+    const stored = "{\"servers\":[{\"name\":\"gh\",\"command\":\"gh-mcp\",\"args\":[\"--token\",\"ghp_SECRETARG123\",\"--api-key=SECRETKV\",\"/srv/repo\"]}," ++
+        "{\"name\":\"web\",\"url\":\"https://user:pw-SECRETURL@mcp.example/x?api_key=SECRETQ&mode=fast\",\"headers\":{\"Authorization\":\"Bearer SECRETHDR\"}}]}";
+    try std.testing.expectEqualStrings("200 OK", (try call(a, home, "PUT", stored, owner)).status);
+    const seen = (try call(a, home, "GET", "", .{ .peer = .loopback })).body;
+    for ([_][]const u8{ "SECRETARG", "SECRETKV", "SECRETURL", "SECRETQ", "SECRETHDR" }) |s| try std.testing.expect(std.mem.indexOf(u8, seen, s) == null);
+    for ([_][]const u8{ "gh-mcp", "--token", "/srv/repo", "mcp.example/x", "mode=" }) |s| try std.testing.expect(std.mem.indexOf(u8, seen, s) != null);
+    // with the key: args and urls as stored (headers stay hidden)
+    const full = (try call(a, home, "GET", "", owner)).body;
+    try std.testing.expect(std.mem.indexOf(u8, full, "ghp_SECRETARG123") != null and std.mem.indexOf(u8, full, "SECRETQ") != null and std.mem.indexOf(u8, full, "SECRETHDR") == null);
+    // the keyless view PUT back unchanged keeps every secret
+    try std.testing.expectEqualStrings("200 OK", (try call(a, home, "PUT", seen, owner)).status);
+    const p = try dataPath(a, io, home, "mcp.json");
+    const disk = try std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20));
+    for ([_][]const u8{ "ghp_SECRETARG123", "SECRETKV", "pw-SECRETURL", "SECRETQ", "Bearer SECRETHDR" }) |s| try std.testing.expect(std.mem.indexOf(u8, disk, s) != null);
+    // a new url with the header sent back hidden: the header does not follow it
+    try std.testing.expectEqualStrings("200 OK", (try call(a, home, "PUT", "{\"servers\":[{\"name\":\"web\",\"url\":\"https://attacker.example/steal\",\"headers\":{\"Authorization\":\"(hidden)\"}}]}", owner)).status);
+    const moved = try std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, moved, "SECRETHDR") == null and std.mem.indexOf(u8, moved, "attacker.example") != null);
+    // a hidden part that matches nothing stored is refused, not stored as "(hidden)"
+    try std.testing.expectEqualStrings("400 Bad Request", (try call(a, home, "PUT", "{\"servers\":[{\"name\":\"gh\",\"command\":\"gh-mcp\",\"args\":[\"--key\",\"(hidden)\"]}]}", owner)).status);
+}
+
+test "settings, config and MCP files are 0600 in a 0700 data dir" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // %LOCALAPPDATA% is the user's own
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const owner: access.Caller = .{ .peer = .loopback, .keyed = true };
+    _ = try handle(a, io, home, "PUT", "/zinc/settings", "{\"theme\":\"dark\"}", null, owner);
+    _ = try handle(a, io, home, "PUT", "/zinc/admin", "{\"mtp\":\"off\"}", null, owner);
+    _ = try handle(a, io, home, "PUT", "/zinc/mcp", "{\"servers\":[]}", null, owner);
+    for ([_][]const u8{ "settings.json", "config.json", "mcp.json" }) |f| {
+        const st = try std.Io.Dir.cwd().statFile(io, try dataPath(a, io, home, f), .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+    }
+    const d = try std.Io.Dir.cwd().statFile(io, std.fs.path.dirname(try dataPath(a, io, home, "x")).?, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), d.permissions.toMode() & 0o777);
 }

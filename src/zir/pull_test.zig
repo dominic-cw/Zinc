@@ -48,6 +48,11 @@ fn env() !Env {
     return .{ .f = try zt.fixture(), .srv = undefined, .kp = undefined, .keys = undefined, .raw = undefined };
 }
 
+var n_rehash: std.atomic.Value(usize) = .init(0);
+fn onRehash(_: usize) void {
+    _ = n_rehash.fetchAdd(1, .monotonic);
+}
+
 fn loads(e: *Env, dest: []const u8) !void {
     var pkg = try zv.open(testing.io, testing.allocator, e.f.path(dest));
     defer pkg.deinit();
@@ -69,6 +74,32 @@ test "pull: a signed package over HTTP installs, verified and stamped" {
     const r2 = try pull.run(testing.io, testing.allocator, &o);
     try testing.expectEqual(@as(u64, 0), r2.fetched);
     try testing.expectEqual(before + 3, e.srv.requests.load(.acquire)); // variants, manifest, sig
+}
+
+test "pull: fresh shards are hashed once (streaming), not again by verify; present ones are re-hashed and tamper caught" {
+    var e = try env();
+    defer e.f.deinit();
+    try setup(&e);
+    defer e.srv.stop();
+    var o = try e.opts("dl");
+    o.on_verify_rehash = onRehash;
+    n_rehash.store(0, .release);
+    const r = try pull.run(testing.io, testing.allocator, &o);
+    try testing.expectEqual(@as(usize, 0), r.rehashed);
+    try testing.expectEqual(@as(usize, 0), n_rehash.load(.acquire));
+    try loads(&e, "dl");
+    // second pull: every shard was already present, so verify re-hashes them all
+    const r2 = try pull.run(testing.io, testing.allocator, &o);
+    try testing.expectEqual(r2.shards, r2.rehashed);
+    try testing.expectEqual(r2.shards, n_rehash.load(.acquire));
+    // tamper a present shard in place (same size): the re-hash must still reject it
+    const fin = try e.shardPath("dl", 2);
+    const io = testing.io;
+    const a = e.f.arena.allocator();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, fin, a, .unlimited);
+    bytes[0] ^= 0xff;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fin, .data = bytes });
+    try testing.expectError(error.HashMismatch, pull.run(io, testing.allocator, &o));
 }
 
 test "pull: a shard cut mid-body resumes with Range on the next run" {

@@ -207,6 +207,12 @@ pub const Cache = struct {
             e.used = c.clock;
             return;
         };
+        // weighed before the fork: a refused one costs no copy of the recurrent state
+        const bytes = bytesFor(st);
+        if (bytes > c.budget or (periodic and bytes * 4 > c.budget)) {
+            c.rejected += 1;
+            return error.TooLarge;
+        }
         const e = try c.gpa.create(Entry);
         errdefer c.gpa.destroy(e);
         e.tokens = try c.gpa.dupe(u32, tokens);
@@ -215,10 +221,7 @@ pub const Cache = struct {
         errdefer e.snap.deinit();
         try e.snap.save(st);
         e.* = .{ .tokens = e.tokens, .hash = h, .snap = e.snap, .bytes = bytesOf(&e.snap), .used = c.clock, .len = tokens.len, .kind = kind };
-        if (e.bytes > c.budget or (periodic and e.bytes * 4 > c.budget)) {
-            c.rejected += 1;
-            return error.TooLarge;
-        }
+        std.debug.assert(e.bytes == bytes);
         try c.pages.ensureUnusedCapacity(c.gpa, @intCast(pageCount(&e.snap)));
         try c.by_key.put(c.gpa, .{ .hash = h, .len = tokens.len }, e);
         errdefer _ = c.by_key.remove(.{ .hash = h, .len = tokens.len });
@@ -341,6 +344,20 @@ fn pageCount(s: *const Snapshot) usize {
     return n;
 }
 
+/// bytesOf a snapshot of `st`, without making it.
+fn bytesFor(st: *State) usize {
+    var n: usize = 0;
+    for (st.layers) |*ls| {
+        if (ls.gdn) |g| n += std.mem.sliceAsBytes(g.s).len + std.mem.sliceAsBytes(g.hist).len;
+        if (ls.attn) |*as| {
+            n += std.mem.sliceAsBytes(as.tail).len;
+            for (as.tables()) |r| n += r.heldBytes();
+        }
+        if (ls.ple) |p| n += std.mem.sliceAsBytes(p.hist).len + std.mem.sliceAsBytes(p.ring).len;
+    }
+    return n;
+}
+
 /// Copied state plus every KV page held (shared ones too: they stay pinned).
 fn bytesOf(s: *const Snapshot) usize {
     var n = s.copy_bytes;
@@ -411,6 +428,35 @@ test "prefix cache: a longest proper prefix restores; past the budget unrestored
     c.shrinkTo(0);
     try testing.expectEqual(@as(usize, 1), c.entries.items.len);
     try testing.expectEqual(Kind.pinned, c.entries.items[0].kind);
+}
+
+test "prefix cache: a periodic entry over a quarter of the budget is refused before any copy" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer m.deinit();
+    var toks: [16]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
+    var st = try State.init(gpa, &m);
+    defer st.deinit();
+    _ = try m.prefill(&st, &toks, false, null);
+    var ref = try Snapshot.init(gpa, &st);
+    defer ref.deinit();
+    try ref.save(&st);
+    // no allocation may happen: the refusal comes first (small RAM: past ~7K tokens)
+    var none = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var c = Cache.init(none.allocator(), bytesOf(&ref) * 3);
+    defer c.deinit();
+    c.min_len = 8;
+    try testing.expectError(error.TooLarge, c.putKind(&st, &toks, .periodic));
+    try testing.expectEqual(@as(u64, 1), c.rejected);
+    try testing.expectEqual(@as(usize, 0), none.allocations);
+    // a marked entry of that size fits
+    c.gpa = gpa;
+    try c.putKind(&st, &toks, .marked);
+    try testing.expectEqual(bytesOf(&ref), c.held);
 }
 
 test "prefix cache: turn marks end the first and the leading system turns" {

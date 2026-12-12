@@ -2,6 +2,7 @@
 #include "cuda_hal.h"
 
 #include "sys/dl.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -78,6 +79,23 @@ static struct {
 // A context is current only on the thread that made it current; serve's connection
 // threads call in too, so each entry point binds it once per thread.
 static __thread CUcontext tl_ctx;
+static __thread int tl_err;
+/* Log a driver failure once per code (sticky under VRAM pressure was silent until
+   every later call failed vaguely); remember the code for the Zig side. */
+static void note_err(const char *site, CUresult r) {
+    if (r == 0) return;
+    tl_err = r;
+    static __thread int logged[8192];
+    if ((unsigned)r < sizeof(logged) / sizeof(logged[0]) && logged[r]) return;
+    if ((unsigned)r < sizeof(logged) / sizeof(logged[0])) logged[r] = 1;
+    fprintf(stderr, "zn: cuda: %s: CUresult %d\n", site, r);
+}
+int zinc_cuda_last_error(void) {
+    return tl_err;
+}
+void zinc_cuda_clear_last_error(void) {
+    tl_err = 0;
+}
 static void bind(void) {
     if (G.ctx && tl_ctx != G.ctx && G.cuCtxSetCurrent && G.cuCtxSetCurrent(G.ctx) == 0) tl_ctx = G.ctx;
 }
@@ -192,7 +210,11 @@ bool zinc_cuda_mem_info(uint64_t *out_free, uint64_t *out_total) {
     bind();
     if (!G.ready || !G.cuMemGetInfo) return false;
     size_t f = 0, t = 0;
-    if (G.cuMemGetInfo(&f, &t) != 0) return false;
+    CUresult r = G.cuMemGetInfo(&f, &t);
+    if (r != 0) {
+        note_err("mem_info", r);
+        return false;
+    }
     if (out_free) *out_free = f;
     if (out_total) *out_total = t;
     return true;
@@ -209,9 +231,44 @@ bool zinc_cuda_dev_info(ZincDevInfo *out) {
         G.cuDeviceGetAttribute(&out->sm_count, 16, G.dev);  // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
         G.cuDeviceGetAttribute(&out->cc_major, 75, G.dev);
         G.cuDeviceGetAttribute(&out->cc_minor, 76, G.dev);
+        G.cuDeviceGetAttribute((int *)&out->mem_clock_khz, 36, G.dev); /* MEMORY_CLOCK_RATE kHz */
+        G.cuDeviceGetAttribute((int *)&out->mem_bus_bits, 37, G.dev);  /* GLOBAL_MEMORY_BUS_WIDTH bits */
     }
     out->has_int8_dot = (out->cc_major > 6) || (out->cc_major == 6 && out->cc_minor >= 1);
     out->has_fp16_mma = (out->cc_major >= 7);
+    return true;
+}
+
+/* The same for any ordinal: name, compute capability and VRAM, with a
+ * throwaway context on that card (zn doctor + auto-pick, like the hw probe).
+ * The cached context's current device is restored afterwards. */
+bool zinc_cuda_dev_info_at(int ordinal, ZincDevInfo *out) {
+    bind();
+    if (!out || ordinal < 0) return false;
+    if (!G.ready && !zinc_cuda_init(0)) return false;
+    if (ordinal >= G.dev_count) return false;
+    memset(out, 0, sizeof(*out));
+    CUdevice dev = G.devs[ordinal];
+    if (G.cuDeviceGetName) G.cuDeviceGetName(out->name, (int)sizeof(out->name), dev);
+    if (G.cuDeviceGetAttribute) {
+        G.cuDeviceGetAttribute(&out->warp_size, 10, dev);
+        G.cuDeviceGetAttribute(&out->sm_count, 16, dev);
+        G.cuDeviceGetAttribute(&out->cc_major, 75, dev);
+        G.cuDeviceGetAttribute(&out->cc_minor, 76, dev);
+    }
+    out->has_int8_dot = (out->cc_major > 6) || (out->cc_major == 6 && out->cc_minor >= 1);
+    out->has_fp16_mma = (out->cc_major >= 7);
+    int cur = G.cur_dev;
+    CUcontext ctx = G.ctxs[ordinal];
+    bool mine = false;
+    if (!ctx && G.cuCtxCreate) {
+        if (G.cuCtxCreate(&ctx, 0x08 /* CU_CTX_MAP_HOST */, dev) != 0) return false;
+        mine = true;
+    }
+    if (G.cuCtxSetCurrent && G.cuCtxSetCurrent(ctx) == 0) tl_ctx = ctx;
+    zinc_cuda_mem_info(&out->vram_free, &out->vram_total);
+    if (mine && G.cuCtxDestroy) G.cuCtxDestroy(ctx);
+    if (G.ctx && G.cuCtxSetCurrent && G.cuCtxSetCurrent(G.ctxs[cur]) == 0) tl_ctx = G.ctxs[cur];
     return true;
 }
 
@@ -219,7 +276,14 @@ ZincDevPtr zinc_cuda_buf_alloc(size_t bytes) {
     bind();
     if (!G.ready || !G.cuMemAlloc || bytes == 0) return 0;
     uint64_t ptr = 0;
-    return G.cuMemAlloc(&ptr, bytes) == 0 ? ptr : 0;
+    CUresult r = G.cuMemAlloc(&ptr, bytes);
+    if (r != 0) {
+        /* OOM (2) is the expected pressure refusal: not worth a log line. */
+        if (r != 2) note_err("buf_alloc", r);
+        else tl_err = r;
+        return 0;
+    }
+    return ptr;
 }
 
 void zinc_cuda_buf_free(ZincDevPtr ptr) {
@@ -230,21 +294,27 @@ void zinc_cuda_buf_free(ZincDevPtr ptr) {
 bool zinc_cuda_buf_upload(ZincDevPtr dst, const void *src, size_t bytes, ZincStream stream) {
     bind();
     if (!G.ready) return false;
-    if (stream && G.cuMemcpyHtoDAsync) return G.cuMemcpyHtoDAsync(dst, src, bytes, stream) == 0;
-    return G.cuMemcpyHtoD && G.cuMemcpyHtoD(dst, src, bytes) == 0;
+    CUresult r = (stream && G.cuMemcpyHtoDAsync) ? G.cuMemcpyHtoDAsync(dst, src, bytes, stream)
+                                                   : (G.cuMemcpyHtoD ? G.cuMemcpyHtoD(dst, src, bytes) : 1);
+    if (r != 0) note_err("buf_upload", r);
+    return r == 0;
 }
 
 bool zinc_cuda_buf_download(void *dst, ZincDevPtr src, size_t bytes, ZincStream stream) {
     bind();
     if (!G.ready) return false;
-    if (stream && G.cuMemcpyDtoHAsync) return G.cuMemcpyDtoHAsync(dst, src, bytes, stream) == 0;
-    return G.cuMemcpyDtoH && G.cuMemcpyDtoH(dst, src, bytes) == 0;
+    CUresult r = (stream && G.cuMemcpyDtoHAsync) ? G.cuMemcpyDtoHAsync(dst, src, bytes, stream)
+                                                   : (G.cuMemcpyDtoH ? G.cuMemcpyDtoH(dst, src, bytes) : 1);
+    if (r != 0) note_err("buf_download", r);
+    return r == 0;
 }
 
 bool zinc_cuda_buf_copy(ZincDevPtr dst, ZincDevPtr src, size_t bytes, ZincStream stream) {
     bind();
     if (!G.ready || !G.cuMemcpyDtoDAsync) return false;
-    return G.cuMemcpyDtoDAsync(dst, src, bytes, stream) == 0;
+    CUresult r = G.cuMemcpyDtoDAsync(dst, src, bytes, stream);
+    if (r != 0) note_err("buf_copy", r);
+    return r == 0;
 }
 
 ZincStream zinc_cuda_stream_create(void) {
@@ -265,12 +335,17 @@ static double mono_s(void) {
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-/* ZINC_GPU_TIMEOUT_S (default 120; 0: none): the longest wait for queued GPU work */
+/* ZINC_GPU_TIMEOUT_S (default 30; 0: none): the longest wait for queued GPU work.
+   Every sync waits on work queued since the last get/put, and those bound one
+   segment: a decode step (80-120 launches, docs/11) ends in a get, and a
+   prefill chunk's gets land per layer or per routing, so no live segment holds
+   30 s of queued work; 120 s only priced a hung kernel. The expert streamer's
+   layer copy is ~15 ms (docs/22). Set a larger value for a slower card. */
 static double wait_limit_s(void) {
     static double limit = -1;
     if (limit < 0) {
         const char *v = getenv("ZINC_GPU_TIMEOUT_S");
-        limit = v ? atof(v) : 120.0;
+        limit = v ? atof(v) : 30.0;
         if (limit <= 0) limit = 1e18;
     }
     return limit;
@@ -280,25 +355,33 @@ static double wait_limit_s(void) {
    0.1-1 ms, and a nap overshoots by up to the timer slack), then nap, and give up past the
    limit, so work that never finishes (a hung kernel, a GPU taken by another process) fails
    the call instead of blocking forever. 600 is CUDA_ERROR_NOT_READY. */
-static bool wait_done(CUresult (*query)(void *), void *h) {
+static bool wait_done(const char *site, CUresult (*query)(void *), void *h) {
     double t0 = mono_s();
     for (unsigned spins = 0;; spins++) {
         CUresult r = query(h);
         if (r == 0) return true;
-        if (r != 600) return false;
-        if (spins % 64) continue;
-        double t = mono_s() - t0;
-        if (t < 2e-3) continue;
-        struct timespec nap = {0, 20000};
-        nanosleep(&nap, nullptr);
-        if (t > wait_limit_s()) return false;
+        if (r == 600) {
+            if ((spins % 64) == 0) {
+                double t = mono_s() - t0;
+                if (t < 2e-3) continue;
+                struct timespec nap = {0, 20000};
+                nanosleep(&nap, nullptr);
+                if (t > wait_limit_s()) {
+                    note_err(site, 719 /* launch failure/timeout: it never finished */);
+                    return false;
+                }
+            }
+            continue;
+        }
+        note_err(site, r);
+        return false;
     }
 }
 
 bool zinc_cuda_stream_sync(ZincStream s) {
     bind();
     if (!G.ready) return false;
-    if (G.cuStreamQuery) return wait_done(G.cuStreamQuery, s);
+    if (G.cuStreamQuery) return wait_done("stream_sync", G.cuStreamQuery, s);
     return G.cuStreamSynchronize && G.cuStreamSynchronize(s) == 0;
 }
 
@@ -326,7 +409,14 @@ bool zinc_cuda_wait_flag(const volatile uint32_t *f, ZincStream s) {
             for (int i = 0; i < 1000 && !*f; i++) {}
             return *f != 0;
         }
-        if (r != 600 || t > wait_limit_s()) return false;
+        if (r != 600) {
+            note_err("wait_flag", r);
+            return false;
+        }
+        if (t > wait_limit_s()) {
+            note_err("wait_flag", 719);
+            return false;
+        }
     }
 }
 
@@ -363,7 +453,7 @@ bool zinc_cuda_event_record(ZincEvent e, ZincStream s) {
 bool zinc_cuda_event_sync(ZincEvent e) {
     bind();
     if (!G.ready) return false;
-    if (G.cuEventQuery) return wait_done(G.cuEventQuery, e);
+    if (G.cuEventQuery) return wait_done("event_sync", G.cuEventQuery, e);
     return G.cuEventSynchronize && G.cuEventSynchronize(e) == 0;
 }
 
@@ -462,7 +552,9 @@ bool zinc_cuda_launch(ZincFunc fn,
                        void **kernel_params) {
     bind();
     if (!G.ready || !G.cuLaunchKernel || !fn) return false;
-    return G.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, kernel_params, nullptr) == 0;
+    CUresult r = G.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, kernel_params, nullptr);
+    if (r != 0) note_err("launch", r);
+    return r == 0;
 }
 
 // CUDA graphs: record a stream's launches once, replay them with one call.
@@ -489,7 +581,9 @@ bool zinc_cuda_capture_end(ZincStream stream, void **exec) {
 
 bool zinc_cuda_graph_launch(void *exec, ZincStream stream) {
     bind();
-    return G.cuGraphLaunch(exec, stream) == 0;
+    CUresult r = G.cuGraphLaunch(exec, stream);
+    if (r != 0) note_err("graph_launch", r);
+    return r == 0;
 }
 
 void zinc_cuda_graph_destroy(void *exec) {

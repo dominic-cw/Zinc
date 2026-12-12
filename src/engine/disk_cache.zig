@@ -3,6 +3,7 @@
 //! skips the prefill it already did. About 20 KiB a token plus ~60 MB of recurrent state.
 const std = @import("std");
 const State = @import("state.zig").State;
+const Snapshot = @import("snapshot.zig").Snapshot;
 const Rows = @import("../kv/pages.zig").Rows;
 const shutdown = @import("../sys/shutdown.zig");
 
@@ -36,53 +37,81 @@ const Out = struct {
     fn int(o: *Out, v: u64) !void {
         try o.put(std.mem.asBytes(&v));
     }
+    fn rows(o: *Out, r: *const Rows) !void {
+        for (0..r.pages.items.len) |i| try o.put(r.used(i));
+    }
 };
 
-/// Save `st`, which has consumed exactly `tokens`. Writes to a temporary name, then renames.
+/// Tests and measurements: called after each finished save, on the thread that wrote it,
+/// with the file's bytes and the save's wall time.
+pub var on_save: ?*const fn (bytes: u64, ns: u64) void = null;
+
+fn nowNs(io: std.Io) u64 {
+    return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+}
+
+/// Whether `st`, after exactly `tokens`, is kept: not states with images or NVFP4 KV (the
+/// file has neither), nor ones shorter than the key.
+pub fn eligible(st: *const State, tokens: []const u32) bool {
+    return !st.kv_f32 and st.kv_codec == .bf16 and tokens.len >= key_tokens and st.spans.items.len == 0;
+}
+
+/// Save `st`, which has consumed exactly `tokens`, here and now (disk_saver.zig: off the
+/// serving thread).
 pub fn save(io: std.Io, a: std.mem.Allocator, dir: []const u8, st: *const State, tokens: []const u32, variant: u64) !void {
-    // states with images or NVFP4 KV are not cached yet (the file has neither)
-    if (st.kv_f32 or st.kv_codec != .bf16 or tokens.len < key_tokens or st.spans.items.len > 0) return;
-    // a GPU PLE step may hold this state's rings in VRAM (devstep.zig)
-    if (st.dev orelse st.trunk) |d| try d.plePull(@constCast(st));
+    if (!eligible(st, tokens)) return;
+    var snap = try Snapshot.init(a, st);
+    defer snap.deinit();
+    try snap.save(@constCast(st)); // a GPU PLE step may hold the rings in VRAM: pulled
+    _ = try write(io, a, dir, &snap, tokens, variant);
+}
+
+/// Write `snap`, the state after exactly `tokens`, to a temporary name, then rename it.
+/// Reads only the snapshot (its KV pages are forks), so any thread may run it. Its bytes.
+pub fn write(io: std.Io, a: std.mem.Allocator, dir: []const u8, snap: *const Snapshot, tokens: []const u32, variant: u64) !u64 {
+    if (snap.kv_f32 or snap.codec != .bf16 or snap.spans_len > 0 or snap.pos != tokens.len or tokens.len < key_tokens) return error.Unsupported;
+    const t0 = nowNs(io);
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     const final = try path(a, dir, tokens, variant);
     defer a.free(final);
-    const tmp = try std.fmt.allocPrint(a, "{s}.new", .{final});
+    var r: [8]u8 = undefined;
+    io.random(&r);
+    // a name of its own (two writers of one key never share it); prune clears a crash's
+    const tmp = try std.fmt.allocPrint(a, "{s}.{x}.new", .{ final, std.mem.readInt(u64, &r, .little) });
     defer a.free(tmp);
     const cwd = std.Io.Dir.cwd();
     errdefer cwd.deleteFile(io, tmp) catch {};
-    shutdown.temp(tmp); // a forced exit deletes it too
-    defer shutdown.temp(null);
+    var o: Out = undefined;
     {
         const f = try cwd.createFile(io, tmp, .{ .truncate = true });
         defer f.close(io);
-        var o: Out = .{ .f = f, .io = io };
-        const h: Header = .{ .variant = variant, .n_tokens = tokens.len, .pos = st.pos, .layers = st.layers.len };
+        o = .{ .f = f, .io = io };
+        const h: Header = .{ .variant = variant, .n_tokens = tokens.len, .pos = snap.pos, .layers = snap.layers.len };
         try o.put(std.mem.asBytes(&h));
         try o.put(std.mem.sliceAsBytes(tokens));
-        for (st.layers) |*ls| {
-            if (ls.gdn) |g| {
-                try o.put(std.mem.sliceAsBytes(g.s));
-                try o.put(std.mem.sliceAsBytes(g.hist));
+        for (snap.layers) |*l| {
+            try o.put(std.mem.sliceAsBytes(l.gdn_s));
+            try o.put(std.mem.sliceAsBytes(l.gdn_hist));
+            if (l.kv) |*kv| { // AttnState.tables(): k, v, ..., groups
+                try o.int(kv[0].len * kv[0].row_bytes / 2); // BF16 values
+                try o.rows(&kv[0]);
+                try o.rows(&kv[1]);
+                try o.int(kv[8].len * l.tail.len); // floats
+                try o.rows(&kv[8]);
+                try o.put(std.mem.sliceAsBytes(l.tail));
+                try o.int(l.tail_n);
             }
-            if (ls.attn) |*as| {
-                try o.int(as.k.len * as.k.row_bytes / 2); // BF16 values
-                for (0..as.k.pages.items.len) |i| try o.put(as.k.used(i));
-                for (0..as.v.pages.items.len) |i| try o.put(as.v.used(i));
-                try o.int(as.groups.len * as.tail.len); // floats
-                for (0..as.groups.pages.items.len) |i| try o.put(as.groups.used(i));
-                try o.put(std.mem.sliceAsBytes(as.tail));
-                try o.int(as.tail_n);
-            }
-            if (ls.ple) |p| {
-                try o.put(std.mem.sliceAsBytes(p.hist));
-                try o.put(std.mem.sliceAsBytes(p.ring));
-                try o.int(p.next);
+            if (l.ple_ring.len > 0) {
+                try o.put(std.mem.sliceAsBytes(l.ple_hist));
+                try o.put(std.mem.sliceAsBytes(l.ple_ring));
+                try o.int(l.ple_next);
             }
         }
     }
     try cwd.rename(tmp, cwd, final, io);
     prune(io, a, dir) catch {};
+    if (on_save) |f| f(o.at, nowNs(io) - t0);
+    return o.at;
 }
 
 /// Keep the newest `keep` states; each is a few hundred MB.
@@ -97,10 +126,15 @@ fn prune(io: std.Io, a: std.mem.Allocator, dir: []const u8) !void {
         for (files.items) |f| a.free(f.name);
         files.deinit(a);
     }
+    const now = std.Io.Timestamp.now(io, .real).nanoseconds;
     var it = d.iterate();
     while (try it.next(io)) |e| {
-        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".state")) continue;
+        if (e.kind != .file) continue;
         const st = d.statFile(io, e.name, .{}) catch continue;
+        // a save a crash cut short (write's temporary name): gone after an hour
+        const tmp = std.mem.indexOf(u8, e.name, ".state.") != null and std.mem.endsWith(u8, e.name, ".new");
+        if (tmp and now - st.mtime.nanoseconds > std.time.ns_per_hour) d.deleteFile(io, e.name) catch {};
+        if (!std.mem.endsWith(u8, e.name, ".state")) continue;
         try files.append(a, .{ .name = try a.dupe(u8, e.name), .t = st.mtime.nanoseconds });
     }
     if (files.items.len <= keep) return;
@@ -308,6 +342,30 @@ test "disk cache: save then load through the file" {
         while (try it.next(io)) |e| : (files += 1) try std.testing.expect(!std.mem.endsWith(u8, e.name, ".new"));
         try std.testing.expectEqual(@as(usize, 1), files);
     }
+    { // written from a fork, the file is version 1 as testBytes writes it from the state
+        try save(io, gpa, dir, &st, prompt[0..n], 1);
+        const want = try testBytes(gpa, &st, prompt[0..n], .{});
+        defer gpa.free(want);
+        const p = try path(gpa, dir, prompt[0..n], 1);
+        defer gpa.free(p);
+        const got = try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(1 << 30));
+        defer gpa.free(got);
+        try std.testing.expectEqualSlices(u8, want, got);
+    }
+    { // a save prunes a crash's temporary file once it is an hour old, no other .new
+        var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
+        defer d.close(io);
+        const old: std.Io.Timestamp = .{ .nanoseconds = std.Io.Timestamp.now(io, .real).nanoseconds - 2 * std.time.ns_per_hour };
+        for ([_][]const u8{ "a.state.1f.new", "b.qpk.new" }) |name| {
+            const f = try d.createFile(io, name, .{});
+            defer f.close(io);
+            try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = old } });
+        }
+        try save(io, gpa, dir, &st, prompt[0..n], 2);
+        try std.testing.expectError(error.FileNotFound, d.access(io, "a.state.1f.new", .{}));
+        try d.access(io, "b.qpk.new", .{});
+        try d.deleteFile(io, "b.qpk.new");
+    }
 
     var dst = try State.init(gpa, &model);
     defer dst.deinit();
@@ -397,4 +455,8 @@ test "fuzz: disk cache state files" {
     const good = try testBytes(gpa, &st, prompt[0..n], .{});
     defer gpa.free(good);
     try @import("../fuzz.zig").run("disk_cache", &.{ good, good[0..@sizeOf(Header)] }, .{}, FuzzCtx{ .model = &model, .dst = &dst, .prompt = &prompt }, fuzzOne);
+}
+
+test {
+    _ = @import("disk_saver.zig");
 }

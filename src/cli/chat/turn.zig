@@ -46,6 +46,8 @@ pub const Stats = struct {
     context: usize = 0,
     limit: usize = 0,
     interrupted: bool = false,
+    /// the server's tool loop stopped: its next step did not fit the context
+    context_full: bool = false,
     truncated: bool = false,
     ttft_ns: u64 = 0, // request in to first token (0: unknown)
     drafted: u64 = 0, // MTP / lookup drafts proposed and accepted this reply
@@ -226,6 +228,7 @@ pub const Engine = struct {
         defer s.st.chunk_hook = null;
         // harness turn (zn chat): the repeat guard may end a looping reply
         s.guard_repeat = true;
+        s.guard_skip = repeat_guard.toolSpan(e.tok); // a tool call's body is never cut
         defer s.guard_repeat = false;
         const n = s.generateStream(arena, ids, max, im_end, params, &g, Gen.onToken) catch |err|
             if (err == error.ClientDisconnected and g.stopped) 0 else return err; // Ctrl+C in the prefill

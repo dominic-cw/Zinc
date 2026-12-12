@@ -87,10 +87,10 @@ pub const PfSel = struct {
         @memset(x.have, 0);
         x.last = try gpa.alloc(f32, n_attn * x.D);
         const G = groupsCap(c, cap);
-        for (x.keys) |*p| p.* = try B.alloc(G * x.D * 4);
-        x.iq = try B.alloc(n * (x.ih + 1) * x.D * 4);
-        x.s = try B.alloc(x.tb * G * 4);
-        x.sel = try B.alloc(n * x.kb * 4);
+        for (x.keys) |*p| p.* = try B.allocFor(.prefill, G * x.D * 4);
+        x.iq = try B.allocFor(.prefill, n * (x.ih + 1) * x.D * 4);
+        x.s = try B.allocFor(.prefill, x.tb * G * 4);
+        x.sel = try B.allocFor(.prefill, n * x.kb * 4);
         return x;
     }
 

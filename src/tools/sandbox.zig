@@ -251,6 +251,24 @@ fn buildArgv(ar: std.mem.Allocator, bwrap: []const u8, prlimit: []const u8, work
     return list.items;
 }
 
+/// util-linux's choom, if installed.
+fn choomPath() ?[]const u8 {
+    if (win) return null;
+    for ([_][:0]const u8{ "/usr/bin/choom", "/bin/choom" }) |p| if (libc.access(p, libc.X_OK) == 0) return p;
+    return null;
+}
+
+test "sandbox runs ask the OOM killer to pick them first (when choom exists)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try bwrapArgv(arena.allocator(), "/usr/bin/bwrap", "/tmp/w", -1, .{}, null);
+    if (choomPath()) |c| {
+        try std.testing.expectEqualStrings(c, v[0]);
+        try std.testing.expectEqualStrings("1000", v[2]);
+        try std.testing.expectEqualStrings("/usr/bin/bwrap", v[4]);
+    } else try std.testing.expectEqualStrings("/usr/bin/bwrap", v[0]);
+}
+
 /// A read-only guest script bound into the sandbox (one-shot runs; warm.zig reads stdin).
 pub const ScriptBind = struct { host: []const u8, guest: []const u8 };
 
@@ -258,6 +276,9 @@ pub const ScriptBind = struct { host: []const u8, guest: []const u8 };
 /// env. `script` null: no script bind (a persistent interpreter reads its stdin).
 pub fn bwrapArgv(ar: std.mem.Allocator, bwrap: []const u8, work: []const u8, filter: i32, L: Limits, script: ?ScriptBind) ![]const []const u8 {
     var v: std.ArrayList([]const u8) = .empty;
+    // If the whole box runs out of memory, the kernel must pick the tool run, not zn: zn holds
+    // most of a 16 GiB box. choom (util-linux) raises the score with no privilege, then execs.
+    if (choomPath()) |c| try v.appendSlice(ar, &.{ c, "-n", "1000", "--" });
     try v.appendSlice(ar, &.{ bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--hostname", "zinc", "--ro-bind", "/usr", "/usr" });
     if (filter >= 0) try v.appendSlice(ar, &.{ "--seccomp", try std.fmt.allocPrint(ar, "{d}", .{filter}) });
     // /bin, /lib... are symlinks into /usr on merged systems, real dirs elsewhere.

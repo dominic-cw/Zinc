@@ -387,11 +387,36 @@ void zinc_probe_cuda(ZincCudaProbe *out, bool run_bench) {
     if (cuCtxCreate(&ctx, 0, dev) != 0) { dlclose(lib); return; }
 
     size_t vfree = 0, vtotal = 0;
+    CUresult (*cuCtxSetCurrent)(CUcontext) = nullptr;
     if (cuMemGetInfo(&vfree, &vtotal) == 0) {
         out->gpu_available = true;
         out->vram_total_bytes = vtotal;
         out->vram_free_bytes  = vfree;
         out->vram_used_bytes  = vtotal > vfree ? vtotal - vfree : 0;
+        cuCtxSetCurrent = (CUresult (*)(CUcontext))dlsym(lib, "cuCtxSetCurrent");
+    }
+    /* every card, for zn doctor (a context each; destroyed below in passes) */
+    {
+        int n = count < 16 ? count : 16;
+        out->dev_count = n;
+        CUcontext *ctxs = (CUcontext *)calloc((size_t)n, sizeof(CUcontext));
+        for (int i = 0; i < n; i++) {
+            CUdevice d = 0;
+            if (cuDevGet(&d, i) != 0) continue;
+            auto *e = &out->devs[i];
+            if (cuDevName) cuDevName(e->name, (int)sizeof(e->name), d);
+            if (cuDevAttr) { cuDevAttr(&e->cc_major, 75, d); cuDevAttr(&e->cc_minor, 76, d); }
+            if (i == 0 && ctx) { e->vram_total_bytes = vtotal; e->vram_free_bytes = vfree; continue; }
+            if (ctxs && cuCtxCreate(&ctxs[i], 0, d) == 0) {
+                size_t f = 0, t = 0;
+                if (cuMemGetInfo(&f, &t) == 0) { e->vram_free_bytes = f; e->vram_total_bytes = t; }
+            }
+        }
+        if (ctxs) {
+            for (int i = 0; i < n; i++) if (ctxs[i] && cuCtxDestroy) cuCtxDestroy(ctxs[i]);
+            free(ctxs);
+        }
+        if (cuCtxSetCurrent && ctx) cuCtxSetCurrent(ctx);
     }
 
     if (run_bench && out->gpu_available && cuMemAlloc && cuMemFree && cuMemHostAlloc && cuMemFreeHost && cuH2D && cuCtxSync) {

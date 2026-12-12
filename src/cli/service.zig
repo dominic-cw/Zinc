@@ -65,8 +65,18 @@ const usage =
     \\
 ;
 
+/// systemd exists only on Linux; elsewhere `zn service` explains itself and writes nothing.
+pub fn supported(tag: std.Target.Os.Tag) bool {
+    return tag == .linux;
+}
+
 pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     const bad = @backingInt(config.ExitCode.usage);
+    if (!supported(@import("builtin").os.tag)) {
+        try out.writeAll("zn service needs systemd (Linux). On macOS or Windows run `zn serve` (or use launchd / Task Scheduler)\n");
+        try out.flush();
+        return bad;
+    }
     if (args.len == 0) {
         try out.writeAll(usage);
         try out.flush();
@@ -137,6 +147,12 @@ fn lingerHint(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !void {
     const p = try std.fmt.allocPrint(a, "/var/lib/systemd/linger/{s}", .{user});
     if (std.Io.Dir.cwd().access(io, p, .{})) |_| return else |_| {}
     try out.print("  to start at boot without logging in:  loginctl enable-linger {s}\n", .{user});
+}
+
+test "supported: systemd only on Linux" {
+    try std.testing.expect(supported(.linux));
+    try std.testing.expect(!supported(.macos));
+    try std.testing.expect(!supported(.windows));
 }
 
 test "unit text: restart policy, journal, escaping" {

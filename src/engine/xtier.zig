@@ -1,4 +1,4 @@
-//! Expert residency tiers for small RAM: the hottest experts (by routed counts) move into
+//! Expert residency tiers for small RAM: the hottest experts (by routed uses) move into
 //! anonymous memory in place (warm.moveChunk), the rest stay file-mapped and fault in from
 //! the SSD when routed (the prefetcher, ZINC_PREFETCH=1, reads them ahead). Every address
 //! stays valid and reads the same bytes, so outputs are unchanged. setBudget(0) gives all
@@ -13,8 +13,10 @@ const os = @import("../sys/os.zig");
 
 pub const Tiers = struct {
     layers: []const bpx.Layer,
-    counts: []std.atomic.Value(u32), // [layer * experts + e], routed uses since the last decay
-    hot: []bool, // resident (anonymous)
+    counts: []std.atomic.Value(u32), // [layer * experts + e], routed uses since the last round
+    score: []f32, // the uses before, decayed: round's order (written under mu only, so the
+    // sort's keys hold still; sorting live counts crashed std.mem.sort, #70)
+    hot: []bool, // resident (anonymous); written under mu, read unlocked: atomic bytes
     expert_bytes: []u64, // page-interior bytes a move covers, per expert
     resident: std.atomic.Value(u64) = .init(0),
     budget: std.atomic.Value(u64),
@@ -24,25 +26,29 @@ pub const Tiers = struct {
     last_li: std.atomic.Value(usize) = .init(0),
     span: []const u8, // the experts file's mapping
     total: u64 = 0, // every expert's movable bytes
-    max_hot: usize, // experts a partial tier may hold apart (mapping count)
+    max_hot: usize, // experts a partial tier may hold (tests; vm.max_map_count: mapRoom)
+    /// vm.max_map_count to keep under (0: the sysctl's; tests set a low one), and whether
+    /// it has stopped a round (said once).
+    map_max: usize = 0,
+    map_capped: bool = false,
     /// WILLNEED on route: only on an uncompressed file (compressed, it reads synchronously).
     willneed: bool = false,
-    /// An expert already resident stays until its decayed count falls below this share of
-    /// the budget's cutoff count (hysteresis: a fluid conversation must not thrash the
-    /// boundary). 0 disables. Set from ZINC_XTIER_HYST or by load_tier (docs/38).
+    /// A full tier swaps a resident expert out only for one it scores under this share of
+    /// (hysteresis: a fluid conversation must not thrash the boundary; `beats`). 0: a lead
+    /// of one use is enough. Set from ZINC_XTIER_HYST or by load_tier (docs/38).
     hyst: f32 = 0,
-    /// Experts at whose last move the count was sampled (the swap test's memory).
-    moved_at: []u32 = &.{},
+    /// Routed uses over which a score halves: a clock of uses, not of time, so an idle
+    /// server keeps its history (half_per_expert uses an expert).
+    half_uses: f64 = 1,
 
     pub fn create(gpa: std.mem.Allocator, layers: []const bpx.Layer, span: []const u8, budget: u64, all_hot: bool) !*Tiers {
         const ne = layers[0].gu.len;
         const n = layers.len * ne;
         const t = try gpa.create(Tiers);
-        t.* = .{ .layers = layers, .span = span, .max_hot = maxHot(), .counts = try gpa.alloc(std.atomic.Value(u32), n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget) };
+        t.* = .{ .layers = layers, .span = span, .max_hot = n, .counts = try gpa.alloc(std.atomic.Value(u32), n), .score = try gpa.alloc(f32, n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget), .half_uses = half_per_expert * @as(f64, @floatFromInt(n)) };
         @memset(t.counts, .init(0));
+        @memset(t.score, 0);
         @memset(t.hot, all_hot);
-        t.moved_at = try gpa.alloc(u32, n);
-        @memset(t.moved_at, 0);
         var total: u64 = 0;
         for (layers, 0..) |l, li| for (0..ne) |e| {
             var rs: [4][]const u8 = undefined;
@@ -57,24 +63,33 @@ pub const Tiers = struct {
         return t;
     }
 
-    /// (vm.max_map_count - 16384 for the rest of the process) / 8 pieces an expert.
-    fn maxHot() usize {
-        var buf: [32]u8 = undefined;
-        const fd = std.c.open("/proc/sys/vm/max_map_count", .{});
-        var lim: usize = 65530;
-        if (fd >= 0) {
-            defer _ = std.c.close(fd);
-            const k = std.c.read(fd, &buf, buf.len);
-            if (k > 0) lim = std.fmt.parseInt(usize, std.mem.trim(u8, buf[0..@intCast(k)], " \n"), 10) catch lim;
-        }
-        return (lim -| 16384) / 8;
+    /// Experts this round may still copy without the process's mappings passing
+    /// vm.max_map_count - map_margin (below 0: how far into the margin it is): past the
+    /// sysctl every mmap and mremap fails, the GPU driver's and malloc's too. Debian's
+    /// 65530 caps a --ram 12 tier near 6,100 experts (memory audit 12-11). Counting
+    /// /proc/self/maps (12 ms at 60K mappings) is skipped when the limit is far above all
+    /// the tier could add.
+    fn mapRoom(t: *const Tiers) isize {
+        const lim = if (t.map_max > 0) t.map_max else sysMaxMaps();
+        if (t.map_max == 0 and lim >= maps_per_expert * t.hot.len + (64 << 10)) return std.math.maxInt(isize);
+        const now = mapCount() orelse return min_room;
+        return @divFloor(@as(isize, @intCast(lim)) - map_margin - @as(isize, @intCast(now)), maps_per_expert);
+    }
+
+    fn capped(t: *Tiers) void {
+        if (t.map_capped) return;
+        t.map_capped = true;
+        var nh: usize = 0;
+        for (t.hot) |h| nh += @intFromBool(h);
+        const lim = if (t.map_max > 0) t.map_max else sysMaxMaps();
+        if (!@import("builtin").is_test) std.debug.print("zn: experts tier: {d} experts in RAM, no more: vm.max_map_count is {d} (sysctl -w vm.max_map_count=262144 lifts it)\n", .{ nh, lim });
     }
 
     pub fn destroy(t: *Tiers, gpa: std.mem.Allocator) void {
         gpa.free(t.counts);
+        gpa.free(t.score);
         gpa.free(t.hot);
         gpa.free(t.expert_bytes);
-        if (t.moved_at.len != 0) gpa.free(t.moved_at);
         gpa.destroy(t);
     }
 
@@ -94,7 +109,7 @@ pub const Tiers = struct {
         const ne = t.layers[0].gu.len;
         for (sel) |e| if (e < ne) {
             _ = t.counts[li * ne + e].fetchAdd(1, .monotonic);
-            if (t.willneed and !t.hot[li * ne + e]) willNeed(t.layers[li], e);
+            if (t.willneed and !@atomicLoad(bool, &t.hot[li * ne + e], .monotonic)) willNeed(t.layers[li], e);
         };
     }
 
@@ -123,88 +138,112 @@ pub const Tiers = struct {
         const lo, const hi = interior(t.span);
         const ok = if (hot) warm.swapIn(t.span) else hi <= lo or unmove(lo, hi - lo);
         if (!ok) return;
-        @memset(t.hot, hot);
+        for (t.hot) |*h| @atomicStore(bool, h, hot, .monotonic);
         t.resident.store(if (hot) t.total else 0, .release);
         if (hot) t.moves += 1 else t.drops += 1;
     }
 
-    /// Move at most `max_move` bytes toward the hottest set within the budget (the driver).
+    /// A driver round: at most `max_move` bytes, or fill_bytes while the tier is far from
+    /// full (start, a seeded tier, after idle), copying for at most round_ms either way.
     pub fn rebalance(t: *Tiers, max_move: u64) void {
         _ = warm.moving.fetchAdd(1, .acq_rel);
         defer _ = warm.moving.fetchSub(1, .acq_rel);
         if (!t.mu.tryLock()) return;
         defer t.mu.unlock();
-        t.round(max_move);
+        const far = t.resident.load(.acquire) + max_move < t.budget.load(.acquire);
+        t.roundUntil(if (far) @max(max_move, fill_bytes) else max_move, os.monoNs() + round_ms * std.time.ns_per_ms);
     }
 
-    /// Drop the cold first, then copy the hot, at most max_hot experts (each splits the
-    /// mapping into up to 8 pieces: vm.max_map_count). Halves the counts after.
-    pub fn round(t: *Tiers, max_move: u64) void {
-        if (!os.linux) return;
-        const n = t.counts.len;
-        // from a whole copy, cold holes would split the mapping as badly: start from none
-        if (t.span.len > 0 and std.mem.allEqual(bool, t.hot, true)) t.whole(false);
-        const order = std.heap.page_allocator.alloc(u32, n) catch return;
-        defer std.heap.page_allocator.free(order);
-        for (order, 0..) |*o, i| o.* = @intCast(i);
-        // Sort a snapshot: decode threads bump the live counts while this runs, and a
-        // comparator whose answers change mid-sort let std.mem.sort index outside `order`
-        // (SIGSEGV in mem.reverse under rebalance, #70).
-        const snap = std.heap.page_allocator.alloc(u32, n) catch return;
-        defer std.heap.page_allocator.free(snap);
-        for (snap, 0..) |*c, i| c.* = t.counts[i].load(.monotonic);
-        std.mem.sort(u32, order, snap, struct {
-            fn hotter(c: []const u32, a: u32, b: u32) bool {
-                return c[a] > c[b] or (c[a] == c[b] and a < b);
-            }
-        }.hotter);
-        const budget = t.budget.load(.acquire);
-        // the wanted set: hottest first while it fits (never-routed experts too, if room).
-        // Hysteresis (docs/38): a resident expert past the cutoff stays while its count is
-        // at least hyst * (the cutoff count) and the budget still holds it -- swapping two
-        // near-equal experts every round costs a copy each way and gains nothing.
-        const want = std.heap.page_allocator.alloc(bool, n) catch return;
-        defer std.heap.page_allocator.free(want);
-        @memset(want, false);
-        var sum: u64 = 0;
-        var nw: usize = 0;
-        for (order) |i| if (sum + t.expert_bytes[i] <= budget and nw < t.max_hot) {
-            want[i] = true;
-            sum += t.expert_bytes[i];
-            nw += 1;
+    /// Scores from the last session (xfreq, [layer][expert], 0 for what VRAM holds): the
+    /// first rounds copy that hot set in, before any token is routed.
+    pub fn seed(t: *Tiers, prior: []const f32) void {
+        if (prior.len != t.score.len) return;
+        while (!t.mu.tryLock()) std.Thread.yield() catch {};
+        defer t.mu.unlock();
+        for (t.score, prior) |*sc, p| if (std.math.isFinite(p) and p > 0) {
+            sc.* += p;
         };
-        if (t.hyst > 0 and nw > 0 and nw < n) {
-            const cut = cutoff(t, order, nw);
-            if (cut > 0) {
-                const floor: f32 = @as(f32, @floatFromInt(cut)) * t.hyst;
-                for (0..n) |i| {
-                    if (want[i] or !t.hot[i]) continue;
-                    const c: f32 = @floatFromInt(t.counts[i].load(.monotonic));
-                    if (c < floor) continue;
-                    // swap out the coldest wanted non-resident (it is the boundary expert:
-                    // near-equal counts are exactly what hysteresis protects against)
-                    var victim: ?u32 = null;
-                    for (order[0..nw]) |j| if (want[j] and !t.hot[j]) {
-                        victim = j;
-                    };
-                    const v = victim orelse continue;
-                    if (sum - t.expert_bytes[v] + t.expert_bytes[i] > budget) continue;
-                    want[v] = false;
-                    sum -= t.expert_bytes[v];
-                    want[i] = true;
-                    sum += t.expert_bytes[i];
-                }
-            }
+    }
+
+    /// Copy routed experts in, hottest first, while the budget has room; a full tier swaps
+    /// its coldest out only for an expert that `beats` it. Nothing leaves under budget except
+    /// to fit a lowered one, an expert never routed is never copied, and drops do not count
+    /// toward `max_move`; copies stop short of vm.max_map_count (mapRoom). The old round
+    /// dropped under budget, halved its counts to 0 and filled ties in file order: it
+    /// churned (12-11 memory audit, finding 1).
+    pub fn round(t: *Tiers, max_move: u64) void {
+        t.roundUntil(max_move, std.math.maxInt(u64));
+    }
+
+    /// round, copying only until the monotonic clock reads `until`.
+    fn roundUntil(t: *Tiers, max_move: u64, until: u64) void {
+        if (!os.linux) return;
+        // from a whole copy, cold holes would split the mapping as badly: start from none
+        // (only to shrink: a tier whose budget holds every expert keeps them)
+        const budget = t.budget.load(.acquire);
+        if (t.span.len > 0 and budget < t.total and std.mem.allEqual(bool, t.hot, true)) t.whole(false);
+        t.fold();
+        const order = std.heap.page_allocator.alloc(u32, t.hot.len) catch return;
+        defer std.heap.page_allocator.free(order);
+        // the resident coldest first (the victims), then the routed rest hottest first
+        var nh: usize = 0;
+        for (t.hot, 0..) |h, i| if (h) {
+            order[nh] = @intCast(i);
+            nh += 1;
+        };
+        var nc = nh;
+        for (t.hot, t.score, 0..) |h, sc, i| if (!h and sc > 0) {
+            order[nc] = @intCast(i);
+            nc += 1;
+        };
+        std.mem.sort(u32, order[0..nh], @as([]const f32, t.score), colder);
+        std.mem.sort(u32, order[nh..nc], @as([]const f32, t.score), hotter);
+        const vic = order[0..nh];
+        var v: usize = 0;
+        var held = nh;
+        // a lowered budget (the governor, idle) or cap: the coldest go until it fits
+        while (v < vic.len and (t.resident.load(.acquire) > budget or held > t.max_hot)) : (v += 1) {
+            if (t.apply(vic[v], false)) held -= 1;
         }
         var moved: u64 = 0;
-        for (0..n) |i| if (t.hot[i] and !want[i]) {
-            if (t.apply(i, false)) moved += t.expert_bytes[i];
-        };
-        for (order) |i| if (want[i] and !t.hot[i]) {
-            if (moved >= max_move) break;
-            if (t.apply(i, true)) moved += t.expert_bytes[i];
-        };
-        for (t.counts) |*c| c.store(c.load(.monotonic) / 2, .monotonic);
+        var room: ?isize = null; // experts the mapping limit allows, counted once a round
+        var swaps: usize = cap_swaps;
+        for (order[nh..nc]) |i| {
+            if (moved >= max_move or held >= t.max_hot or os.monoNs() >= until) break;
+            const need = t.expert_bytes[i];
+            const full = t.resident.load(.acquire) + need > budget;
+            if (full and (v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst))) return;
+            const r = room orelse t.mapRoom(); // only when about to copy: it reads maps
+            room = r - 1;
+            if (r <= 0) {
+                // at the limit the tier grows no more, but still swaps: a dropped expert's
+                // file view maps back and merges with its neighbours, so a swap leaves the
+                // count about where it was (a few a round, recounted the next; none once
+                // deep in the margin)
+                t.capped();
+                if (r <= min_room or swaps == 0 or v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst)) return;
+                swaps -= 1;
+                if (t.apply(vic[v], false)) held -= 1;
+                v += 1;
+            }
+            while (t.resident.load(.acquire) + need > budget) : (v += 1) {
+                // candidates only get colder and victims hotter: none after this one wins
+                if (v == vic.len or !beats(t.score[i], t.score[vic[v]], t.hyst)) return;
+                if (t.apply(vic[v], false)) held -= 1;
+            }
+            if (!t.apply(i, true)) return;
+            held += 1;
+            moved += need;
+        }
+    }
+
+    /// The uses since the last round into the scores, the old part decayed by those uses
+    /// (exact halving of integers took a once-routed expert to 0 in two rounds).
+    fn fold(t: *Tiers) void {
+        var used: u64 = 0;
+        for (t.counts) |*c| used += c.load(.monotonic);
+        const f: f32 = @floatCast(std.math.exp2(-@as(f64, @floatFromInt(used)) / t.half_uses));
+        for (t.counts, t.score) |*c, *sc| sc.* = sc.* * f + @as(f32, @floatFromInt(c.swap(0, .monotonic)));
     }
 
     fn apply(t: *Tiers, i: usize, hot: bool) bool {
@@ -212,14 +251,19 @@ pub const Tiers = struct {
         const ne = t.layers[0].gu.len;
         var rs: [4][]const u8 = undefined;
         _ = prefetch.ranges(t.layers[i / ne], &.{@intCast(i % ne)}, &rs);
-        var ok = true;
-        for (rs) |r| {
+        for (rs, 0..) |r, k| {
             const lo, const hi = interior(r);
-            if (hi > lo) ok = ok and (if (hot) warm.moveChunk(lo, hi - lo) else unmove(lo, hi - lo));
+            if (hi <= lo or (if (hot) warm.moveChunk(lo, hi - lo) else unmove(lo, hi - lo))) continue;
+            // failed part way (ENOMEM at the mapping limit): what moved goes back to the
+            // file, so the expert is wholly where `hot` says (a drop may stay half done:
+            // both halves read the same bytes, and it is retried)
+            if (hot) for (rs[0..k]) |b| {
+                const l2, const h2 = interior(b);
+                if (h2 > l2) _ = unmove(l2, h2 - l2);
+            };
+            return false;
         }
-        if (!ok) return false;
-        t.hot[i] = hot;
-        if (i < t.moved_at.len) t.moved_at[i] = t.counts[i].load(.monotonic);
+        @atomicStore(bool, &t.hot[i], hot, .monotonic);
         if (hot) {
             _ = t.resident.fetchAdd(t.expert_bytes[i], .acq_rel);
             t.moves += 1;
@@ -232,23 +276,63 @@ pub const Tiers = struct {
 
     pub fn json(t: *const Tiers, w: *std.Io.Writer) !void {
         var nh: usize = 0;
-        for (t.hot) |h| nh += @intFromBool(h);
-        try w.print("{{\"resident_mb\":{d},\"budget_mb\":{d},\"hot\":{d},\"experts\":{d},\"max_hot\":{d},\"moves\":{d},\"drops\":{d}}}", .{ t.resident.load(.acquire) >> 20, t.budget.load(.acquire) >> 20, nh, t.hot.len, t.max_hot, t.moves, t.drops });
+        for (t.hot) |*h| nh += @intFromBool(@atomicLoad(bool, h, .monotonic)); // unlocked
+        try w.print("{{\"resident_mb\":{d},\"budget_mb\":{d},\"hot\":{d},\"experts\":{d},\"max_hot\":{d},\"map_capped\":{},\"moves\":{d},\"drops\":{d}}}", .{ t.resident.load(.acquire) >> 20, t.budget.load(.acquire) >> 20, nh, t.hot.len, t.max_hot, t.map_capped, t.moves, t.drops });
     }
 };
 
-/// The count of the last (coldest) of the first `nw` in sorted order (the cutoff).
-fn cutoff(t: *Tiers, order: []const u32, nw: usize) u32 {
-    if (nw == 0 or nw > order.len) return 0;
-    return t.counts[order[nw - 1]].load(.monotonic);
+fn hotter(sc: []const f32, a: u32, b: u32) bool {
+    return sc[a] > sc[b] or (sc[a] == sc[b] and a < b);
+}
+
+fn colder(sc: []const f32, a: u32, b: u32) bool {
+    return hotter(sc, b, a);
 }
 
 pub const hyst_default: f32 = 0.5;
+/// A score halves over this many routed uses an expert: ~640 tokens of the 35B at 80% of
+/// its experts from VRAM. Replay (12-11 traces): 4 read the SSD less than 8, 32 and 128.
+pub const half_per_expert: f64 = 4;
 
-/// Whether a resident expert with count `c` may stay over a wanted non-resident with
-/// count `v` at hysteresis `h` (the cutoff is `v`'s count when it is the boundary expert).
-pub fn keeps(c: u32, v: u32, h: f32) bool {
-    return h > 0 and @as(f32, @floatFromInt(c)) >= @as(f32, @floatFromInt(v)) * h;
+/// Whether a candidate scoring c takes the place of a resident scoring v at hysteresis h:
+/// at least one use ahead, and v under h * c.
+pub fn beats(c: f32, v: f32, h: f32) bool {
+    return c >= v + 1 and !(h > 0 and v >= c * h);
+}
+
+/// Mappings one copied expert can add (each of its 4 ranges splits a file mapping in
+/// three), and those kept free beyond the process's own count for the rest of it
+/// (threads, malloc, the GPU driver, sessions).
+pub const maps_per_expert = 8;
+pub const map_margin = 8192;
+/// At the limit: swaps a round, and how deep into the margin they may go (in experts).
+const cap_swaps = 32;
+const min_room = -map_margin / 2 / maps_per_expert;
+
+/// vm.max_map_count (the kernel default 65530 if unreadable).
+fn sysMaxMaps() usize {
+    var buf: [32]u8 = undefined;
+    const fd = std.c.open("/proc/sys/vm/max_map_count", .{});
+    if (fd < 0) return 65530;
+    defer _ = std.c.close(fd);
+    const k = std.c.read(fd, &buf, buf.len);
+    if (k <= 0) return 65530;
+    return std.fmt.parseInt(usize, std.mem.trim(u8, buf[0..@intCast(k)], " \n"), 10) catch 65530;
+}
+
+/// This process's mappings: the lines of /proc/self/maps (null if unreadable).
+pub fn mapCount() ?usize {
+    const fd = std.c.open("/proc/self/maps", .{});
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var buf: [16 << 10]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const k = std.c.read(fd, &buf, buf.len);
+        if (k < 0) return null;
+        if (k == 0) return n;
+        for (buf[0..@intCast(k)]) |c| n += @intFromBool(c == '\n');
+    }
 }
 
 /// The whole pages inside r (edge pages hold a neighbour's bytes: they stay as they are).
@@ -274,6 +358,7 @@ pub fn unmove(at: usize, n: usize) bool {
         const len = @min(end, f.hi) - p;
         const rc = linux.mmap(@ptrFromInt(p), len, .{ .READ = true }, .{ .TYPE = .PRIVATE, .FIXED = true }, f.fd, @intCast(f.off));
         if (linux.errno(rc) != .SUCCESS) return false;
+        filemap.viewAdvice(p, len); // as mount advised the view (so it can merge back)
         p += len;
     }
     return true;
@@ -284,8 +369,12 @@ pub var current: ?*Tiers = null;
 
 var driver: ?std.Thread = null;
 var stopping: std.atomic.Value(bool) = .init(false);
-/// Bytes a background round may move (copying 256 MB takes ~0.1-0.3 s).
+/// Bytes a background round may move (copying 256 MB takes ~0.1-0.3 s); while far from
+/// full, up to fill_bytes (replay, 12-11: SSD reads in the first 256 tokens 90 -> 49 a
+/// token); and copying stops round_ms into the 2 s period, leaving decode the SSD.
 pub var round_bytes: u64 = 256 << 20;
+pub var fill_bytes: u64 = 1 << 30;
+pub var round_ms: u64 = 500;
 
 /// Rebalance `current` every `period_ms` on a background thread while experts are routed.
 pub fn startDriver(period_ms: u64) void {
@@ -323,9 +412,7 @@ fn drive(period_ms: u64) void {
         }
         const t = current orelse continue;
         if (warm.busy()) continue;
-        var used: u64 = 0;
-        for (t.counts) |*c| used += c.load(.monotonic);
-        if (used > 0) t.rebalance(round_bytes);
+        t.rebalance(round_bytes); // cheap with nothing to do: no route since, or no room
     }
 }
 
@@ -335,13 +422,15 @@ pub fn note(l: bpx.Layer, sel: []const u32) void {
 
 test {
     _ = @import("xtier_test.zig");
+    _ = @import("xtier_round_test.zig");
 }
 
-test "hysteresis: a near-cutoff resident expert is not swapped for a barely hotter one" {
+test "hysteresis: a resident expert gives way only to a clear lead" {
     const t = std.testing;
-    // cutoff count 100, hyst 0.5: a resident expert at 60 stays; at 40 it goes
-    try t.expect(keeps(60, 100, 0.5));
-    try t.expect(keeps(50, 100, 0.5));
-    try t.expect(!keeps(49, 100, 0.5));
-    try t.expect(!keeps(1000, 1, 0)); // disabled: always the strict hottest set
+    // a candidate at 100, hyst 0.5: a resident at 60 or 50 stays; at 49 it goes
+    try t.expect(!beats(100, 60, 0.5));
+    try t.expect(!beats(100, 50, 0.5));
+    try t.expect(beats(100, 49, 0.5));
+    try t.expect(!beats(1.5, 1, 0)); // off: still a whole use ahead
+    try t.expect(beats(2, 1, 0));
 }

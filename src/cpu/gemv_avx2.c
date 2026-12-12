@@ -2,11 +2,9 @@
  * order, so results are bit-identical. One 8-row tile at a time: dots in vector lanes (one
  * lane a row), scaled per group as the oracle scales them; per-64 activation halves keep
  * separate float accumulators and are summed at the end, exactly as the oracles do.
- * BP2/BP3 plane bytes are spread into epi16 lanes (one lane a row) with pshufb, codes formed
- * by shifting the planes down a bit a step, dotted with maddubs (codes <= 7: no saturation),
- * widened to epi32 every 4 steps (epi16 headroom: 4*8 bits*7*127 < 2^15). Q4 codes <= 15 go
- * the same route. Q8 codes reach 255, where maddubs would saturate, so they widen first and
- * use madd_epi16. */
+ * BP2/BP3 look the activations up in nibble tables (lut_build). Q4 codes <= 15 go through
+ * maddubs; Q8 codes reach 255, where maddubs would saturate, so they widen first and use
+ * madd_epi16. */
 #include "../quant/quant_bp3.h"
 #include "../quant/quant_q4.h"
 #include "../quant/quant_q8.h"
@@ -17,21 +15,6 @@
 #endif
 
 #if defined(__AVX2__) && defined(__F16C__)
-
-/* BP3 step (24 B): half0 = planes 0,4,8 (rows 0-3); half1 in the load at sub+12 indexes byte
- * 12+4p+r, i.e. offsets 4p+r of that load. BP2 step (16 B): one load, half1 at 8+4p+r. */
-static const uint8_t shf_bp3b[3][2][16] = {
-    { { 0, -1, 1, -1, 2, -1, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, { 0, -1, 1, -1, 2, -1, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1 } },
-    { { 4, -1, 5, -1, 6, -1, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, { 4, -1, 5, -1, 6, -1, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1 } },
-    { { 8, -1, 9, -1, 10, -1, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, { 8, -1, 9, -1, 10, -1, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1 } },
-};
-static const uint8_t shf_bp2b[2][2][16] = {
-    { { 0, -1, 1, -1, 2, -1, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, { 8, -1, 9, -1, 10, -1, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1 } },
-    { { 4, -1, 5, -1, 6, -1, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, { 12, -1, 13, -1, 14, -1, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1 } },
-};
-
-static inline __m128i shf3(int p, int rg) { return _mm_loadu_si128((const __m128i *)shf_bp3b[p][rg]); }
-static inline __m128i shf2(int p, int rg) { return _mm_loadu_si128((const __m128i *)shf_bp2b[p][rg]); }
 
 static inline __m256 apply_half(__m256 y, __m256i dots, const uint16_t *sc, const uint16_t *ze,
                                 float as, float zp, int32_t sum) {
@@ -55,96 +38,108 @@ static inline void store8(__m256 y, float *out, size_t r0, size_t rows) {
     }
 }
 
-/* one bitplane style (nb = 2 or 3 planes) over a whole matrix: per64 halves
- * (act_scale/sum_a are the per-64 arrays) or one scale and sum a group (BP2 quarry).
- * 256-bit form: epi16 lanes [rows 0-3 (lo128) | rows 4-7 (hi128)] per plane byte, codes by
- * shifting a bit a step, dotted with madd_epi16 against the epi32 broadcast activation
- * (madd pairs (code,0) lanes, so each epi32 lane is one row's running dot). */
-static inline __m256i spread256(__m128i lo, __m128i hi, int p, int nb, int shift) {
-    __m128i a = _mm_shuffle_epi8(lo, nb == 3 ? shf3(p, 0) : shf2(p, 0));
-    __m128i b = _mm_shuffle_epi8(hi, nb == 3 ? shf3(p, 1) : shf2(p, 1));
-    if (shift) { a = _mm_slli_epi16(a, shift); b = _mm_slli_epi16(b, shift); }
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1);
+/* BP2/BP3 by activation-side nibble tables (CPU audit 12-11, F1): a = lo + 16 hi (lo 0..15,
+ * hi -8..7), and per 4 columns a 16-entry byte table of subset sums of lo, one of hi. Every
+ * plane byte of a step indexes the same 8 columns: pshufb puts each row's plane bytes side
+ * by side ([p0,p1,p2,0]), their nibbles look the tables up, maddubs by [1,2,4,0] weighs the
+ * planes. Integer dots are exact and scaled as the oracles scale them: the same bits. */
+#define LUT_MAX_NG 64 /* 8192 columns (bpStep's cap): 64 KB of tables on the stack */
+#define X_ 0x80
+
+/* 64 B a step: [lo cols 0-3 | lo cols 4-7 | hi cols 0-3 | hi cols 4-7]. Entry i sums the
+ * columns whose bit is set in i: pshufb by an index that is 0x80 (zero) where it is clear. */
+static void lut_build(const int8_t *aq, size_t steps, uint8_t *tab) {
+    static const uint8_t ix[4][32] = {
+        { X_, 0, X_, 0, X_, 0, X_, 0, X_, 0, X_, 0, X_, 0, X_, 0, X_, 4, X_, 4, X_, 4, X_, 4, X_, 4, X_, 4, X_, 4, X_, 4 },
+        { X_, X_, 1, 1, X_, X_, 1, 1, X_, X_, 1, 1, X_, X_, 1, 1, X_, X_, 5, 5, X_, X_, 5, 5, X_, X_, 5, 5, X_, X_, 5, 5 },
+        { X_, X_, X_, X_, 2, 2, 2, 2, X_, X_, X_, X_, 2, 2, 2, 2, X_, X_, X_, X_, 6, 6, 6, 6, X_, X_, X_, X_, 6, 6, 6, 6 },
+        { X_, X_, X_, X_, X_, X_, X_, X_, 3, 3, 3, 3, 3, 3, 3, 3, X_, X_, X_, X_, X_, X_, X_, X_, 7, 7, 7, 7, 7, 7, 7, 7 },
+    };
+    __m256i I[4];
+    for (int j = 0; j < 4; j++) I[j] = _mm256_loadu_si256((const __m256i *)ix[j]);
+    const __m256i nib = _mm256_set1_epi8(0x0F), x80 = _mm256_set1_epi8((char)0x80), eight = _mm256_set1_epi8(8);
+    for (size_t s = 0; s < steps; s++) {
+        const __m256i a = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)(aq + 8 * s)));
+        const __m256i lo = _mm256_and_si256(a, nib);
+        const __m256i hi = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(_mm256_xor_si256(a, x80), 4), nib), eight);
+        __m256i tl = _mm256_shuffle_epi8(lo, I[0]), th = _mm256_shuffle_epi8(hi, I[0]);
+        for (int j = 1; j < 4; j++) {
+            tl = _mm256_add_epi8(tl, _mm256_shuffle_epi8(lo, I[j]));
+            th = _mm256_add_epi8(th, _mm256_shuffle_epi8(hi, I[j]));
+        }
+        _mm256_store_si256((__m256i *)(tab + 64 * s), tl);
+        _mm256_store_si256((__m256i *)(tab + 64 * s + 32), th);
+    }
 }
 
-static void bits_gemv(const uint8_t *planes, const uint16_t *scales, const uint16_t *zeros,
-                      size_t rows, size_t ng, size_t nrt, size_t tb, int nb, int per64,
-                      const int8_t *aq, const int32_t *sum_a, const float *act_scale, float zp_def,
-                      float *out_y) {
-    const __m256i m1 = _mm256_set1_epi16(1), m2 = _mm256_set1_epi16(2), m4 = _mm256_set1_epi16(4);
+/* rows 0-3 in the low lane, 4-7 in the high. BP3: bytes 4p+r and 12+4p+r of a step, from the
+ * loads at sub and sub + 8 (nothing past the step is read). BP2: 4p+r and 8+4p+r, one load. */
+static const uint8_t lut_sh[2][32] = {
+    { 0, 4, X_, X_, 1, 5, X_, X_, 2, 6, X_, X_, 3, 7, X_, X_, 8, 12, X_, X_, 9, 13, X_, X_, 10, 14, X_, X_, 11, 15, X_, X_ },
+    { 0, 4, 8, X_, 1, 5, 9, X_, 2, 6, 10, X_, 3, 7, 11, X_, 4, 8, 12, X_, 5, 9, 13, X_, 6, 10, 14, X_, 7, 11, 15, X_ },
+};
+#undef X_
+
+/* Tables built per call (0.25 us at 2048 columns), one row tile a pass: tables given once a
+ * layer, or 2-4 tiles a pass, measured within noise out of cache, either sign. */
+static inline __attribute__((always_inline)) void lut_gemv(const uint8_t *planes, const uint16_t *scales, const uint16_t *zeros,
+                                                          size_t rows, size_t ng, size_t nrt, const int nb, const uint8_t *tab,
+                                                          const int32_t *sum_a, const float *act_scale, float zp, float *out_y) {
+    const size_t sb = nb == 3 ? 24 : 16;
+    const __m256i M = _mm256_loadu_si256((const __m256i *)lut_sh[nb - 2]);
+    const __m256i nib = _mm256_set1_epi8(0x0F), W = _mm256_set1_epi32(0x00040201), ones = _mm256_set1_epi16(1);
     for (size_t rt = 0; rt < nrt; rt++) {
-        __m256 ylo = _mm256_setzero_ps(), yhi = _mm256_setzero_ps();
+        __m256 y[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
         for (size_t g = 0; g < ng; g++) {
-            const uint8_t *tile = planes + (rt * ng + g) * tb;
-            const int8_t *ag = aq + g * 128;
+            const uint8_t *tile = planes + (rt * ng + g) * 16 * sb;
             const size_t si = (rt * ng + g) * 8;
-            __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
-            for (size_t s = 0; s < 16; s++) {
-                const uint8_t *sub = tile + s * (nb == 3 ? 24 : 16);
-                const __m128i l0 = _mm_loadu_si128((const __m128i *)sub);
-                // sub+12+16 overruns the last sub-step by 4 B, but the shuffle only
-                // indexes bytes 0..11 of l1 (plane bytes 12..23 of the step), so on
-                // the last step copy those 12 in-tile bytes and zero-fill the rest.
-                __m128i l1 = l0;
-                if (nb == 3) {
-                    if (s == 15) {
-                        uint8_t tail[16] = {0};
-                        memcpy(tail, sub + 12, 12);
-                        l1 = _mm_loadu_si128((const __m128i *)tail);
-                    } else {
-                        l1 = _mm_loadu_si128((const __m128i *)(sub + 12));
-                    }
+            for (int h = 0; h < 2; h++) {
+                const __m128i *T = (const __m128i *)(tab + g * 1024 + (size_t)h * 512);
+                __m256i accL = _mm256_setzero_si256(), accH = _mm256_setzero_si256();
+                for (int s = 0; s < 8; s++) {
+                    const uint8_t *sub = tile + (size_t)(8 * h + s) * sb;
+                    const __m128i l0 = _mm_loadu_si128((const __m128i *)sub);
+                    __m256i X = nb == 3 ? _mm256_inserti128_si256(_mm256_castsi128_si256(l0), _mm_loadu_si128((const __m128i *)(sub + 8)), 1)
+                                        : _mm256_broadcastsi128_si256(l0);
+                    X = _mm256_shuffle_epi8(X, M);
+                    const __m256i lo = _mm256_and_si256(X, nib), hi = _mm256_and_si256(_mm256_srli_epi16(X, 4), nib);
+                    const __m256i l = _mm256_add_epi8(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(T + 4 * s)), lo),
+                                                      _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(T + 4 * s + 1)), hi));
+                    const __m256i u = _mm256_add_epi8(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(T + 4 * s + 2)), lo),
+                                                      _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(T + 4 * s + 3)), hi));
+                    /* epi16 headroom: 8 steps x (120 x (1+2) or 64 x 4) */
+                    accL = _mm256_add_epi16(accL, _mm256_maddubs_epi16(l, W));
+                    accH = _mm256_add_epi16(accH, _mm256_maddubs_epi16(W, u));
                 }
-                __m256i e0 = spread256(l0, l1, 0, nb, 0);
-                __m256i e1 = spread256(l0, l1, 1, nb, 1);
-                __m256i e2 = nb == 3 ? spread256(l0, l1, 2, nb, 2) : e0;
-                __m256i a = per64 ? (s < 8 ? acc0 : acc1) : acc0;
-                for (int b = 0; b < 8; b++) {
-                    /* codes in epi16 lanes (odd lanes zero): maddubs against the epi8
-                     * broadcast pairs (code,0) into epi16 row products, widened per row. */
-                    __m256i ab = _mm256_set1_epi8(ag[s * 8 + b]);
-                    __m256i c = _mm256_or_si256(_mm256_and_si256(e0, m1), _mm256_and_si256(e1, m2));
-                    if (nb == 3) c = _mm256_or_si256(c, _mm256_and_si256(e2, m4));
-                    __m256i prod = _mm256_maddubs_epi16(c, ab);
-                    __m256i wide = _mm256_inserti128_si256(
-                        _mm256_castsi128_si256(_mm_cvtepi16_epi32(_mm256_castsi256_si128(prod))),
-                        _mm_cvtepi16_epi32(_mm256_extracti128_si256(prod, 1)), 1);
-                    a = _mm256_add_epi32(a, wide);
-                    e0 = _mm256_srli_epi16(e0, 1);
-                    e1 = _mm256_srli_epi16(e1, 1);
-                    if (nb == 3) e2 = _mm256_srli_epi16(e2, 1);
-                }
-                if (per64 && s >= 8) acc1 = a; else acc0 = a;
-            }
-            const uint16_t *ze = zeros ? zeros + si : 0;
-            if (per64) {
-                ylo = apply_half(ylo, acc0, scales + si, ze, act_scale[2 * g], zp_def, sum_a[2 * g]);
-                yhi = apply_half(yhi, acc1, scales + si, ze, act_scale[2 * g + 1], zp_def, sum_a[2 * g + 1]);
-            } else {
-                ylo = apply_half(ylo, acc0, scales + si, ze, act_scale[0], zp_def, sum_a[g]);
+                const __m256i dots = _mm256_add_epi32(_mm256_madd_epi16(accL, ones), _mm256_slli_epi32(_mm256_madd_epi16(accH, ones), 4));
+                y[h] = apply_half(y[h], dots, scales + si, zeros ? zeros + si : 0, act_scale[2 * g + h], zp, sum_a[2 * g + h]);
             }
         }
-        store8(per64 ? _mm256_add_ps(ylo, yhi) : ylo, out_y, rt * 8, rows);
+        store8(_mm256_add_ps(y[0], y[1]), out_y, rt * 8, rows);
     }
 }
 
 void quarry_gemv_bp3_avx2(const QuarryBp3Matrix *mat, const int8_t *aq, const int32_t *sum_a,
                           const float *act_scale, float *out_y) {
-    bits_gemv(mat->planes, mat->scales_f16, mat->zeros_f16, mat->rows, mat->n_groups, mat->n_row_tiles,
-              QUARRY_BP3_TILE_BYTES, 3, 1, aq, sum_a, act_scale, 3.5f, out_y);
-}
-
-void quarry_gemv_bp2_avx2(const QuarryBp2Matrix *mat, const int8_t *aq, const int32_t *sum_a,
-                          float act_scale, float *out_y) {
-    const float as = act_scale;
-    bits_gemv(mat->planes, mat->scales_f16, mat->zeros_f16, mat->rows, mat->n_groups, mat->n_row_tiles,
-              QUARRY_BP2_TILE_BYTES, 2, 0, aq, sum_a, &as, mat->ternary ? 1.0f : 1.5f, out_y);
+    if (mat->n_groups > LUT_MAX_NG) { /* past every caller's size: the oracle, same bits */
+        quarry_gemv_bp3_oracle(mat, aq, sum_a, act_scale, out_y);
+        return;
+    }
+    _Alignas(64) uint8_t tab[LUT_MAX_NG * 1024];
+    lut_build(aq, mat->n_groups * 16, tab);
+    lut_gemv(mat->planes, mat->scales_f16, mat->zeros_f16, mat->rows, mat->n_groups, mat->n_row_tiles, 3, tab,
+             sum_a, act_scale, 3.5f, out_y);
 }
 
 void zinc_gemv_bp2g_avx2(const QuarryBp2Matrix *mat, const int8_t *aq, const int32_t *sum_a,
                          const float *scale, float *out_y) {
-    bits_gemv(mat->planes, mat->scales_f16, 0, mat->rows, mat->n_groups, mat->n_row_tiles,
-              QUARRY_BP2_TILE_BYTES, 2, 1, aq, sum_a, scale, 1.5f, out_y);
+    if (mat->n_groups > LUT_MAX_NG) {
+        zinc_gemv_bp2g_oracle(mat, aq, sum_a, scale, out_y);
+        return;
+    }
+    _Alignas(64) uint8_t tab[LUT_MAX_NG * 1024];
+    lut_build(aq, mat->n_groups * 16, tab);
+    lut_gemv(mat->planes, mat->scales_f16, 0, mat->rows, mat->n_groups, mat->n_row_tiles, 2, tab, sum_a, scale, 1.5f, out_y);
 }
 
 /* Q4: codes <= 15 plain maddubs. chunk acc lanes: [r c0-3, r c4-7] pairs. */
@@ -308,9 +303,9 @@ typedef const int32_t *const *Sums;
 typedef const float *const *Scales;
 typedef float *const *Ys;
 
-/* Batched forms: one gemv a token (each tile read once a token). The AVX-512 builds decode
- * each tile once for the whole batch; on AVX2 the weights are the smaller cost next to the
- * per-token unpack, so gemv a token is the honest form (bit-identical by construction). */
+/* Batched forms: one gemv a token (each tile read once a token; bit-identical by
+ * construction). The AVX-512 builds decode each tile once for the whole batch; a batched
+ * BP3 table form (a tile's nibbles once, each token its own tables) is the CPU audit's F3. */
 void zinc_gemm_bp3_avx2(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, Scales scale, Ys y) {
     for (size_t t = 0; t < nt; t++) quarry_gemv_bp3_avx2(m, aq[t], sum[t], scale[t], y[t]);
 }

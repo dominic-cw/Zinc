@@ -111,6 +111,14 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
                 W[j][0] = v.x, W[j][1] = v.y;
             } else { // BP3: 12 bytes at 24 j + 12 hr (8-byte aligned either side)
                 const unsigned char *b = tp + 24 * j + 12 * hr;
+#if defined(__clang__) && !defined(ZINC_HIP) // zu2 merges the pair into a v2 load (uint2 does not here);
+                // AL(b,8) would lie when hr=1 (b is only 4-aligned then). c = tp+24j is 8-aligned; the three
+                // BP3 words are c, c+4, c+8 (hr=0) or c+12, c+16, c+20 (hr=1), all inside the tile's steps.
+                const unsigned char *c = b - 12 * hr;
+                zu2 v0 = *(const zu2 *)c, v1 = *(const zu2 *)(c + 8), v2 = *(const zu2 *)(c + 16);
+                if (hr == 0) W[j][0] = v0.x, W[j][1] = v0.y, W[j][2] = v1.x;
+                else W[j][0] = v1.y, W[j][1] = v2.x, W[j][2] = v2.y;
+#else
                 if (hr == 0) {
                     uint2 v = *(const uint2 *)b;
                     W[j][0] = v.x, W[j][1] = v.y, W[j][2] = *(const unsigned *)(b + 8);
@@ -118,6 +126,7 @@ __device__ __forceinline__ void xeRows(const unsigned char *tiles, const unsigne
                     uint2 v = *(const uint2 *)(b + 4);
                     W[j][0] = *(const unsigned *)b, W[j][1] = v.x, W[j][2] = v.y;
                 }
+#endif
             }
         }
 #pragma unroll

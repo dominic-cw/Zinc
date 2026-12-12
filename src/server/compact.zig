@@ -36,6 +36,21 @@ pub const Opts = struct {
     }
 };
 
+/// The default trigger: 128K, or under a RAM budget 60% of the tokens its KV share holds
+/// (kv_room.budgetFit), so a conversation compacts before a turn is refused for memory.
+pub fn defaultAt(fit: ?usize) usize {
+    const f = fit orelse return 131072;
+    return @min(131072, f / 10 * 6);
+}
+
+test "default trigger: 128K, or 60% of what a RAM budget holds" {
+    try std.testing.expectEqual(@as(usize, 131072), defaultAt(null));
+    try std.testing.expectEqual(@as(usize, 33000), defaultAt(55000));
+    try std.testing.expectEqual(@as(usize, 131072), defaultAt(1 << 20));
+    const o: Opts = .{ .at = defaultAt(55000) };
+    try std.testing.expectEqual(@as(usize, 33000), o.trigger(1 << 20)); // an explicit --ctx past the fit too
+}
+
 /// Figures for /health.
 pub var counts = struct {
     done: std.atomic.Value(u32) = .init(0),

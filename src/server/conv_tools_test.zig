@@ -93,3 +93,48 @@ test "conversation turns with tools: the step is stored and sent again next turn
     defer d.deinit();
     try testing.expectEqual(@as(usize, 6), d.msgs.items.len);
 }
+
+const Calc = struct {
+    fn call(_: *const tools.tool.Tool, c: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+        return .{ .text = try c.arena.dupe(u8, "4"), .summary = "Added" };
+    }
+};
+
+test "conversation turns: settings.project_instructions starts the turn tainted" {
+    const gpa = testing.allocator;
+    try http.ignoreSigpipe(null);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tok = try fixture.tokenizer(gpa);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(gpa, &model, null);
+    defer session.deinit();
+    session.max_context = 8192;
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = gpa }, .max_steps = 2 };
+    defer rt.reg.deinit();
+    // a trusted tool only: nothing but the setting can taint these turns
+    try rt.reg.add(.{ .name = "calc", .description = "Add", .schema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\",\"enum\":[\"a\"]}},\"required\":[\"x\"]}", .verb = "Adding", .subject = "x", .call = Calc.call });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var store: cs.Store = .{ .io = testing.io, .dir = try std.fmt.allocPrint(a, "{s}/.zinc/conversations", .{home}) };
+    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .read_timeout_ms = 5000, .conv_store = &store, .home = home, .tools = &rt };
+    for ([_]bool{ false, true }) |flag| {
+        const id = try store.create(a, "t");
+        const path = try std.fmt.allocPrint(a, "/zinc/conversations/{s}/messages", .{id});
+        const body = try std.fmt.allocPrint(a, "{{\"content\":\"hi\",\"settings\":{{\"instructions\":\"Use tabs.\",\"project_instructions\":{s},\"thinking\":\"off\",\"seed\":3,\"max_tokens\":8,\"tool_choice\":\"none\"}}}}", .{if (flag) "true" else "false"});
+        const r = try post(a, cfg, path, body);
+        try testing.expect(std.mem.endsWith(u8, r, "data: [DONE]\n\n"));
+        var c = try store.load(gpa, id);
+        defer c.deinit();
+        const reply = c.msgs.items[1].object;
+        const tainted = if (reply.get("tainted")) |v| v.bool else false;
+        try testing.expectEqual(flag, tainted);
+    }
+}

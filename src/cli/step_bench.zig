@@ -20,7 +20,7 @@ const q4 = @import("../quant/q4.zig");
 
 const D = @import("../engine/descr.zig").qwen4_35b_a3b; // the shapes benched
 const H = D.hidden;
-const peak_gbs = 608.0;
+// (peak bandwidth comes from the device in run(); no card constant here)
 const full_vocab = 248320;
 
 var seed: u64 = 0x9e3779b97f4a7c15;
@@ -294,6 +294,10 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     var gpu_ms: f64 = 0;
     var est: f64 = 0;
     var lost: f64 = 0;
+    // The card's real DRAM peak (memory clock x bus width from the device); %peak and
+    // the floor are meaningless on any other card, and this bench runs on all of them.
+    const peak_gbs = peakOf(gpu);
+    try out.print("kernel times are un-overlapped sums (events per launch, graphs off): they exceed the graph wall time and must not be read as it. Peak {d:.0} GB/s from the device.\n", .{peak_gbs});
     try out.writeAll("kernel (a token, this rig)                calls     us     MB  %peak  40L:us  over\n");
     for (rows) |r| {
         if (r.t.n == 0 or std.mem.startsWith(u8, r.k, "graph")) continue;
@@ -301,12 +305,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         gpu_ms += t;
         const mb = bytesOf(r.k) / 1e6 * @as(f64, @floatFromInt(r.t.n)) / preps;
         const scale = if (std.mem.indexOf(u8, r.k, head_key) != null) full_vocab / @as(f64, @floatFromInt(vocab)) else 40 / f_l;
-        const floor = mb / peak_gbs; // ms at full bandwidth
+        const floor = if (peak_gbs > 0) mb / peak_gbs else 0; // ms at full bandwidth (0: peak unknown)
         est += t * scale;
-        lost += (t - floor) * scale;
-        try out.print("  {s:<40} {d:>5} {d:>6.1} {d:>6.1} {d:>6.0} {d:>7.0} {d:>5.0}\n", .{ r.k, r.t.n / preps, t * 1e3, mb, if (mb > 0) 100 * floor / t else 0, t * scale * 1e3, (t - floor) * scale * 1e3 });
+        lost += @max(0, t - floor) * scale;
+        try out.print("  {s:<40} {d:>5} {d:>6.1} {d:>6.1} {d:>6.0} {d:>7.0} {d:>5.0}\n", .{ r.k, r.t.n / preps, t * 1e3, mb, if (floor > 0) 100 * floor / t else 0, t * scale * 1e3, @max(0, t - floor) * scale * 1e3 });
     }
-    try out.print("kernels {d:.3} ms a token here; 40 layers and the full lm_head ~{d:.2} ms, {d:.2} of it above the bandwidth floor\n", .{ gpu_ms, est, lost });
+    try out.print("kernels (un-overlapped sum) {d:.3} ms a token here; 40 layers and the full lm_head ~{d:.2} ms un-overlapped, {d:.2} of it above the bandwidth floor\n", .{ gpu_ms, est, lost });
+    try out.print("graph wall time (segments above) is the token time; the kernel sum is not\n", .{});
     return 0;
 }
 
@@ -424,6 +429,15 @@ test "the bench model matches its descriptor, a wrong layer pattern does not" {
     try std.testing.expect(descr.match(&config(&kinds, 1000)) == &descr.all[0]);
     const bad = [_]engine.LayerKind{ .indexed_attention, .linear_attention };
     try std.testing.expect(descr.match(&config(&bad, 1000)) == null);
+}
+
+/// The device's DRAM peak in GB/s: memory clock x bus width (hal.DevInfo). 0 only when
+/// the backend does not report it (never on CUDA); the %peak column then reads 0.
+fn peakOf(gpu: *Gpu) f64 {
+    _ = gpu;
+    const hal = @import("../gpu/hal.zig");
+    const info = hal.Backend.info() orelse return 0;
+    return info.peakGbs() orelse 0;
 }
 
 /// Weight (and GDN state) bytes a launch reads, from its profile key; 0 if unknown.

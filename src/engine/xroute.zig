@@ -75,8 +75,8 @@ pub const XRoute = struct {
         x.ring = try B.allocHostRing(layers * (2 + stride_w) * 4);
         x.mirror = try B.allocHostRing(layers * experts * 4);
         x.rows = try B.allocHostRing(8 * hidden * 4);
-        x.map = try gpu.allocF32(layers * experts);
-        x.st = try gpu.allocF32(2); // misses | swaps (k_xroute/k_xloop_route)
+        x.map = try gpu.allocFor(.scratch, layers * experts);
+        x.st = try gpu.allocFor(.scratch, 2); // misses | swaps (k_xroute/k_xloop_route)
         x.mapped = try gpa.alloc(usize, layers);
         @memset(x.mapped, 0);
         x.q = try gpa.alloc(Pend, layers);
@@ -159,12 +159,12 @@ pub const XRoute = struct {
             @memset(x.mapped, 0);
         }
         if (x.kl == null) x.kl = try gpu.func("k_xloop_route");
-        if (x.htab == 0) x.htab = try gpu.allocF32(x.layers * x.experts * 8);
-        if (x.ent == 0) x.ent = try gpu.allocF32(64 + 4 + 8 + 64);
+        if (x.htab == 0) x.htab = try gpu.allocFor(.scratch, x.layers * x.experts * 8);
+        if (x.ent == 0) x.ent = try gpu.allocFor(.scratch, 64 + 4 + 8 + 64);
         if (x.sizes.len == 0) x.sizes = try x.gpa.alloc([4]u32, x.layers);
         if (x.scratch == 0) {
             x.kc = try gpu.func("k_xloop_copy");
-            x.scratch = try gpu.allocF32(8 * xc.slot_bytes / 4);
+            x.scratch = try gpu.allocFor(.scratch, 8 * xc.slot_bytes / 4);
         }
         const tab = try x.gpa.alloc(u64, x.experts * 4);
         defer x.gpa.free(tab);

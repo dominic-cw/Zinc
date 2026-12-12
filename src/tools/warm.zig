@@ -21,6 +21,8 @@ const builtin = @import("builtin");
 const sb = @import("sandbox.zig");
 const ws = @import("sandbox_files.zig");
 const seccomp = @import("seccomp.zig");
+const tool = @import("tool.zig");
+const Emit = tool.Ctx.Emit;
 
 pub const Limits = sb.Limits;
 pub const Result = sb.Result;
@@ -341,23 +343,30 @@ pub const Pool = struct {
     /// entry is dropped, and a command that dies with its shell before producing any
     /// output is retried once on a fresh shell (never a bare 127 from a dead pipe).
     pub fn run(p: *Pool, a: std.mem.Allocator, key: []const u8, work: []const u8, lang: sb.Language, code: []const u8, limits: Limits) !Result {
+        return p.runEmit(a, key, work, lang, code, limits, null, 0);
+    }
+
+    /// `run` plus live stdout: `emit` receives stdout as it arrives, capped at
+    /// `emit_cap` bytes (the end marker never reaches it; see Emitter). The
+    /// one-shot fallback streams the same way.
+    pub fn runEmit(p: *Pool, a: std.mem.Allocator, key: []const u8, work: []const u8, lang: sb.Language, code: []const u8, limits: Limits, emit: ?Emit, emit_cap: usize) !Result {
         if (builtin.os.tag != .linux) return error.BwrapMissing;
         const kind: Kind = if (lang == .python) .python else .bash;
         var attempt: usize = 0;
         while (attempt < 2) : (attempt += 1) {
-            const out = p.runOnce(a, key, work, kind, code, limits) orelse break;
-            if (out.died_before_output and attempt == 0) {
+            const out = p.runOnce(a, key, work, kind, code, limits, emit, emit_cap) orelse break;
+            if (out.died_before_output and attempt == 0 and out.emitted == 0) {
                 var r = out.result;
                 r.deinit(a);
                 continue;
             }
             return out.result;
         }
-        return sb.run(a, p.io, .{ .workspace = work, .language = lang, .code = code, .limits = limits });
+        return sb.run(a, p.io, .{ .workspace = work, .language = lang, .code = code, .limits = limits, .emit = tool.capEmit(a, emit, emit_cap) });
     }
 
     /// One warm attempt. Null: no shell could serve (pool full, matching shell busy).
-    fn runOnce(p: *Pool, a: std.mem.Allocator, key: []const u8, work: []const u8, kind: Kind, code: []const u8, limits: Limits) ?ExecOut {
+    fn runOnce(p: *Pool, a: std.mem.Allocator, key: []const u8, work: []const u8, kind: Kind, code: []const u8, limits: Limits, emit: ?Emit, emit_cap: usize) ?ExecOut {
         p.reapIdleAt(p.nowMs());
         var sh: ?*Shell = null;
         var promoted = false;
@@ -403,7 +412,7 @@ pub const Pool = struct {
         if (promoted) p.refillSpareLocked(key, work, limits);
         p.mutex.unlock(p.io);
         const alive = p.shellAlive(shell);
-        const out = if (alive) execShell(p, shell, a, code, limits) else failed(a);
+        const out = if (alive) execShell(p, shell, a, code, limits, emit, emit_cap) else failed(a);
         p.mutex.lockUncancelable(p.io);
         shell.busy = false;
         shell.last_used_ms = p.nowMs();
@@ -679,7 +688,7 @@ pub const Pool = struct {
         pl.wall_ms = 10_000;
         pl.cpu_s = 10;
         pl.quota_bytes = 0;
-        const probe = execShell(p, s, p.gpa, if (kind == .bash) "true" else "pass", pl);
+        const probe = execShell(p, s, p.gpa, if (kind == .bash) "true" else "pass", pl, null, 0);
         if (probe.died or probe.result.exit_code != 0) {
             if (probe.result.stdout.len > 0) p.gpa.free(probe.result.stdout);
             if (probe.result.stderr.len > 0) p.gpa.free(probe.result.stderr);
@@ -799,6 +808,108 @@ const ExecOut = struct {
     /// Died before a single byte of output: a dead pipe, not the command's fault.
     /// run() retries once on a fresh shell.
     died_before_output: bool = false,
+    /// Stdout bytes already handed to `emit` by this attempt.
+    emitted: usize = 0,
+};
+
+/// Live stdout for streamed prefill: forwards chunks under `cap`, holding back
+/// a tail that could be the start of the end marker (a marker straddling
+/// reads) plus the marker's leading separator newline. `finish` drops the
+/// marker line itself. Past the cap nothing is emitted, but scanning goes on.
+const Emitter = struct {
+    emit: ?Emit,
+    cap: usize,
+    marker: []const u8,
+    fed: usize = 0, // bytes handed to emit
+    buf: std.ArrayList(u8) = .empty, // held back, not yet emitted
+    marked: bool = false, // the end marker was seen (and dropped)
+    dead: bool = false, // a push failed: stop emitting (never a partial chunk)
+    full: bool = false, // the cap was reached: nothing more is emitted or held
+
+    fn deinit(e: *Emitter, a: std.mem.Allocator) void {
+        e.buf.deinit(a);
+    }
+
+    fn take(e: *Emitter, n: usize) void {
+        if (n == 0) return;
+        const k = @min(n, e.buf.items.len);
+        std.mem.copyForwards(u8, e.buf.items[0 .. e.buf.items.len - k], e.buf.items[k..]);
+        e.buf.shrinkRetainingCapacity(e.buf.items.len - k);
+    }
+
+    /// `chunk` is fresh stdout (already counted in `out`); emit what is safe:
+    /// everything but a tail that could be a marker straddling reads, and
+    /// nothing from the marker on.
+    fn push(e: *Emitter, a: std.mem.Allocator, chunk: []const u8) void {
+        if (e.emit == null or e.cap == 0 or e.marked or e.dead or e.full or e.fed >= e.cap) return;
+        // a dropped chunk would make the emitted text a hole in the result:
+        // latch emission off instead (finish()'s prefix check then refuses)
+        e.buf.appendSlice(a, chunk) catch {
+            e.dead = true;
+            e.buf.clearRetainingCapacity();
+            return;
+        };
+        // hold back only a tail that is itself a prefix of the marker (it may
+        // straddle reads); a short burst smaller than the marker still streams
+        var hold: usize = 0;
+        var h: usize = @min(e.buf.items.len, e.marker.len - 1);
+        while (h > 0) : (h -= 1) {
+            if (std.mem.eql(u8, e.buf.items[e.buf.items.len - h ..], e.marker[0..h])) {
+                hold = h;
+                break;
+            }
+        }
+        // the separator newline before the marker is ours, not the command's:
+        // hold one trailing newline too, so it never streams; finish puts it
+        // back when no marker follows (the usual case). With a marker prefix
+        // held, the newline before that prefix is the separator candidate:
+        // hold it as well, or it streams before the marker completes.
+        if (e.buf.items.len > hold and e.buf.items[e.buf.items.len - hold - 1] == '\n') hold += 1;
+        var safe = e.buf.items.len - hold;
+        if (std.mem.indexOf(u8, e.buf.items, e.marker)) |at| {
+            // the marker line is preceded by our separator newline: only drop
+            // it when it sits right before the marker (the held prefix check
+            // above already kept a straddling marker's start out)
+            safe = at;
+            if (safe > 0 and e.buf.items[safe - 1] == '\n') safe -= 1; // our separator
+            e.marked = true;
+        }
+        // cut like tool.capBytes: never inside a UTF-8 sequence, so the
+        // streamed text stays a prefix of the shown (clipped) text
+        const room = e.cap - e.fed;
+        var cand = @min(safe, room);
+        while (cand > 0 and cand < e.buf.items.len and (e.buf.items[cand] & 0xC0) == 0x80) cand -= 1;
+        const n = cand;
+        if (n > 0) e.emit.?.put(e.buf.items[0..n]);
+        e.fed += n;
+        // the cap binds (room <= safe): nothing past it can stream, even when a
+        // sequence straddling it cut n short; stop, or buf keeps (and rescans)
+        // every later chunk for the rest of the run
+        if (room <= safe) e.full = true;
+        if (e.marked or e.full or e.fed >= e.cap) {
+            e.buf.clearRetainingCapacity();
+        } else {
+            e.take(n);
+        }
+    }
+
+    /// End of stream: `final` is the result's stdout. Emits the held tail
+    /// (nothing when the marker was seen: push stopped before it, and the
+    /// separator is ours), so emit sees exactly the stdout, capped.
+    fn finish(e: *Emitter, final: []const u8) void {
+        if (e.emit == null or e.cap == 0 or e.marked or e.dead) return;
+        const room = e.cap -| e.fed;
+        if (room == 0) return;
+        // cap on a UTF-8 boundary, as in push (never inside a sequence)
+        var held_n = @min(e.buf.items.len, room);
+        while (held_n > 0 and held_n < e.buf.items.len and (e.buf.items[held_n] & 0xC0) == 0x80) held_n -= 1;
+        const held = e.buf.items[0..held_n];
+        if (held.len == 0) return;
+        if (final.len >= held.len and std.mem.eql(u8, final[final.len - held.len ..], held)) {
+            e.emit.?.put(held);
+            e.fed += held.len;
+        }
+    }
 };
 
 fn owned(a: std.mem.Allocator, items: []const u8) []u8 {
@@ -946,7 +1057,7 @@ fn failed(a: std.mem.Allocator) ExecOut {
 }
 
 /// One command in a warm shell. `a` receives the result (like sandbox.run).
-fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits: Limits) ExecOut {
+fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits: Limits, emit: ?Emit, emit_cap: usize) ExecOut {
     const io = p.io;
     const t0 = p.nowMs();
     const deadline = t0 + @as(i64, limits.wall_ms);
@@ -987,6 +1098,8 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
     } else {
         framed.print(a, "#@ {d} {d} {s}\n{s}\n", .{ code.len, fsize, marker, code }) catch return failed(a);
     }
+    var live = Emitter{ .emit = emit, .cap = emit_cap, .marker = marker };
+    defer live.deinit(a);
 
     // charge CPU from the shell cgroup's cpu.stat (all processes incl. children),
     // falling back to the inner pid's /proc ticks when there is no cgroup
@@ -1098,6 +1211,7 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
                     @memcpy(probe_buf[0..tail_len], tail[0..tail_len]);
                     @memcpy(probe_buf[tail_len..][0..@intCast(n)], chunk[0..@intCast(n)]);
                     const probe = probe_buf[0 .. tail_len + @as(usize, @intCast(n))];
+                    live.push(a, chunk[0..@intCast(n)]); // scanned below; emit stops at its cap
                     if (std.mem.indexOf(u8, probe, marker)) |at0| {
                         const after = probe[at0 + marker.len ..];
                         if (std.mem.indexOfScalar(u8, after, '\n')) |nl| {
@@ -1116,6 +1230,7 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
                 const k = @min(room, @as(usize, @intCast(n)));
                 list.appendSlice(a, chunk[0..k]) catch {};
                 if (k < n) truncated = true;
+                if (list == &out) live.push(a, chunk[0..k]);
             }
         }
     }
@@ -1172,8 +1287,10 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
     var cut2 = cut;
     const after = ws.snapshotCut(after_arena.allocator(), io, s.work, &cut2) catch before;
     const full = quota_hit or (limits.quota_bytes > 0 and (used >= limits.quota_bytes or ws.usage(after, cut2) >= limits.quota_bytes));
+    live.finish(out.items);
     return .{
         .died = died,
+        .emitted = live.fed,
         .died_before_output = died and !have_rc and out.items.len == 0 and err.items.len == 0 and !timed_out and !cpu_hit and !quota_hit,
         .result = .{
             .stdout = owned(a, out.items),
@@ -1294,4 +1411,60 @@ const py_driver =
 
 test {
     _ = @import("warm_test.zig");
+}
+
+test "emitter: byte at a time, marker split across writes, cap on a utf-8 boundary" {
+    const Sink = struct {
+        fn f(ctx: *anyopaque, bytes: []const u8) void {
+            const buf: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx));
+            buf.appendSlice(std.heap.c_allocator, bytes) catch {};
+        }
+    };
+    const a = std.testing.allocator;
+    // marker (33 bytes) fed one byte at a time: never reaches the sink;
+    // the separator newline before it is ours and is dropped too
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        var e = Emitter{ .emit = .{ .ctx = &got, .f = Sink.f }, .cap = 1 << 20, .marker = "0123456789abcdef0123456789abcdef:" };
+        defer e.deinit(a);
+        for ("hello\n\n0123456789abcdef0123456789abcdef:42\n") |b| e.push(a, &.{b});
+        // the command's newline streams; our separator before the marker is
+        // dropped and the marker line itself never reaches the sink
+        try std.testing.expectEqualStrings("hello\n", got.items);
+    }
+    // no marker: finish hands back the held tail (the newline push held)
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        var e = Emitter{ .emit = .{ .ctx = &got, .f = Sink.f }, .cap = 1 << 20, .marker = "0123456789abcdef0123456789abcdef:" };
+        defer e.deinit(a);
+        for ("ab\nc") |b| e.push(a, &.{b});
+        e.finish("ab\nc");
+        try std.testing.expectEqualStrings("ab\nc", got.items);
+    }
+    // multibyte over the cap: cut before the sequence, never inside it
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        var e = Emitter{ .emit = .{ .ctx = &got, .f = Sink.f }, .cap = 3, .marker = "0123456789abcdef0123456789abcdef:" };
+        defer e.deinit(a);
+        e.push(a, "ab\xc3\xa9cd\xc3\xa9"); // cap 3 lands on the continuation byte
+        try std.testing.expectEqualStrings("ab", got.items);
+        e.finish("ab\xc3\xa9cd\xc3\xa9");
+        try std.testing.expectEqualStrings("ab", got.items);
+    }
+    // the cap cut short by a straddling sequence still ends emission: later
+    // output is neither streamed (a hole) nor kept in buf (it grew unbounded)
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(std.heap.c_allocator);
+        var e = Emitter{ .emit = .{ .ctx = &got, .f = Sink.f }, .cap = 3, .marker = "0123456789abcdef0123456789abcdef:" };
+        defer e.deinit(a);
+        e.push(a, "ab\xc3\xa9");
+        const xs: [1024]u8 = @splat('x');
+        for (0..64) |_| e.push(a, &xs);
+        try std.testing.expectEqualStrings("ab", got.items);
+        try std.testing.expectEqual(@as(usize, 0), e.buf.items.len);
+    }
 }

@@ -29,6 +29,7 @@ pub const Capped = struct {
     back: std.mem.Allocator,
     cap: usize,
     live: usize = 0,
+    peak: usize = 0, // the most live at once
     breach: usize = 0, // the first over-cap request
 
     pub fn allocator(c: *Capped) std.mem.Allocator {
@@ -44,12 +45,14 @@ pub const Capped = struct {
         if (c.over(n)) return null;
         const r = c.back.rawAlloc(n, a, ra) orelse return null;
         c.live += n;
+        c.peak = @max(c.peak, c.live);
         return r;
     }
     fn resize(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
         const c: *Capped = @ptrCast(@alignCast(p));
         if (c.over(n) or !c.back.rawResize(m, a, n, ra)) return false;
         c.live = c.live - m.len + n;
+        c.peak = @max(c.peak, c.live);
         return true;
     }
     fn remap(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
@@ -57,6 +60,7 @@ pub const Capped = struct {
         if (c.over(n)) return null;
         const r = c.back.rawRemap(m, a, n, ra) orelse return null;
         c.live = c.live - m.len + n;
+        c.peak = @max(c.peak, c.live);
         return r;
     }
     fn free(p: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {

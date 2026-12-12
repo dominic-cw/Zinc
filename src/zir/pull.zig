@@ -1,8 +1,9 @@
 //! `zn pull` of a package (docs/23 stage 3): manifest and signature first, the signature
 //! checked before the manifest is parsed, then the free space, then the shards of the
 //! chosen components in parallel, each resumed from `shards/<sha>.part` and hashed as it
-//! streams, renamed only when its hash matches. The manifest is installed last, then a full
-//! `verify` writes the stamp. From a URL (Hugging Face or a mirror) or a directory.
+//! streams, renamed only when its hash matches. The manifest is installed last, then
+//! `verify` writes the stamp, re-hashing from disk only shards that were already present
+//! (the freshly downloaded ones were hash-checked while streaming). From a URL or a directory.
 const std = @import("std");
 const mf = @import("manifest.zig");
 const sign = @import("sign.zig");
@@ -33,6 +34,8 @@ pub const Options = struct {
     free: ?u64 = null, // free bytes at dest; null: ask the file system
     fetch: fetch.Options = .{},
     log: ?*std.Io.Writer = null,
+    /// Fires per shard the closing verify re-hashes from disk (tests count reads).
+    on_verify_rehash: ?*const fn (usize) void = null,
 };
 
 /// One package of a repository with several (`variants.json` at its root): best first.
@@ -60,7 +63,7 @@ pub fn choose(vs: []const Variant, ram_gib: f64, free_bytes: u64, have: u64) ?*c
 /// File at the destination recording the chosen variant, so a resumed pull stays on it.
 pub const marker_name = "variant";
 
-fn storedVariant(io: std.Io, a: std.mem.Allocator, dest: []const u8) ?[]const u8 {
+pub fn storedVariant(io: std.Io, a: std.mem.Allocator, dest: []const u8) ?[]const u8 {
     const path = std.fmt.allocPrint(a, "{s}/" ++ marker_name, .{dest}) catch return null;
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096)) catch return null;
     const name = std.mem.trim(u8, raw, " \r\n");
@@ -68,7 +71,7 @@ fn storedVariant(io: std.Io, a: std.mem.Allocator, dest: []const u8) ?[]const u8
 }
 
 /// Bytes already at the destination: complete shards plus their `.part` resumes.
-fn haveBytes(io: std.Io, a: std.mem.Allocator, dest: []const u8) u64 {
+pub fn haveBytes(io: std.Io, a: std.mem.Allocator, dest: []const u8) u64 {
     const cwd = std.Io.Dir.cwd();
     var d = cwd.openDir(io, std.fmt.allocPrint(a, "{s}/shards", .{dest}) catch return 0, .{ .iterate = true }) catch return 0;
     defer d.close(io);
@@ -94,6 +97,8 @@ fn safe(s: []const u8) bool {
 
 pub const Result = struct {
     shards: usize = 0,
+    /// Shards the closing verify re-hashed from disk (already-present ones only).
+    rehashed: usize = 0,
     fetched: u64 = 0,
     absent: usize = 0,
     name_buf: [64]u8 = undefined,
@@ -111,6 +116,7 @@ const Job = struct {
     o: *const Options,
     m: *const mf.Manifest,
     todo: []const u32,
+    fresh: []bool, // per shard index: hash-checked against the manifest in this run
     shard_prefix: []const u8, // source path of shards, relative to the root
     next: std.atomic.Value(usize) = .init(0),
     done: std.atomic.Value(u64) = .init(0),
@@ -143,12 +149,12 @@ fn worker(j: *Job) void {
         const i = j.next.fetchAdd(1, .monotonic);
         if (i >= j.todo.len) return;
         _ = arena.reset(.retain_capacity);
-        shard(j, arena.allocator(), if (client) |*c| c else null, j.m.shards[j.todo[i]], buf) catch |e| return j.fail(e);
+        shard(j, arena.allocator(), if (client) |*c| c else null, j.m.shards[j.todo[i]], j.todo[i], buf) catch |e| return j.fail(e);
     }
 }
 
 /// One shard into dest/shards/<sha>, resumed from <sha>.part, kept only if its hash matches.
-fn shard(j: *Job, a: std.mem.Allocator, c: ?*fetch.Client, s: mf.Shard, buf: []u8) !void {
+fn shard(j: *Job, a: std.mem.Allocator, c: ?*fetch.Client, s: mf.Shard, idx: u32, buf: []u8) !void {
     const io = j.io;
     const cwd = std.Io.Dir.cwd();
     const final = try std.fmt.allocPrint(a, "{s}/shards/{s}", .{ j.o.dest, s.sha256 });
@@ -187,6 +193,9 @@ fn shard(j: *Job, a: std.mem.Allocator, c: ?*fetch.Client, s: mf.Shard, buf: []u
         if (std.mem.eql(u8, &hex, s.sha256)) {
             try f.sync(io);
             try cwd.rename(part, cwd, final, io);
+            j.mu.lockUncancelable(io);
+            j.fresh[idx] = true;
+            j.mu.unlock(io);
             return;
         }
         // damaged: in what was there before (start over once) or in what came now
@@ -312,7 +321,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
         return error.NoSpace;
     }
 
-    var job: Job = .{ .io = io, .gpa = gpa, .o = o, .m = m, .todo = todo.items, .shard_prefix = "shards/" };
+    const fresh = try a.alloc(bool, m.shards.len);
+    @memset(fresh, false);
+    var job: Job = .{ .io = io, .gpa = gpa, .o = o, .m = m, .todo = todo.items, .fresh = fresh, .shard_prefix = "shards/" };
     const n_threads = @max(1, @min(o.jobs, todo.items.len));
     const threads = try a.alloc(std.Thread, n_threads);
     var started: usize = 0;
@@ -341,10 +352,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     }
     r.fetched = need;
 
-    // manifest last (its signature first), then a full verify writes the stamp
+    // manifest last (its signature first), then verify writes the stamp; shards hashed
+    // while streaming above are size-checked only, already-present ones re-hashed
     if (sig) |s| try atomicWrite(io, a, o.dest, sign.sig_name, s) else cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/" ++ sign.sig_name, .{o.dest})) catch {};
     try atomicWrite(io, a, o.dest, "manifest.json", raw);
-    _ = try zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0 }, o.log);
+    const rep = try zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash }, o.log);
+    r.rehashed = rep.rehashed;
     return r;
 }
 

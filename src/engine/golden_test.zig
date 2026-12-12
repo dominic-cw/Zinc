@@ -10,6 +10,17 @@ const Trace = model_zig.Trace;
 
 const tiny = @import("testdata.zig");
 
+fn runGolden(gpa: std.mem.Allocator, bytes: []const u8) !void {
+    var ckpt = Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(bytes);
+    var model = try Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    var st = try State.init(gpa, &model);
+    defer st.deinit();
+    try expectGolden(gpa, &model, &st);
+}
+
 fn goldenF32(bytes: []const u8, i: usize) f32 {
     return @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
 }
@@ -122,6 +133,56 @@ test "tiny Qwen4 matches the reference on every layer, every token" {
     st.prefetch = true;
     for (tokens, 0..) |tok, t| _ = try model.step(&st, @intCast(tok.integer), t + 1 == T);
     try testing.expectEqualSlices(f32, last, st.logits);
+}
+
+/// Flip one BF16 exponent bit in every lane of `row` of tensor `name` in a copy of the
+/// fixture's safetensors (row = last-dim slice; experts are [E, ..] so rows run over E*rows1).
+fn corrupted(gpa: std.mem.Allocator, name: []const u8, row: usize) ![]u8 {
+    var ckpt = Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    const t = ckpt.get(name) orelse return error.TestUnexpectedResult;
+    const elem = 2; // BF16 in this fixture
+    const lanes = t.shape[t.shape.len - 1]; // one last-dim row, also of a 3-D expert tensor
+    const off = (row * lanes) * elem;
+    const out = try gpa.dupe(u8, tiny.model);
+    const base = @intFromPtr(t.data.ptr) - @intFromPtr(tiny.model.ptr);
+    std.debug.assert(t.dtype == .bf16 and off + lanes * elem <= t.data.len); // inside this tensor
+    for (0..lanes) |i| out[base + off + i * elem + 1] ^= 0x10; // exponent bit: finite, but wrong
+    return out;
+}
+
+// One corrupted row per distinct tensor kind must make the golden comparison fail: the
+// oracle would be blind to that whole path if any of these slipped through.
+test "negative control: the golden comparison fails when one row of each tensor kind is corrupted" {
+    const gpa = testing.allocator;
+    const P = "model.language_model.layers.";
+    const cases = [_]struct { name: []const u8, row: usize, label: []const u8 }{
+        .{ .name = "lm_head.weight", .row = 42, .label = "lm_head" },
+        .{ .name = P ++ "2.self_attn.q_proj.weight", .row = 0, .label = "attn q (fused gate+query)" },
+        .{ .name = P ++ "0.linear_attn.in_proj_qkv.weight", .row = 0, .label = "ssm/gdn qkv" },
+        .{ .name = P ++ "0.linear_attn.in_proj_a.weight", .row = 0, .label = "ssm/gdn alpha" },
+        .{ .name = P ++ "0.linear_attn.in_proj_b.weight", .row = 0, .label = "ssm/gdn beta" },
+        .{ .name = P ++ "0.mlp.gate.weight", .row = 0, .label = "router" },
+        // expert weight-row 0, dim1 row 0 = gate row 0 of expert 0; row 20 = its up row 0
+        .{ .name = P ++ "0.mlp.experts.gate_up_proj", .row = 0, .label = "expert gate" },
+        .{ .name = P ++ "0.mlp.experts.gate_up_proj", .row = 20, .label = "expert up" },
+        // down is [E,H,I]: flat last-dim row 0 is expert 0's down row 0 (all of I)
+        .{ .name = P ++ "0.mlp.experts.down_proj", .row = 0, .label = "expert down" },
+        .{ .name = P ++ "0.attn_hyper_connection.block_inject_weight.weight", .row = 0, .label = "hc attn inject" },
+        .{ .name = P ++ "0.mlp_hyper_connection.block_inject_weight.weight", .row = 0, .label = "hc ffn inject" },
+    };
+    for (cases) |c| {
+        const bytes = try corrupted(gpa, c.name, c.row);
+        defer gpa.free(bytes);
+        // only the comparison's own failures count as caught; any other error is a bug
+        runGolden(gpa, bytes) catch |e| switch (e) {
+            error.TestExpectedEqual, error.TestExpectedApproxEqAbs => continue,
+            else => return e,
+        };
+        std.debug.print("negative control {s} ({s} row {d}): golden comparison did not fail\n", .{ c.label, c.name, c.row });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "loading rejects a checkpoint with a missing or mis-shaped tensor" {

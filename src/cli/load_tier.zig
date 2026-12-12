@@ -25,22 +25,20 @@ pub fn setup(io: std.Io, m: *const engine.Model, bytes: []const u8, out: *std.Io
         if (budget == 0) return;
     }
     const t = try xtier.Tiers.create(std.heap.page_allocator, layers, bytes, budget, copied);
-    t.willneed = uncompressed(bytes) or std.c.getenv("ZINC_XTIER_WILLNEED") != null;
+    t.willneed = willneedOn(bytes);
     t.hyst = if (std.c.getenv("ZINC_XTIER_HYST")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else xtier.hyst_default;
     xtier.current = t;
     if (mapped) {
         xtier.startDriver(2000);
-        try out.print("zn: experts tiered: the hottest {d:.2} GiB of {d:.2} move into RAM as they are used, the rest read from the file\n", .{ gib(budget), gib(bytes.len) });
+        try out.print("zn: experts tiered: the hottest {d:.2} GiB of {d:.2} move into RAM as they are used, the rest read from the file{s}\n", .{ gib(budget), gib(bytes.len), if (t.willneed) " (read ahead when routed)" else "" });
     }
 }
 
-/// The file is marked not to compress (`chattr +m`): readahead is then asynchronous.
-fn uncompressed(bytes: []const u8) bool {
-    const f = @import("../engine/filemap.zig").lookup(@intFromPtr(bytes.ptr)) orelse return false;
-    const linux = std.os.linux;
-    var v: c_long = 0;
-    if (linux.errno(linux.ioctl(f.fd, 0x80086601, @intFromPtr(&v))) != .SUCCESS) return false; // FS_IOC_GETFLAGS
-    return v & 0x400 != 0; // FS_NOCOMP_FL
+/// Route-time WILLNEED: where the file has no compressed extent (engine/willneed.zig).
+/// ZINC_XTIER_WILLNEED=0 turns it off, any other value on.
+fn willneedOn(bytes: []const u8) bool {
+    if (std.c.getenv("ZINC_XTIER_WILLNEED")) |v| return !std.mem.eql(u8, std.mem.span(v), "0");
+    return engine.willneed.spanOk(bytes);
 }
 
 fn gib(b: u64) f64 {

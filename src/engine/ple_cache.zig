@@ -4,6 +4,7 @@
 //! laid out way by way, so `setWays` can give the top ways' pages back (the governor).
 const std = @import("std");
 const vmem = @import("../sys/vmem.zig");
+const mem = @import("../mem/mem.zig");
 
 pub const ways = 8;
 const ref_bit: u64 = 1 << 63;
@@ -52,10 +53,12 @@ pub const RowCache = struct {
         const c = try std.heap.page_allocator.create(RowCache);
         const sets: [*]Set = @ptrCast(sm.ptr);
         c.* = .{ .sets = sets[0..n_sets], .data = dm, .row_bytes = row_bytes, .src = src };
+        Live.add(c);
         return c;
     }
 
     pub fn destroy(c: *RowCache) void {
+        Live.remove(c);
         vmem.munmap(c.data);
         vmem.munmap(@alignCast(std.mem.sliceAsBytes(c.sets)));
         std.heap.page_allocator.destroy(c);
@@ -138,6 +141,67 @@ pub const RowCache = struct {
         @memcpy(c.slot(si, w), row);
     }
 };
+
+/// The live caches, for the ledger's `ple` row (mem.zig): what their pages hold in RAM.
+const Live = struct {
+    var caches: [64]?*RowCache = @splat(null); // (one a PLE layer)
+    var lost: usize = 0; // past the table: not counted, and the row says so
+    var lock: std.atomic.Mutex = .unlocked;
+
+    fn take() void {
+        while (!lock.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn add(c: *RowCache) void {
+        take();
+        defer lock.unlock();
+        for (&caches) |*x| {
+            if (x.* == null) {
+                x.* = c;
+                break;
+            }
+        } else lost += 1;
+        mem.probe.set(.ple, held);
+    }
+    fn remove(c: *RowCache) void {
+        take();
+        defer lock.unlock();
+        for (&caches) |*x| if (x.* == c) {
+            x.* = null;
+            return;
+        };
+        lost -|= 1;
+    }
+};
+
+/// Bytes of the live caches in RAM: their resident pages on Linux (mincore, at table time
+/// only), elsewhere the live ways' upper bound.
+pub fn held() mem.Held {
+    Live.take();
+    defer Live.lock.unlock();
+    var n: u64 = 0;
+    for (Live.caches) |x| if (x) |c| {
+        n += resident(std.mem.sliceAsBytes(c.sets)) orelse c.sets.len * @sizeOf(Set);
+        n += resident(c.data) orelse c.live.load(.monotonic) * c.sets.len * c.row_bytes;
+    };
+    return .{ .bytes = n, .note = if (Live.lost > 0) "some caches past 64 not counted" else "" };
+}
+
+/// Resident bytes of a page-aligned mapping (Linux), else null.
+fn resident(m: []const u8) ?u64 {
+    if (@import("builtin").os.tag != .linux) return null;
+    const page = std.heap.pageSize();
+    var vec: [4096]u8 = undefined;
+    var n: u64 = 0;
+    var at: usize = 0;
+    while (at < m.len) {
+        const len = @min(m.len - at, vec.len * page);
+        const rc = std.os.linux.mincore(@constCast(m.ptr + at), len, &vec);
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        for (vec[0 .. (len + page - 1) / page]) |v| n += v & 1;
+        at += len;
+    }
+    return n * page;
+}
 
 test "rows come back as put; a tiny cache evicts" {
     const t = std.testing;

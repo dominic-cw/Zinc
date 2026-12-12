@@ -115,6 +115,7 @@ pub const Ahead = struct {
     // main only
     asked: []u32, // [L] gen of the job posted for the layer
     cached: ?[]const i32 = null, // [L][E] VRAM cache slot or -1 (xcache.slot_of): not read ahead
+    hot: ?[]const bool = null, // [L][E] xtier.hot: in anonymous RAM, advise mode skips them
     paused: u64 = 0, // tokens not read ahead
     st: []rs.Layer,
     prev: []u32, // [L][max_k] last token's experts
@@ -157,7 +158,8 @@ pub const Ahead = struct {
         if (o.threads > 0) {
             a.threads[0] = try std.Thread.spawn(.{}, leader, .{a});
             a.n_threads = 1;
-            for (1..@min(o.threads, a.threads.len)) |i| {
+            // advise reads whole ranges at publish: touchers would only walk the units
+            for (1..if (o.mode == .advise) 1 else @min(o.threads, a.threads.len)) |i| {
                 a.threads[i] = std.Thread.spawn(.{}, toucher, .{a}) catch break;
                 a.n_threads += 1;
             }
@@ -218,6 +220,11 @@ pub const Ahead = struct {
         const E = a.layers[0].gu.len;
         if (a.cached) |cs| for (cs[t * E ..][0..E], 0..) |slot, e| {
             if (slot >= 0) a.job.skip[e / 64] |= @as(u64, 1) << @intCast(e % 64);
+        };
+        // RAM-tier experts are anonymous copies (warm.moveChunk dropped their file pages):
+        // WILLNEED would read them from the SSD again for nothing. Load mode still reads them.
+        if (a.o.mode == .advise) if (a.hot) |h| for (h[t * E ..][0..E], 0..) |*b, e| {
+            if (@atomicLoad(bool, b, .monotonic)) a.job.skip[e / 64] |= @as(u64, 1) << @intCast(e % 64);
         };
         if (set) |s| @memcpy(a.job.set[0..s.len], s) else @memcpy(a.x, x.?);
         a.lock.store(false, .release);
@@ -304,7 +311,7 @@ pub const Ahead = struct {
                 n += 1;
             };
             a.publish(j.gen, j.li, go[0..n]);
-            a.work(j.gen);
+            if (a.o.mode == .advise) a.done.store(j.gen, .release) else a.work(j.gen); // advised in publish
         }
     }
 
@@ -322,7 +329,7 @@ pub const Ahead = struct {
         a.tseq.store(0, .seq_cst);
         while (a.active.load(.seq_cst) != 0) std.atomic.spinLoopHint();
         a.n_rg = ranges(a.layers[li], sel, &a.rg);
-        if (a.o.mode == .advise) for (a.rg[0..a.n_rg]) |r| @import("filemap.zig").advise(r); // SSD tier: the kernel reads them in parallel while this layer runs (docs/38)
+        if (a.o.mode == .advise) for (a.rg[0..a.n_rg]) |r| (advise_hook orelse &@import("filemap.zig").advise)(r); // SSD tier: the kernel reads them in parallel while this layer runs (docs/38)
         a.first[0] = 0;
         for (a.rg[0..a.n_rg], 0..) |r, i| a.first[i + 1] = a.first[i] + (r.len + unit - 1) / unit;
         a.next.store(0, .monotonic);
@@ -456,7 +463,10 @@ pub const Slot = struct {
 
     pub fn get(s: *Slot, gpa: std.mem.Allocator, model: *const Model, st: *const State, xc: ?*const XCache) ?*Ahead {
         if (s.tried) { // the cache may have been freed and replaced since (mtp_x, tests): refresh, never dangle
-            if (s.a) |a| a.cached = if (xc) |x| x.s.slot_of else null;
+            if (s.a) |a| {
+                a.cached = if (xc) |x| x.s.slot_of else null;
+                a.hot = tierHot(model);
+            }
             if (st.bf16_experts) return null;
             return s.a;
         }
@@ -503,6 +513,7 @@ pub const Slot = struct {
         const a = s.a orelse return skip("out of memory");
         made += 1;
         if (xc) |x| a.cached = x.s.slot_of;
+        a.hot = tierHot(model);
         return a;
     }
 
@@ -518,8 +529,17 @@ pub const Slot = struct {
     }
 };
 
+/// The RAM tier's hot bits, if the tier (a global) holds this model's experts.
+fn tierHot(model: *const Model) ?[]const bool {
+    const t = @import("xtier.zig").current orelse return null;
+    const b = model.layers[0].moe.bp orelse return null;
+    if (t.layers.len != model.layers.len or t.hot.len != t.layers.len * b.gu.len or t.layers[0].gu.ptr != b.gu.ptr) return null;
+    return t.hot;
+}
+
 /// Tests: options in place of the environment's.
 pub var force: ?Opts = null;
+pub var advise_hook: ?*const fn ([]const u8) void = null; // tests: in place of filemap.advise
 pub var made: usize = 0; // prefetchers made (tests)
 fn skip(why: []const u8) ?*Ahead {
     std.debug.print("expert prefetch off: {s}\n", .{why});

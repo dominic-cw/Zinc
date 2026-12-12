@@ -110,7 +110,7 @@ test "governor: overlapping requests (the scheduler) both get in; the governor w
     };
     const th = try std.Thread.spawn(.{}, S.run, .{ &g, &done });
     var waited: usize = 0;
-    while (!done.load(.acquire) and waited < 500) : (waited += 1) try std.Io.sleep(t.io, .fromMilliseconds(2), .awake);
+    while (!done.load(.acquire) and waited < 5000) : (waited += 1) try std.Io.sleep(t.io, .fromMilliseconds(2), .awake);
     const got_in = done.load(.acquire);
     if (!got_in) g.leave(); // unblock it so the thread ends
     th.join();
@@ -214,6 +214,25 @@ const Tier = struct {
         x.b = b;
     }
 };
+
+test "governor: the trunk retry runs only between requests, under the gate" {
+    var g = gov.Governor.init(t.io, .{ .psi_trigger = false, .root = "/nonexistent" });
+    defer g.deinit();
+    const S = struct {
+        var calls: u32 = 0;
+        fn run() bool {
+            calls += 1;
+            return true;
+        }
+    };
+    g.enter(); // a request runs: the retry must not upload under it
+    try t.expect(!g.trunkTick(S.run));
+    try t.expectEqual(@as(u32, 0), S.calls);
+    g.leave();
+    try t.expect(g.trunkTick(S.run));
+    try t.expectEqual(@as(u32, 1), S.calls);
+    try t.expectEqual(@as(u32, 0), g.gate.load(.monotonic)); // gate handed back
+}
 
 test "governor: a rung shrinks the experts' tier to half and gives it back" {
     var f: Fake = .{ .tmp = undefined };

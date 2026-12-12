@@ -267,7 +267,10 @@ test "conversations over HTTP: the access rule" {
     const T = struct { peer: ?@import("access.zig").Peer, key: ?[]const u8, auth: []const u8, want: []const u8 };
     const cases = [_]T{
         .{ .peer = null, .key = null, .auth = "", .want = "HTTP/1.1 200" },
-        .{ .peer = .tailscale, .key = "k", .auth = "", .want = "HTTP/1.1 200" },
+        // a tailnet device chats without the key; history, admin and settings need it
+        .{ .peer = .tailscale, .key = "k", .auth = "", .want = "HTTP/1.1 401" },
+        .{ .peer = .tailscale, .key = null, .auth = "", .want = "HTTP/1.1 403" },
+        .{ .peer = .tailscale, .key = "k", .auth = "x-api-key: k\r\n", .want = "HTTP/1.1 200" },
         .{ .peer = .other, .key = null, .auth = "", .want = "HTTP/1.1 403" },
         .{ .peer = .other, .key = "k", .auth = "", .want = "HTTP/1.1 401" },
         .{ .peer = .other, .key = "k", .auth = "Authorization: Bearer k\r\n", .want = "HTTP/1.1 200" },

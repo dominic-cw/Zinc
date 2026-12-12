@@ -96,6 +96,59 @@ sha256_ok() {
   [ "$got" = "$want" ]
 }
 
+# Trust a checkout here only if its build.zig.zon says .name = .zinc. Any other
+# build.zig (another project, a trap) is not built; the release tag is cloned instead.
+is_zinc_checkout() {
+  [ -f "$1/build.zig" ] && [ -f "$1/build.zig.zon" ] &&
+    grep -qE '^[[:space:]]*\.name[[:space:]]*=[[:space:]]*\.zinc([[:space:]]|,|$)' "$1/build.zig.zon"
+}
+
+# The tag the source fallback clones: the release this install came from, so a
+# source build matches the release it fell back from (never floating main).
+release_tag() {
+  case "${ZINC_RELEASE_URL:-}" in
+    */releases/download/v*)
+      local t="${ZINC_RELEASE_URL##*/releases/download/}"; printf '%s\n' "${t%%/*}" ;;
+    *) return 1 ;;
+  esac
+}
+# ZINC_RELEASE_TAG overrides; else derive from a tagged ZINC_RELEASE_URL.
+# (The latest-release lookup happens only if a source build actually needs a tag.)
+RELEASE_TAG="${ZINC_RELEASE_TAG:-$(release_tag || true)}"
+resolve_release_tag() {
+  [ -n "$RELEASE_TAG" ] && return 0
+  RELEASE_TAG="$(curl -fsSL "https://api.github.com/repos/bybrooklyn/Zinc/releases/latest" 2>/dev/null |
+    grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
+  [ -n "$RELEASE_TAG" ]
+}
+
+# The Zinc checkout in $1 at release tag $2 (from $3): a fresh tag clone, or the tag
+# fetched into an existing clone and checked out. Never `git pull`: in an earlier run's
+# tag clone it re-fetches that same tag (an upgrade rebuilt the old release), and in an
+# older clone of main it floats on main.
+sync_src() {
+  local dir="$1" tag="$2" url="$3"
+  if [ -d "$dir/.git" ]; then
+    git -C "$dir" fetch --depth 1 "$url" "refs/tags/$tag:refs/tags/$tag" &&
+      git -C "$dir" checkout -q --detach "refs/tags/$tag"
+  else
+    git clone --branch "$tag" --depth 1 "$url" "$dir"
+  fi
+}
+
+# Back up an existing zn to zn.bak before replacing it. A zn.bak that is a regular
+# file is an earlier run's backup (of any older zn: every upgrade leaves one) and is
+# replaced. A link or a directory of that name was never made here (cp would write
+# through a link to its target): that stops the install, both left untouched.
+backup_zn() {
+  local dest="$ZINC_BIN_DIR/zn" bak="$ZINC_BIN_DIR/zn.bak"
+  [ -e "$dest" ] || [ -L "$dest" ] || return 0
+  if [ -L "$bak" ] || { [ -e "$bak" ] && [ ! -f "$bak" ]; }; then
+    die "zn.bak is not a file this installer made (a link or a directory): leaving zn and zn.bak untouched; move $bak aside and re-run"
+  fi
+  cp -f "$dest" "$bak" || die "cannot back up existing $dest to zn.bak"
+}
+
 # Download the release binary for this machine and verify it against SHA256SUMS.
 # Returns 1 when there is no usable release (fall back to source); a present
 # binary with a bad or missing checksum stops the install (exit 1).
@@ -114,11 +167,7 @@ install_release() {
     rm -rf "$tmp"
     die "checksum of $name missing or wrong: not installing it"
   fi
-  # back up an existing zn before replacing it (idempotent re-runs keep zn.bak)
-  if [ -e "$ZINC_BIN_DIR/zn" ] || [ -L "$ZINC_BIN_DIR/zn" ]; then
-    cp -f "$ZINC_BIN_DIR/zn" "$ZINC_BIN_DIR/zn.bak" ||
-      { rm -rf "$tmp"; die "cannot back up existing $ZINC_BIN_DIR/zn to zn.bak"; }
-  fi
+  backup_zn
   install -m 755 "$tmp/$name" "$ZINC_BIN_DIR/zn" ||
     { rm -rf "$tmp"; die "cannot install $name to $ZINC_BIN_DIR/zn"; }
   rm -rf "$tmp"
@@ -185,12 +234,13 @@ build_source() {
       [ "$OS" = "darwin" ] || command -v xz >/dev/null 2>&1 ||
         die "xz is required to unpack Zig but is not installed; install xz (and git) and re-run, or use a released binary"
       curl -fsSL "$ZIG_URL" -o "$ZIG_TAR" || die "cannot download Zig from $ZIG_URL"
-      if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
-        EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
-        if [ -n "$EXPECTED_SHA" ]; then
-          sha256_ok "$ZIG_TAR" "$EXPECTED_SHA" || die "the Zig download's checksum is wrong: not using it"
-        fi
+      # Fail closed: no checksum tool, no index entry, or a mismatch all abort.
+      if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        die "no sha256sum or shasum to check the Zig download with: not using it"
       fi
+      EXPECTED_SHA="$(curl -fsSL https://ziglang.org/download/index.json | grep -A3 "zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VER}.tar.xz" | grep '"shasum"' | head -n1 | cut -d'"' -f4 || true)"
+      if [ -z "$EXPECTED_SHA" ]; then die "no checksum for Zig $ZIG_VER in the download index: not using it"; fi
+      sha256_ok "$ZIG_TAR" "$EXPECTED_SHA" || die "the Zig download's checksum is wrong: not using it"
       tar -xJf "$ZIG_TAR" -C "$DATA_DIR/toolchain" || die "cannot unpack the Zig download"
       rm -f "$ZIG_TAR"
     fi
@@ -201,21 +251,18 @@ build_source() {
   step "Building zn with -Dcpu=native --release=fast"
   SRC_DIR="$(pwd)"
   command -v git >/dev/null 2>&1 || die "git is required to build from source but is not found; install git and re-run, or use a released binary"
-  if [ ! -f "$SRC_DIR/build.zig" ]; then
+  if ! is_zinc_checkout "$SRC_DIR"; then
     SRC_DIR="$DATA_DIR/src"
-    if [ -d "$SRC_DIR/.git" ]; then
-      git -C "$SRC_DIR" pull --ff-only || die "cannot update the Zinc checkout in $SRC_DIR"
-    else
-      git clone --depth 1 https://github.com/bybrooklyn/Zinc.git "$SRC_DIR" ||
-        die "cannot clone Zinc into $SRC_DIR (git is required for a source build)"
-    fi
+    resolve_release_tag ||
+      die "no release tag to clone (set ZINC_RELEASE_TAG or ZINC_RELEASE_URL to a tagged release)"
+    echo "Fetching Zinc $RELEASE_TAG (the release this install fell back from) ..."
+    sync_src "$SRC_DIR" "$RELEASE_TAG" https://github.com/bybrooklyn/Zinc.git ||
+      die "cannot fetch Zinc $RELEASE_TAG into $SRC_DIR (git is required for a source build)"
   fi
   build_ui "$SRC_DIR"
   (cd "$SRC_DIR" && "$ZIG_BIN" build -Dcpu=native --release=fast) ||
     die "the source build failed"
-  if [ -e "$ZINC_BIN_DIR/zn" ] || [ -L "$ZINC_BIN_DIR/zn" ]; then
-    cp -f "$ZINC_BIN_DIR/zn" "$ZINC_BIN_DIR/zn.bak" || die "cannot back up existing $ZINC_BIN_DIR/zn to zn.bak"
-  fi
+  backup_zn
   install -m 755 "$SRC_DIR/zig-out/bin/zn" "$ZINC_BIN_DIR/zn" ||
     die "cannot install the built zn to $ZINC_BIN_DIR/zn"
   echo "Installed: $ZINC_BIN_DIR/zn (built for this CPU)"
@@ -223,14 +270,23 @@ build_source() {
 
 step "1/3 Installing zn"
 # a source checkout builds itself; elsewhere the release binary comes first
-if [ -z "${ZINC_FROM_SOURCE:-}" ] && [ ! -f "$(pwd)/build.zig" ] && NAME="$(release_name)"; then
+if [ -z "${ZINC_FROM_SOURCE:-}" ] && ! is_zinc_checkout "$(pwd)" && NAME="$(release_name)"; then
   install_release "$NAME" || build_source
 else
   build_source
 fi
 # the command was `zinc` (and `q4z` before it): drop the old q4z, keep `zinc` as a link for this release
 rm -f "$ZINC_BIN_DIR/q4z"
-if [ -e "$ZINC_BIN_DIR/zinc" ] || [ -L "$ZINC_BIN_DIR/zinc" ]; then
+if [ -L "$ZINC_BIN_DIR/zinc" ]; then
+  if [ "$(readlink "$ZINC_BIN_DIR/zinc" 2>/dev/null || true)" = "zn" ]; then
+    ln -sfn zn "$ZINC_BIN_DIR/zinc" || echo "warning: cannot link $ZINC_BIN_DIR/zinc -> zn" >&2
+    echo "Linked: $ZINC_BIN_DIR/zinc -> zn (the old name; it goes away next release)"
+  else
+    echo "zinc exists and is not our symlink to zn: leaving it alone" >&2
+  fi
+elif [ -e "$ZINC_BIN_DIR/zinc" ]; then
+  echo "zinc exists and is not our symlink to zn: leaving it alone" >&2
+else
   ln -sfn zn "$ZINC_BIN_DIR/zinc" ||
     echo "warning: cannot link $ZINC_BIN_DIR/zinc -> zn" >&2
   echo "Linked: $ZINC_BIN_DIR/zinc -> zn (the old name; it goes away next release)"

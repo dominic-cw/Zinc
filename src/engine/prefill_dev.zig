@@ -79,12 +79,19 @@ pub const Bufs = struct {
 
     pub fn ensure(b: *Bufs, d: *Dev, c: anytype, n: usize) !void {
         if (n <= b.cap) return;
-        b.free(d);
-        errdefer b.free(d); // a partial set: drop what was made
-        for (b.all(), allocSizes(c), 0..) |p, sz, i| {
-            if (!aliased(i)) p.* = try d.gpu.allocF32(n * sz);
+        // alloc-before-free: a refused grow keeps the old set (contents are scratch).
+        var np: [24]Ptr = @splat(0);
+        for (b.all(), allocSizes(c), 0..) |_, sz, i| {
+            if (aliased(i)) continue;
+            np[i] = d.gpu.allocFor(.prefill, n * sz) catch |e| {
+                hal.noteGrowFail("prefill_dev.ensure", n * sz * 4);
+                for (np) |q| if (q != 0) d.gpu.freeDev(q);
+                return e;
+            };
         }
+        b.free(d);
         const ps = b.all();
+        for (ps, np) |p, q| p.* = q;
         for (aliases) |a| ps[a[0]].* = ps[a[1]].*;
         b.cap = n;
     }
@@ -302,7 +309,27 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         gpu.restore(l) catch restoreFailed(gpu, m);
     };
     // the chunk's VRAM before any chunk runs (so none fails halfway, its state half-advanced),
-    // halved while short (another process, the desktop); none at all: the caller's host path
+    // halved while short (another process, the desktop); none at all: the caller's host path.
+    // Plan first: mirrors and the expert cache give back what the chunk needs before it
+    // allocates (the oom_hook shrinks once here, not on a mid-chunk refusal).
+    {
+        var need: u64 = 0;
+        for (Bufs.allocSizes(c)) |sz| need += 4 * sz * @min(tokens.len, per);
+        need += 2 * @min(tokens.len, per) * c.hidden_size * c.hc_count * 4;
+        need += 4 * c.num_v_heads * (2 * 128 + 1) * @min(tokens.len, per);
+        if (d.ad) |a| need += a.bytes();
+        if (d.pfa) |x| need += PfAttn.slotBytes(c, x.slots, x.slots, x.cap, x.n_cap);
+        if (d.pfs) |x| {
+            var na: usize = 0;
+            for (c.layer_kinds) |k| na += @intFromBool(k == .indexed_attention);
+            need += PfSel.bytes(c, na, x.cap, x.n_cap);
+        }
+        const free = gpu.freeVram();
+        if (need > free) {
+            if (hal.oom_hook) |h| _ = h(@intCast(need - free));
+            if (d.ad) |a| a.dropMirror();
+        }
+    }
     while (true) {
         if (fit(d, b, c, @min(tokens.len, per))) |_| break else |e| {
             if (e != error.GpuOom) return e;
@@ -381,6 +408,8 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     var warm: @import("ple_warm.zig").Warm = undefined;
     const warming = warm.begin(m, st, tokens, per);
     defer if (warming) warm.stop();
+    var xw: @import("pf_warm.zig").Warm = .{}; // CPU-path experts read ahead at route
+    defer xw.stop();
     var done: usize = 0;
     ttft.add(.setup, t_setup);
     ttft.note(0, 0, (tokens.len + per - 1) / per, if (xp != null and tokens.len >= xp.?.min_tokens) "GPU trunk, streamed experts" else "GPU trunk, CPU experts");
@@ -478,6 +507,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
             } else {
                 try gpu.get(ch.xs[0 .. n * H], b.x);
                 try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
+                if (!st.bf16_experts) if (mo.bp) |bp| if (st.pool) |pl| xw.layer(pl.io, li, bp, ch.mb.logits[0 .. n * E], n, c.top_k);
                 const tm = @import("gpu.zig").Gpu.now();
                 moe.batchRouted(c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], ch.ys[0 .. n * H]);
                 st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
@@ -529,6 +559,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
 /// not resident, loudly, rather than reading what the ring left there).
 fn restoreFailed(gpu: anytype, m: *const Model) void {
     gpu.failed = true;
+    @import("../gpu/hal.zig").noteRetired(error.GpuTransferFailed); // the lm_head could not go back up
     gpu.drop(m.lm_head);
     std.debug.print("zn: prefill: the lm_head could not go back to VRAM\n", .{});
 }
@@ -814,6 +845,7 @@ fn embedChunk(st: *const State, table: @import("mat.zig").Mat, chunk: []const u3
 /// The buffers for chunks of n, the GEMMs' input copy (F16 of the widest input) and the GDN
 /// core's scratch; on a refusal the buffers go back.
 fn fit(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
+    if (hal.ctxDead()) return error.NoVramForPrefill; // a dead context: the host path
     errdefer b.free(d);
     try b.ensure(d, c, n);
     try d.gpu.ensureBq(2 * n * c.hidden_size * c.hc_count);

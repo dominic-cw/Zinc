@@ -7,6 +7,7 @@ const Snapshot = @import("snapshot.zig").Snapshot;
 const gdn_round = @import("gdn_round.zig");
 const ttft = @import("ttft.zig");
 const disk_cache = @import("disk_cache.zig");
+const disk_saver = @import("disk_saver.zig");
 const prefill = @import("prefill.zig");
 const verify_dev = @import("verify_dev.zig");
 const Gpu = @import("gpu.zig").Gpu;
@@ -90,18 +91,22 @@ pub const Session = struct {
     decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
     reused_tokens: usize = 0,
-    /// Tokens that fit when the last generateStream refused for memory (kv_room.last_fit
-    /// on this thread; the scheduler's lane sets it from its ticket). HTTP reads this,
-    /// never the global: another thread's decide() may have reset it meanwhile.
+    /// The prompt tokens that fit when the last generateStream refused for memory
+    /// (kv_room.last_fit on this thread; the scheduler's lane sets it from its ticket).
+    /// HTTP reads this, never the global: another thread's decide() may have reset it.
     last_fit: ?usize = null,
+    /// The reply tokens the last admission granted (room: max_tokens cut to the context and
+    /// to RAM), known before the first token; think_budget sizes thinking by it.
+    granted: ?usize = null,
     /// The state at the end of the last prompt, and that prompt: the next request usually
     /// repeats it and adds a reply and a tool result, re-rendered a little differently.
     snap: ?Snapshot = null,
     /// Host rounds through the GDN layers (gdn_round), made on the first.
     gdn_rd: ?gdn_round.Round = null,
     /// Long prompts' end states are also kept on disk here (serve sets it), so a restart
-    /// or a new agent launch with the same system prompt skips that prefill.
-    disk: ?struct { io: std.Io, dir: []const u8, variant: u64 } = null,
+    /// or a new agent launch with the same system prompt skips that prefill. With a saver
+    /// (the scheduler's) the file is written on its thread, rate-limited; else here.
+    disk: ?struct { io: std.Io, dir: []const u8, variant: u64, saver: ?*disk_saver.Saver = null } = null,
     disk_loads: u64 = 0,
     /// Saved conversations (serve and chat set it): saveConv files the end-of-prompt state,
     /// reuse restores the longest one a prompt extends when memory has less.
@@ -126,9 +131,13 @@ pub const Session = struct {
     think: ?*think_budget.Budget = null,
     /// Token counts of the reply being generated (sampler penalties), set by streamPlain.
     counts: ?*sampler.Counts = null,
-    /// Set by harness callers (zn chat / the agent loop): the repeat guard ends a
-    /// looping reply. /v1 never sets it, so API replies are never cut or altered.
+    /// Set by the caller (zn chat, the agent loop, /v1 turns): the repeat guard ends a
+    /// looping reply. Never altered: harness callers add a note, /v1 says length. A reply
+    /// under `constraint` is never guarded (the grammar's output stays whole).
     guard_repeat: bool = false,
+    /// With guard_repeat: the tool-call span the guard skips (repeat_guard.toolSpan); it
+    /// does nothing without guard_repeat, so callers leave it set.
+    guard_skip: ?repeat_guard.Skip = null,
     /// Repetition guard (tok/repeat_guard.zig): a looping reply ends cleanly with
     /// `looping` set. Owned by the session while generating.
     guard: ?*repeat_guard.Guard = null,
@@ -453,10 +462,45 @@ pub const Session = struct {
 
     /// Room in RAM for the prompt's and the reply's KV (after reuse, before prefill): keep
     /// the codec, re-encode or start NVFP4 (decided from this request's length), or
-    /// error.ContextTooLargeForMemory with this session's last_fit set.
-    pub fn room(self: *Session, prompt_len: usize, max_tokens: usize) !void {
+    /// error.ContextTooLargeForMemory with kv_room.last_fit the prompt that would fit.
+    /// Returns the reply tokens granted: max_tokens, cut to the context and to what fits in
+    /// RAM now (the reply then ends with finish "length"). Refused for the reply's horizon
+    /// alone, a request is admitted with that cut while min(max_tokens, replyFloor()) fits,
+    /// in its codec as it is: the cut never switches it to NVFP4.
+    pub fn room(self: *Session, prompt_len: usize, max_tokens: usize) !usize {
         const total = @min(self.max_context, prompt_len +| @min(max_tokens, kv_room.reply_horizon));
-        if (try kv_room.check(self.model, &self.st, total) == .keep) return;
+        const floor = @min(max_tokens, kv_room.replyFloor());
+        var reach: usize = undefined;
+        if (kv_room.check(self.model, &self.st, total)) |c| {
+            // counted before a switch, as check() counted it (the BF16 rows it frees)
+            reach = kv_room.reach(self.model, &self.st, total, c);
+            // a context set to the RAM budget's fit clamps `total` to it, so the check
+            // passes whatever the reply's room: the same floor applies (RAM binds, not --ctx)
+            if (reach < prompt_len +| floor) return refuseFor(reach, floor);
+            if (c != .keep) try self.toNvfp4Now();
+        } else |e| {
+            if (e != error.ContextTooLargeForMemory) return e;
+            reach = kv_room.reach(self.model, &self.st, total, .keep);
+            if (reach < prompt_len +| floor) return refuseFor(reach, floor);
+            if (try kv_room.check(self.model, &self.st, reach) != .keep) return e;
+        }
+        self.granted = @min(max_tokens, self.max_context -| prompt_len, reach - prompt_len);
+        return self.granted.?;
+    }
+
+    /// Refused for memory: kv_room.last_fit is the prompt that fits with a short reply.
+    fn refuseFor(fit: usize, floor: usize) error{ContextTooLargeForMemory} {
+        kv_room.last_fit = fit -| floor;
+        return error.ContextTooLargeForMemory;
+    }
+
+    /// max_tokens as the last admission granted it (room's cut to the context and to RAM).
+    pub fn replyCap(self: *const Session, max_tokens: usize) usize {
+        return @min(max_tokens, self.granted orelse max_tokens);
+    }
+
+    /// kv_room chose NVFP4: start in it, or re-encode the held BF16 KV.
+    fn toNvfp4Now(self: *Session) !void {
         if (self.startNvfp4()) return; // empty state: nothing to re-encode
         // the snapshot shares the BF16 pages: drop it so they go back
         if (self.snap) |*sn| sn.release();
@@ -479,9 +523,9 @@ pub const Session = struct {
         try self.snap_tokens.appendSlice(self.gpa, prompt);
         self.conv_saved = 0;
         // only after real work: a routine turn that added a little should not rewrite 300 MB
-        if (self.disk) |d| {
-            if (prompt.len - start >= 1024) disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
-        }
+        if (self.disk) |d| if (prompt.len - start >= 1024) {
+            if (d.saver) |sv| sv.offer(&self.st, prompt, d.dir, d.variant) else disk_cache.save(d.io, self.gpa, d.dir, &self.st, prompt, d.variant) catch {};
+        };
     }
 
     /// Streaming prefill (tools/loop.zig): begin fixes `prompt`'s prefix (reuse +
@@ -509,7 +553,7 @@ pub const Session = struct {
         errdefer self.st.dev = saved_dev;
         const part = if (self.prefixes != null) self.near(prompt) else 0;
         const r = try self.reuse(prompt);
-        try self.room(prompt.len, 0);
+        _ = try self.room(prompt.len, 0);
         var stash = try Snapshot.init(self.gpa, &self.st);
         errdefer stash.deinit();
         try stash.save(&self.st);
@@ -593,6 +637,8 @@ pub const Session = struct {
         ctx: anytype,
         comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
     ) !usize {
+        self.granted = null;
+        self.looping = false; // the runner sets it only on a clean end: never a stale one
         if (self.runner) |r| {
             const Erased = struct {
                 fn cb(p: *anyopaque, id: u32) anyerror!void {
@@ -604,10 +650,10 @@ pub const Session = struct {
         self.last_fit = null;
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.max_context) return error.ContextTooLong;
-        self.looping = false;
-        if (self.guard_repeat and self.guard == null) {
+        if (self.guard_repeat and self.guard == null and self.constraint == null) {
             self.guard_owned = repeat_guard.Guard.init(self.gpa, 0) catch null;
             if (self.guard_owned) |*gg| {
+                gg.skip = self.guard_skip;
                 self.guard = gg;
                 const n = self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token) catch |e| {
                     self.guard = null;
@@ -673,7 +719,7 @@ pub const Session = struct {
         const r = try self.reuse(prompt);
         const start = r.start;
         const kept = r.kept;
-        self.room(prompt.len, max_tokens) catch |e| {
+        const granted = self.room(prompt.len, max_tokens) catch |e| {
             self.last_fit = kv_room.last_fit;
             return e;
         };
@@ -727,7 +773,7 @@ pub const Session = struct {
         ttft.add(.push, push_start);
         defer if (dev) |d| d.pull(&self.st) catch {};
         defer self.st.decode_profile = null;
-        const budget = @min(max_tokens, self.max_context - prompt.len);
+        const budget = granted;
         if (self.constraint) |c| if (options == null or self.st.trace != null or self.st.calib != null or budget <= 1) {
             return constrained.run(self, alloc, logits, budget, stop_id, params, c, ctx, on_token);
         };
@@ -2412,6 +2458,52 @@ test "images: the same image reuses the state, a different one with the same tok
     var differ = false;
     for (la, lt) |x, y| differ = differ or @abs(x - y) > 1e-4;
     try testing.expect(differ);
+}
+
+test "images: a prefix entry filed before the image does not lend it to the next prompt" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const H = model.cfg.hidden_size;
+    const emb = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(emb);
+    for (emb, 0..) |*e, i| e.* = @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    // mark at 4 (every 4, min_len 4); A's image at 6 sits past it
+    const img = [_]Image{.{ .start = 6, .h = 1, .w = 2, .emb = emb, .hash = 1 }};
+    const prompt_a = [_]u32{ 11, 22, 33, 44, 55, 66, 7, 7, 77, 88, 99 };
+    // B: A's tokens up to the mark, then plain text running past the image's place
+    const prompt_b = [_]u32{ 11, 22, 33, 44, 101, 102, 103, 104, 105, 106, 107 };
+
+    var cache = PrefixCache.init(gpa, std.math.maxInt(usize));
+    defer cache.deinit();
+    cache.min_len = 4;
+    cache.every = 4;
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    s.prefixes = &cache;
+    s.images = &img;
+    const a = try s.generate(gpa, &prompt_a, 2, null, .{});
+    defer gpa.free(a);
+    try testing.expect(cache.match(&prompt_b, &.{}).?.len >= 4);
+    try testing.expect(cache.match(&prompt_b, &.{}).?.len < 6);
+
+    s.images = &.{};
+    const got = try s.generate(gpa, &prompt_b, 10, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqual(@as(usize, 4), s.reused_tokens);
+    try testing.expectEqual(@as(?prefix_cache.Source, .shared), s.reuse_src);
+    const got_logits = try gpa.dupe(f32, s.st.logits);
+    defer gpa.free(got_logits);
+
+    var fresh = try Session.init(gpa, &model, null);
+    defer fresh.deinit();
+    const want = try fresh.generate(gpa, &prompt_b, 10, null, .{});
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, got);
+    try testing.expectEqualSlices(f32, fresh.st.logits, got_logits);
 }
 
 test "session ngram proposals match a fresh search across history reuse and replacement" {

@@ -2,7 +2,7 @@
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 
-pub const Reply = struct { path: []const u8, status: []const u8 = "200 OK", ctype: []const u8 = "text/html", body: []const u8 = "", extra: []const u8 = "", hang: bool = false };
+pub const Reply = struct { path: []const u8, status: []const u8 = "200 OK", ctype: []const u8 = "text/html", body: []const u8 = "", extra: []const u8 = "", hang: bool = false, delay_ms: u32 = 0 };
 
 pub const Server = struct {
     sock: libc.fd_t,
@@ -73,6 +73,13 @@ pub const Server = struct {
                 }
                 return;
             }
+            var waited: u32 = 0;
+            while (waited < r.delay_ms and !s.quit.load(.acquire)) {
+                const ts: libc.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+                _ = libc.nanosleep(&ts, null);
+                waited += 20;
+            }
+            if (s.quit.load(.acquire)) return;
             var head: [512]u8 = undefined;
             const h = std.fmt.bufPrint(&head, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}\r\n", .{ r.status, r.ctype, r.body.len, r.extra }) catch return;
             write(fd, h);

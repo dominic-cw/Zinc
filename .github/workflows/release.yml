@@ -8,27 +8,32 @@
 # zn-aarch64-macos          Apple Silicon, with the Metal GPU backend.
 # zn-x86_64-windows-{avx512,v3}.exe: the same two levels.
 # Every binary embeds the chat UI (built once into build/ui) when its build succeeded.
-# The x86_64 Linux binaries are must-pass; every other target is continue-on-error
-# so one failing cross build cannot hold back the release. A target lands in dist/
-# only when its whole step succeeds (built into a staging dir first, copied after).
+# Every target is must-pass: the tag must match build.zig.zon, every expected asset
+# must be present, and zn-x86_64-linux-v3 --version must report the tag, before the
+# release (created as a draft, assets uploaded) is published as the last step.
 name: release
 on:
   push:
     tags: ["v*"]
 permissions:
-  contents: write
+  contents: read # the build job alone writes (the release); install-test only reads
 env:
   ZIG_VER: "0.17.1"
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout (SHA-256 repo; actions/checkout cannot fetch it)
         run: |
           git init --object-format=sha256 .
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
           git fetch --depth=1 origin "${{ github.sha }}"
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
           git checkout --detach FETCH_HEAD
+      - name: Tag must match build.zig.zon
+        run: bash scripts/release-verify.sh check-tag "$GITHUB_REF_NAME" build.zig.zon
       - name: Zig
         run: |
           f="zig-x86_64-linux-$ZIG_VER.tar.xz"
@@ -38,7 +43,7 @@ jobs:
           echo "$sum  $f" | sha256sum -c -
           tar -xJf "$f"
           echo "$PWD/zig-x86_64-linux-$ZIG_VER" >> "$GITHUB_PATH"
-      - uses: oven-sh/setup-bun@v2 # the chat UI
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0, pinned: this job holds the write token
         continue-on-error: true
       - name: Chat UI (build/ui, embedded by every build below when present)
         run: bash scripts/get-ui.sh build/ui
@@ -60,30 +65,35 @@ jobs:
             cp "out-win-$1/bin/zn.exe" "stage-win/zn-x86_64-windows-$1.exe"
           done
           cp stage-win/*.exe dist/
-        continue-on-error: true # a Windows failure must not hold back the Linux release
       - name: Linux aarch64
         run: |
           mkdir -p stage-arm
           zig build --release=fast -Dtarget=aarch64-linux-gnu.2.28 --prefix out-arm-linux
           cp out-arm-linux/bin/zn stage-arm/zn-aarch64-linux
           cp stage-arm/zn-aarch64-linux dist/
-        continue-on-error: true
       - name: macOS aarch64 (Metal)
         run: |
           mkdir -p stage-mac
           zig build --release=fast -Dtarget=aarch64-macos --prefix out-arm-macos
           cp out-arm-macos/bin/zn stage-mac/zn-aarch64-macos
           cp stage-mac/zn-aarch64-macos dist/
-        continue-on-error: true
+      - name: Built binary must report the tag
+        run: bash scripts/release-verify.sh check-version "$GITHUB_REF_NAME" dist/zn-x86_64-linux-v3
       - name: Checksums
         run: cd dist && sha256sum zn-* > SHA256SUMS && cat SHA256SUMS
-      - name: Release
+      - name: Every expected asset must be present
+        run: bash scripts/release-verify.sh check-assets dist
+      - name: Create draft release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --draft
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+      - name: Publish release (last step, only after every check above passed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
   # After the upload: install the published release the way users do, on real Windows, macOS (Apple
   # Silicon) and Linux runners, with the installers from this commit. Reports only: nothing here can
   # change or hold back the release.
@@ -104,7 +114,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          & { irm "$env:RAW/install.ps1" | iex } # own scope: the installer ends with `return`
+          $out = (& { irm "$env:RAW/install.ps1" | iex } *>&1 | Out-String) # own scope: the installer ends with `return`
+          Write-Host $out
+          if ($out -notmatch 'Installed: .* \(release') { throw "installer did not report a release install (no 'Installed: ... (release' line)" }
           $zn = Join-Path $env:LOCALAPPDATA "zinc\bin\zn.exe"
           & $zn --version; if ($LASTEXITCODE -ne 0) { throw "zn --version failed" }
           & $zn doctor
@@ -115,7 +127,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & { irm "$env:RAW/install.ps1" | iex } # own scope: the installer ends with `return`
+          $out = (& { irm "$env:RAW/install.ps1" | iex } *>&1 | Out-String) # own scope: the installer ends with `return`
+          Write-Host $out
+          if ($out -notmatch 'Installed: .* \(release') { throw "installer did not report a release install (no 'Installed: ... (release' line)" }
           $zn = Join-Path $env:LOCALAPPDATA "zinc\bin\zn.exe"
           if (-not (Test-Path "$zn.bak")) { throw "no zn.exe.bak after the second run" }
           & $zn --version; if ($LASTEXITCODE -ne 0) { throw "zn --version failed" }
@@ -124,8 +138,15 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          curl -fsSL "$RAW/install.sh" | bash
+          set -o pipefail
+          installed() { printf '%s\n' "$1" | grep -E 'Installed: .* \(release' >/dev/null ||
+            { echo "installer did not report a release install (no 'Installed: ... (release' line)" >&2; exit 1; }; }
+          out="$(curl -fsSL "$RAW/install.sh" | bash)"
+          printf '%s\n' "$out"
+          installed "$out"
           ~/.local/bin/zn --version
           ~/.local/bin/zn doctor || true
-          curl -fsSL "$RAW/install.sh" | bash
+          out="$(curl -fsSL "$RAW/install.sh" | bash)"
+          printf '%s\n' "$out"
           cmp ~/.local/bin/zn ~/.local/bin/zn.bak
+          installed "$out"

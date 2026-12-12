@@ -48,11 +48,39 @@ pub fn scoreGroups(pool: ?*Pool, iq: []const f32, keys: Keys, ih: usize, D: usiz
             const j: *@This() = @ptrCast(@alignCast(p));
             const inv_sqrt_d = 1.0 / @sqrt(@as(f32, @floatFromInt(j.D)));
             const g1 = @min(j.scores.len, (t + 1) * per);
-            for (t * per..g1) |g| {
-                const key = j.keys.key(g)[0..j.D];
+            scoreRange(j, t * per, g1, inv_sqrt_d);
+        }
+        /// Scores groups lo..hi. Eight at a time, each head's dot in a vector register as
+        /// scoreBlock does: per group the d sum is still in order (no FMA), so the bits
+        /// match scoreBlock and the GPU, in any order across groups. The remainder is
+        /// the scalar chain (dot, in order). Keys land in one page (8 groups at a time).
+        fn scoreRange(j: *@This(), lo0: usize, hi: usize, inv_sqrt_d: f32) void {
+            var lo = lo0;
+            const nb = 8;
+            const V8 = @Vector(nb, f32);
+            const zero8: V8 = @splat(0.0);
+            while (lo + nb <= hi and (lo & (j.keys.pageKeys() - 1)) + nb <= j.keys.pageKeys()) {
+                const base = j.keys.key(lo);
+                var sum: V8 = zero8;
+                for (0..j.ih) |h| {
+                    var acc: V8 = zero8;
+                    const qh = j.iq[h * j.D ..][0..j.D];
+                    for (qh, 0..) |qv, d| {
+                        var kv: [nb]f32 = undefined;
+                        inline for (0..nb) |k| kv[k] = base[k * j.D + d];
+                        acc += @as(V8, @splat(qv)) * @as(V8, kv);
+                    }
+                    sum += @max(acc, zero8);
+                }
+                const outv: [nb]f32 = sum * @as(V8, @splat(inv_sqrt_d));
+                inline for (0..nb) |k| j.scores[lo + k] = outv[k];
+                lo += nb;
+            }
+            while (lo < hi) : (lo += 1) {
+                const key = j.keys.key(lo)[0..j.D];
                 var sum: f32 = 0.0;
                 for (0..j.ih) |h| sum += @max(dot(j.iq[h * j.D ..][0..j.D], key), 0.0);
-                j.scores[g] = sum * inv_sqrt_d;
+                j.scores[lo] = sum * inv_sqrt_d;
             }
         }
     };
@@ -323,6 +351,45 @@ test "indexer scores are the same with and without the pool" {
     defer pool.destroy();
     scoreGroups(pool, iq, kf, ih, D, s2);
     try std.testing.expectEqualSlices(f32, s1, s2);
+}
+
+test "8-at-a-time scoring matches the scalar chain bit for bit, paged or not" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(99);
+    const r = prng.random();
+    const pool = try Pool.create(a, std.testing.io, 4);
+    defer pool.destroy();
+    // scalar oracle: in-order dot per head (math.dot), independent of scoreGroups
+    const oracle = struct {
+        fn f(iq: []const f32, key: []const f32, ih: usize, D: usize) f32 {
+            var sum: f32 = 0.0;
+            for (0..ih) |h| sum += @max(dot(iq[h * D ..][0..D], key), 0.0);
+            return sum * (1.0 / @sqrt(@as(f32, @floatFromInt(D))));
+        }
+    };
+    for ([_]struct { ih: usize, D: usize, ng: usize }{ .{ .ih = 4, .D = 128, .ng = 2001 }, .{ .ih = 3, .D = 16, .ng = 41 }, .{ .ih = 1, .D = 1, .ng = 9 } }) |cs| {
+        const iq = try a.alloc(f32, cs.ih * cs.D);
+        defer a.free(iq);
+        const keys = try a.alloc(f32, cs.ng * cs.D);
+        defer a.free(keys);
+        for (iq) |*v| v.* = r.floatNorm(f32);
+        for (keys) |*v| v.* = r.floatNorm(f32);
+        const want = try a.alloc(f32, cs.ng);
+        defer a.free(want);
+        for (0..cs.ng) |g| want[g] = oracle.f(iq, keys[g * cs.D ..][0..cs.D], cs.ih, cs.D);
+        const got = try a.alloc(f32, cs.ng);
+        defer a.free(got);
+        const kf = Keys.flat(&keys.ptr, cs.D, cs.ng);
+        for ([_]?*Pool{ null, pool }) |pl| {
+            scoreGroups(pl, iq, kf, cs.ih, cs.D, got);
+            try std.testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got));
+        }
+        var rows: Rows = .{ .row_bytes = cs.D * 4, .shift = 3 };
+        defer rows.deinit(a);
+        for (0..cs.ng) |g| @memcpy(try rows.put(a, g), std.mem.sliceAsBytes(keys[g * cs.D ..][0..cs.D]));
+        scoreGroups(pool, iq, Keys.of(&rows, cs.D), cs.ih, cs.D, got);
+        try std.testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got));
+    }
 }
 
 test "paged keys score and select as contiguous ones, bit for bit" {

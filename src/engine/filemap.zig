@@ -26,8 +26,22 @@ fn release() void {
 
 /// m maps fd from byte `off` of the file; fd is duplicated (the caller may close its own).
 pub fn add(m: []const u8, fd: anytype, off: usize) void {
-    if (@import("builtin").os.tag != .linux) return;
+    const os = @import("builtin").os.tag;
+    if (os == .linux or os.isDarwin()) @import("../sys/guard.zig").noteMap(@intFromPtr(m.ptr), m.len, fdOf(fd), off);
+    if (os != .linux) return;
     addFd(m, fd, off);
+}
+
+fn fdOf(fd: anytype) ?c_int {
+    const os = @import("builtin").os.tag;
+    if (os == .windows) return null;
+    // f.handle is an fd_t on POSIX (and a HANDLE cast already on Windows,
+    // excluded above); tests pass small ints too.
+    return switch (@typeInfo(@TypeOf(fd))) {
+        .int => @intCast(fd),
+        .pointer => @intCast(@intFromPtr(fd)),
+        else => null,
+    };
 }
 
 fn addFd(m: []const u8, fd: c_int, off: usize) void {
@@ -49,6 +63,8 @@ fn addFd(m: []const u8, fd: c_int, off: usize) void {
 pub fn remove(m: []const u8) void {
     const lo = @intFromPtr(m.ptr);
     const hi = lo + m.len;
+    const os = @import("builtin").os.tag;
+    if (os == .linux or os.isDarwin()) @import("../sys/guard.zig").forgetMap(lo, m.len);
     acquire();
     defer release();
     var i: usize = 0;
@@ -146,22 +162,87 @@ pub fn scanOnce(ptr: [*]const u8, len: usize) void {
     releasePages(ptr, len);
 }
 
+/// ZINC_EXPERTS_RANDOM=1: the experts' file views fault in only the page touched
+/// (MADV_RANDOM), advised on each view once mapped: a MAP_FIXED view does not inherit the
+/// advice of the reservation under it, so mount's old call never took effect. Off by
+/// default: from cold, a 1.27 MB expert faults in 8x slower so than with the kernel's
+/// read-around (21.5-26 against 2.6-3.1 ms, 12-11 probe), a stream 3-27x (coldread3).
+pub var random_views: ?bool = null;
+
+pub fn viewAdvice(p: usize, len: usize) void {
+    if (@import("builtin").os.tag != .linux or len == 0) return;
+    const on = random_views orelse if (std.c.getenv("ZINC_EXPERTS_RANDOM")) |v| v[0] == '1' else false;
+    if (on) _ = std.os.linux.madvise(@ptrFromInt(p), len, 1); // MADV_RANDOM
+}
+
+/// Whether the mapping holding p was advised MADV_RANDOM (`rr` in its smaps VmFlags);
+/// null if unknown. Tests read viewAdvice back with it.
+pub fn randomAt(gpa: std.mem.Allocator, p: usize) ?bool {
+    // read() to the end: procfs reports a size of 0, so a stat-sized read gets nothing
+    const fd = std.c.open("/proc/self/smaps", .{});
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(gpa);
+    while (true) {
+        b.ensureUnusedCapacity(gpa, 64 << 10) catch return null;
+        const k = std.c.read(fd, b.unusedCapacitySlice().ptr, b.unusedCapacitySlice().len);
+        if (k < 0) return null;
+        if (k == 0) break;
+        b.items.len += @intCast(k);
+    }
+    var in = false;
+    var it = std.mem.splitScalar(u8, b.items, '\n');
+    while (it.next()) |l| {
+        if (std.mem.startsWith(u8, l, "VmFlags:")) {
+            if (in) return std.mem.indexOf(u8, l, " rr") != null;
+            continue;
+        }
+        const dash = std.mem.indexOfScalar(u8, l, '-') orelse continue;
+        const sp = std.mem.indexOfScalarPos(u8, l, dash, ' ') orelse continue;
+        const lo = std.fmt.parseInt(usize, l[0..dash], 16) catch continue;
+        const hi = std.fmt.parseInt(usize, l[dash + 1 .. sp], 16) catch continue;
+        in = p >= lo and p < hi;
+    }
+    return null;
+}
+
 pub const At = struct { fd: c_int, off: usize };
+
+/// Bytes a WILLNEED asks for. The kernel reads at most max(device io size, file readahead)
+/// a call: 4 MiB on btrfs (measured), 128-256 KiB on a stock ext4 NVMe disk, where one call
+/// for a 786 KiB gate_up range read only its start.
+pub const advise_chunk = 128 << 10;
 
 /// Async read-ahead of b's pages (POSIX_FADV_WILLNEED on its mapping's fd, else
 /// madvise WILLNEED): the caller is a helper thread, so a synchronous read there is
 /// tolerable -- the step thread never waits on it (xtier/prefetch SSD tier, docs/38).
+/// b may cross from one shard's mapping into the next: each piece goes to its own file.
 pub fn advise(b: []const u8) void {
     if (b.len == 0) return;
     if (@import("builtin").os.tag == .linux) {
-        if (lookup(@intFromPtr(b.ptr))) |a| {
-            _ = std.os.linux.fadvise(a.fd, @intCast(a.off), @intCast(b.len), std.os.linux.POSIX_FADV.WILLNEED);
-            return;
-        }
+        if (lookup(@intFromPtr(b.ptr)) != null) return eachChunk(@intFromPtr(b.ptr), @intFromPtr(b.ptr) + b.len, {}, willneed);
     }
     const page = std.heap.pageSize();
     const lo = std.mem.alignBackward(usize, @intFromPtr(b.ptr), page);
     vmem.madvise(@ptrFromInt(lo), @intFromPtr(b.ptr) + b.len - lo, vmem.MADV.WILLNEED) catch {};
+}
+
+fn willneed(_: void, fd: c_int, off: usize, len: usize) void {
+    _ = std.os.linux.fadvise(fd, @intCast(off), @intCast(len), std.os.linux.POSIX_FADV.WILLNEED);
+}
+
+/// f(ctx, fd, file offset, len) over [lo, hi) of the registered mappings, piece by piece,
+/// at most advise_chunk a call; stops at the first byte in no mapping.
+pub fn eachChunk(lo: usize, hi: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), c_int, usize, usize) void) void {
+    var p = lo;
+    while (p < hi) {
+        const x = piece(p) orelse return;
+        const end = @min(hi, x.hi);
+        var q = p;
+        while (q < end) : (q += advise_chunk) f(ctx, x.fd, x.off + (q - p), @min(advise_chunk, end - q));
+        p = end;
+    }
 }
 
 /// The registered file and offset behind address `p` (the fd lives with the mapping).
@@ -210,4 +291,34 @@ test "filemap: remove clears every entry inside the mapping (mount adds one per 
     remove(whole);
     try std.testing.expectEqual(n0, n); // parts 1..N-1 must not leak a slot
     for (fds) |d| try std.testing.expectEqual(@as(c_int, -1), libc.fcntl(d, libc.F.GETFD)); // each dup closed
+}
+
+test "advise: 128 KiB calls, each piece of a range to its own file (a range may cross shards)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // add keeps nothing elsewhere
+    const fd = std.c.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    defer _ = std.c.close(fd);
+    const R = struct {
+        var got: [16][3]usize = undefined;
+        var k: usize = 0;
+        fn rec(_: void, f: c_int, off: usize, len: usize) void {
+            got[k] = .{ @intCast(f), off, len };
+            k += 1;
+        }
+    };
+    const base: usize = 1 << 40; // never touched: eachChunk only looks the pieces up
+    const a: [*]const u8 = @ptrFromInt(base);
+    const b: [*]const u8 = @ptrFromInt(base + (300 << 10));
+    add(a[0 .. 300 << 10], fd, 4096); // shard 0 from its offset 4096
+    add(b[0 .. 1 << 20], fd, 0); // shard 1 right after it
+    defer remove(a[0 .. (300 << 10) + (1 << 20)]);
+    const fa: usize = @intCast(maps[n - 2].fd);
+    const fb: usize = @intCast(maps[n - 1].fd);
+    eachChunk(base + (100 << 10), base + (400 << 10), {}, R.rec);
+    const want = [_][3]usize{
+        .{ fa, 4096 + (100 << 10), 128 << 10 },
+        .{ fa, 4096 + (228 << 10), 72 << 10 },
+        .{ fb, 0, 100 << 10 },
+    };
+    try std.testing.expectEqual(want.len, R.k);
+    for (want, R.got[0..R.k]) |w, g| try std.testing.expectEqual(w, g);
 }

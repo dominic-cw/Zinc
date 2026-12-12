@@ -154,7 +154,7 @@ template <int E> __device__ void vgMma(const void *w, const __half *x, void *y, 
 #endif
 
 // The same product with f32 FMAs: 64 tokens x 64 rows a block, 256 threads of 4x4.
-template <int E> __device__ void vgRef(const void *w, const __half *x, void *y, const float *b, unsigned rows, unsigned K, unsigned n, unsigned mode) {
+template <int E> __device__ ZI void vgRef(const void *w, const __half *x, void *y, const float *b, unsigned rows, unsigned K, unsigned n, unsigned mode) {
     __shared__ __align__(16) float xs[16][68], ws[16][68];
     unsigned tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
     unsigned t0 = blockIdx.y * 64, r0 = blockIdx.x * 64;
@@ -170,7 +170,8 @@ template <int E> __device__ void vgRef(const void *w, const __half *x, void *y, 
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 16; kk++) {
-            float4 a = *(const float4 *)&xs[kk][ty * 4], c = *(const float4 *)&ws[kk][tx * 4];
+            // (rows of 68 floats: 272 bytes, 17 x 16)
+            float4 a = *(const float4 *)AL(&xs[kk][ty * 4], 16), c = *(const float4 *)AL(&ws[kk][tx * 4], 16);
             float av[4] = {a.x, a.y, a.z, a.w}, cv[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
             for (int i = 0; i < 4; i++)

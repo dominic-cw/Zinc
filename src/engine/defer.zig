@@ -104,8 +104,8 @@ pub const Defer = struct {
         }
         f.hc = c.hc_count;
         f.freeBufs(d);
-        f.inj = try d.gpu.allocF32(2 * n * c.hc_count);
-        f.ydev = try d.gpu.allocF32(n * c.hidden_size);
+        f.inj = try d.gpu.allocFor(.scratch, 2 * n * c.hc_count);
+        f.ydev = try d.gpu.allocFor(.scratch, n * c.hidden_size);
         f.hy = try devstep.hostBuf(f.gpa, &f.ring, 2 * n * c.hidden_size);
         d.gpu.hand.map(f.ring); // the sums go up by kernel, inside the segment
         if (f.w.len < n * max_n) {

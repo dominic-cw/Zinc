@@ -110,7 +110,7 @@ pub const Headless = struct {
             h.err_msg = "a tool call needs approval; headless mode cannot ask";
             return error.ToolApproval;
         }
-        const kind = if (std.mem.indexOf(u8, z, "\"tool_start\"") != null) "tool_call" else "tool_result";
+        const kind = if (std.mem.indexOf(u8, z, "\"tool_start\"") != null) "tool_call" else if (std.mem.indexOf(u8, z, "\"context_full\"") != null) "context_full" else "tool_result";
         try h.out.writeAll("{\"type\":\"");
         try h.out.writeAll(kind);
         try h.out.writeAll("\",\"zinc\":");
@@ -213,6 +213,7 @@ pub fn run(x: anytype, c: anytype, eng: *turn.Engine) !u8 {
         .eng = eng,
         .reg = &reg,
         .allowed = allowed,
+        .project_instructions = @import("instructions.zig").fromProject(c.instructions.labels), // the repo's files, not the user's own
         .tenv = .{ .io = io, .store = &store, .search = search },
         .grammar_vocab = if (gv) |*v| v else null,
     };

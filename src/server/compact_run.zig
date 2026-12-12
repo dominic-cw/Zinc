@@ -335,10 +335,12 @@ fn conv_clone(a: Alloc, m: Value, content: []const u8) !Value {
 
 pub const Applied = struct { before: usize, after: usize };
 
-/// The hard limit: context minus the reply's max_tokens (default max when unset).
+/// The hard limit: past it the next turn is not admitted. Session.room keeps a reply's
+/// room of min(max_tokens, replyFloor()) (the default max when unset), not all of it: a
+/// default max_tokens at or past the context (a RAM budget's) must not turn this off.
 pub fn hardLimit(env: *const Env) usize {
     const ctx = env.maxContext();
-    const mt = replyMax(env);
+    const mt = @min(replyMax(env), @import("../engine/kv_room.zig").replyFloor());
     return ctx -| @min(ctx, mt);
 }
 pub var test_max_tokens: ?usize = null;

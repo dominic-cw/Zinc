@@ -119,7 +119,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     r.load_start = env.load1(io);
     r.top_rss = env.topRss(a, io, 5);
     r.env = env.zincEnv(a);
-    r.threads = if (o.threads > 0) o.threads else if (@import("../sys/os.zig").darwin) @import("../sys/os.zig").defaultThreads() else @max(1, r.cpus / 2);
+    r.threads = if (o.threads > 0) o.threads else @import("../sys/os.zig").defaultThreads();
     r.long_tokens = o.long;
     r.decode_tokens = o.decode;
     r.repeats = o.repeats;

@@ -158,6 +158,9 @@ pub const Turn = struct {
     /// The user's last message (obvious look-ups fire the speculative search before
     /// generation starts); empty: only the thinking stream can fire it.
     user: []const u8 = "",
+    /// AGENTS.md/CLAUDE.md project instructions rode in the prompt: untrusted
+    /// (repo files), so the turn starts tainted (the injection gate).
+    project_instructions: bool = false,
 };
 
 pub const Step = struct {
@@ -202,6 +205,9 @@ pub const Gen = struct { prompt: usize, reused: usize, produced: usize, prompt_n
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };
 
+/// What a turn cut short by the context says (the context_full event's message).
+pub const context_full_text = "stopped: the next tool step does not fit the context (compact or start a new conversation)";
+
 pub const Outcome = struct {
     arena: std.heap.ArenaAllocator,
     content: []const u8 = "",
@@ -231,6 +237,8 @@ pub const Outcome = struct {
     /// turn. Set by the caller (agent.chatTurn keys it on turn_mode.features);
     /// false: API turns stay faithful (one-shot runs only).
     harness_warm: bool = false,
+    /// The turn stopped because its next step did not fit the context (finish "length").
+    context_full: bool = false,
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
     /// The turn's sources: one number per page (n, title, url, domain, date).
@@ -346,6 +354,7 @@ pub fn run(gpa: std.mem.Allocator, env: Env, turn: Turn, out: Sink) !Outcome {
 /// run, into an outcome that may hold steps already (pasted URLs fetched before).
 pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     const a = o.arena.allocator();
+    if (turn.project_instructions) o.tainted = true; // never reset: or-ed in like req.tainted (agent.zig)
     o.thinking = turn.thinking;
     // Search while thinking: arm the one speculative search when web_search is
     // offered, search is on, and there is an io. An obvious look-up in the user's
@@ -383,8 +392,13 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         const last = finishing or n + 1 >= env.max_steps;
         const choice: Choice = if (last) .none else if (n == 0) .request else .auto;
         const r = env.gen.step(env.gen.ctx, a, ids, choice, sink) catch |e| {
-            // a later step past the context ends the turn with what it has
+            // a later step past the context ends the turn with what it has, and says so:
+            // finish "length", an event for the UI and CLI, a line in the server's log
             if (n > 0 and (e == error.ContextTooLong or e == error.ContextTooLargeForMemory)) {
+                o.truncated = true;
+                o.context_full = true;
+                std.debug.print("zn: tool loop stopped at step {d}: the next step does not fit ({s}, {d} tokens)\n", .{ n, @errorName(e), ids.len });
+                try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"context_full\",\"step\":{d},\"tokens\":{d},\"error\":\"{s}\",\"message\":\"{s}\"}}", .{ n, ids.len, @errorName(e), context_full_text }) });
                 try sink.send(.{ .round_end = n });
                 break;
             }
@@ -848,6 +862,59 @@ const Exec = struct {
     }
 };
 
+fn hostOf(url: []const u8) []const u8 {
+    const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
+    return after[0 .. std.mem.indexOfAny(u8, after, "/:?#") orelse after.len];
+}
+
+/// The injection gate (owner: ENFORCE): once the turn read untrusted content, a
+/// fetch_url to a URL not yet allowed, and any mcp__* call, need approval in every
+/// mode (auto/manual alike). "always" never covers a gated call, and one prompt
+/// covers one call. Untainted: never gated. Returns the refusal reason when gated.
+fn gateReason(a: std.mem.Allocator, o: *const Outcome, name: []const u8, obj: std.json.ObjectMap) !?[]u8 {
+    if (!o.tainted) return null;
+    if (std.mem.eql(u8, name, "fetch_url")) {
+        const url = tool.str(obj, "url") orelse "";
+        if (o.urlAllowed(url)) return null;
+        const host = hostOf(url);
+        return try std.fmt.allocPrint(a, "blocked: this turn read untrusted content; fetch_url to {s} needs approval", .{if (host.len > 0) host else url});
+    }
+    if (std.mem.startsWith(u8, name, "mcp__")) return try std.fmt.allocPrint(a, "blocked: this turn read untrusted content; {s} needs approval", .{name});
+    return null;
+}
+
+/// The approval round trip (`tool_approval` out, wait, deny/always back), shared by
+/// the manual ask and the injection gate. `gated_reason` (non-null: gate) or null
+/// (manual): decides the no-ask refusal text and whether "always" is remembered.
+/// Returns .allow to run, or the finished blocked/denied call (step returned).
+fn askApproval(o: *Outcome, env: Env, conversation: []const u8, sink: Sink, id: []const u8, name: []const u8, args: Value, obj: std.json.ObjectMap, gated_reason: ?[]u8) !union(enum) { allow, blocked: Step } {
+    const a = o.arena.allocator();
+    var step: Step = .{ .id = id, .name = name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "", .description = tool.str(obj, "description") orelse "" };
+    if (!sink.can_ask) {
+        if (gated_reason) |r| {
+            step.summary = "Blocked (tainted turn)";
+            step.text = r;
+        } else {
+            step.summary = "Needs approval (stream the request to approve)";
+            step.text = "This call needs the user's approval, which this client cannot give.";
+        }
+        try sendEnd(a, sink, step);
+        return .{ .blocked = step };
+    }
+    const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = name, .args = args, .description = step.description, .conversation = conversation }, .{});
+    try sink.send(.{ .zinc = ev });
+    const d = try approvals.wait(id, conversation, name, env.approval_timeout_ms, sink.ctx, sink.tick, sink.answer_now);
+    if (d == .deny) {
+        const now_asked = sink.answer_now != null and sink.answer_now.?.load(.acquire);
+        step.summary = if (now_asked) "Cancelled by the user" else if (gated_reason != null) "Blocked (tainted turn)" else "Denied";
+        try sendEnd(a, sink, step);
+        step.text = if (now_asked) "Cancelled by the user (answer now): the call was not run. Answer with what you have." else if (gated_reason) |r| r else "The user denied this tool call.";
+        return .{ .blocked = step };
+    }
+    if (d == .always and gated_reason == null) try approvals.allowAlways(conversation, name);
+    return .allow;
+}
+
 /// Run one step's calls. Serial (today's path) unless env.parallel and more than one call:
 /// approvals are still asked one by one on this thread, in call order; the approved calls
 /// then run together, at most parallel_max at a time, except the serial ones (run_code,
@@ -896,32 +963,20 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
                 if (e.dup_of != null) e.search_norm = e.search_norm; // (kept for phase 3's text)
             }
         }
-        var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "", .description = tool.str(obj, "description") orelse "" };
-        const manual = env.mode == .manual and !t.free and !approvals.alwaysAllowed(conversation, t.name);
-        if (manual) {
-            if (!sink.can_ask) {
-                step.summary = "Needs approval (stream the request to approve)";
-                try sendEnd(a, sink, step);
-                step.text = "This call needs the user's approval, which this client cannot give.";
-                sk.* = .{ .step = step, .text = step.text };
-                continue;
+        const gated = try gateReason(a, o, t.name, obj);
+        const manual = gated == null and env.mode == .manual and !t.free and !approvals.alwaysAllowed(conversation, t.name);
+        if (gated != null or manual) {
+            switch (try askApproval(o, env, conversation, sink, id, t.name, args, obj, gated)) {
+                .allow => {},
+                .blocked => |b| {
+                    sk.* = .{ .step = b, .text = b.text };
+                    continue;
+                },
             }
-            const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .description = step.description, .conversation = conversation }, .{});
-            try sink.send(.{ .zinc = ev });
-            const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick, sink.answer_now);
-            if (d == .deny) {
-                const now_asked = sink.answer_now != null and sink.answer_now.?.load(.acquire);
-                step.summary = if (now_asked) "Cancelled by the user" else "Denied";
-                try sendEnd(a, sink, step);
-                step.text = if (now_asked) "Cancelled by the user (answer now): the call was not run. Answer with what you have." else "The user denied this tool call.";
-                sk.* = .{ .step = step, .text = step.text };
-                continue;
-            }
-            if (d == .always) try approvals.allowAlways(conversation, t.name);
         }
         const subject = tool.str(obj, t.subject) orelse "";
         const start = if (subject.len > 0) try std.fmt.allocPrint(a, "{s} \u{201c}{s}\u{201d}", .{ t.verb, subject }) else t.verb;
-        try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .description = step.description, .summary = start }, .{}) });
+        try sink.send(.{ .zinc = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_start", .id = id, .name = t.name, .args = args, .description = tool.str(obj, "description") orelse "", .summary = start }, .{}) });
         std.debug.print("zn: tool {s} (conversation {s})\n", .{ t.name, conversation });
         e.arena = .init(o.arena.child_allocator);
         const ea = e.arena.allocator();
@@ -1037,23 +1092,12 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
     var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "", .description = tool.str(obj, "description") orelse "" };
 
-    const manual = env.mode == .manual and !t.free and !approvals.alwaysAllowed(conversation, t.name);
-    if (ask and manual) {
-        if (!sink.can_ask) {
-            step.summary = "Needs approval (stream the request to approve)";
-            try sendEnd(a, sink, step);
-            step.text = "This call needs the user's approval, which this client cannot give.";
-            return .{ .step = step, .text = step.text };
-        }
-        const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = t.name, .args = args, .description = step.description, .conversation = conversation }, .{});
-        try sink.send(.{ .zinc = ev });
-        const d = try approvals.wait(id, conversation, t.name, env.approval_timeout_ms, sink.ctx, sink.tick, sink.answer_now);
-        if (d == .deny) {
-            const now_asked = sink.answer_now != null and sink.answer_now.?.load(.acquire);
-            step.summary = if (now_asked) "Cancelled by the user" else "Denied";
-            try sendEnd(a, sink, step);
-            step.text = if (now_asked) "Cancelled by the user (answer now): the call was not run. Answer with what you have." else "The user denied this tool call.";
-            return .{ .step = step, .text = step.text };
+    const gated = try gateReason(a, o, t.name, obj);
+    const manual = gated == null and env.mode == .manual and !t.free and !approvals.alwaysAllowed(conversation, t.name);
+    if (ask and (gated != null or manual)) {
+        switch (try askApproval(o, env, conversation, sink, id, t.name, args, obj, gated)) {
+            .allow => {},
+            .blocked => |b| return .{ .step = b, .text = b.text },
         }
     }
     const subject = tool.str(obj, t.subject) orelse "";
@@ -1071,10 +1115,10 @@ fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8
         ctx.progress_ctx = &prog;
     }
     // Streaming (serial path only, caller-gated): created here, begun lazily
-    // on the worker at the first emitted byte. A warm-shell run_code emits
-    // nothing, so it never starts a stream; ctx.warm also forbids one.
+    // on the worker at the first emitted byte. run_code emits its result's
+    // prefix live on both paths (one-shot and warm shells).
     var streamer: ?*Streamer = null;
-    if (env.prefill != null and stream != null and !ctx.warm) {
+    if (env.prefill != null and stream != null) {
         const sc = stream.?;
         const pp: *?*Streamer = sc.pending;
         const first = pp.* == null;
@@ -1127,4 +1171,5 @@ fn sendEnd(a: std.mem.Allocator, sink: Sink, s: Step) !void {
 
 test {
     _ = @import("loop_test.zig");
+    _ = @import("loop_limit_test.zig");
 }

@@ -8,6 +8,7 @@ const chat_mod = @import("../../tok/chat.zig");
 const sd = @import("../../tok/stream_decoder.zig");
 const think_budget = @import("../../engine/think_budget.zig");
 const think_level = @import("../../tok/think_level.zig");
+const repeat_guard = @import("../../tok/repeat_guard.zig");
 const bpe = @import("../../tok/bpe.zig");
 const grammar_req = @import("../../tok/grammar_req.zig");
 const loop = @import("../../tools/loop.zig");
@@ -67,6 +68,8 @@ pub const Agent = struct {
     /// between tokens, after each prefill chunk, and between loop steps (after tool calls).
     stop_requested: ?*const fn (ctx: *anyopaque) bool = null,
     stop_ctx: *anyopaque = &.{},
+    /// AGENTS.md/CLAUDE.md instructions are in the system prompt: taints the turn.
+    project_instructions: bool = false,
     /// grpc-style outcome of the last turn, for stats and the exit code.
     last: GenStats = .{},
 
@@ -149,7 +152,7 @@ pub const Agent = struct {
         const conv_id = try std.fmt.allocPrint(arena, "chat-{x:0>12}", .{convNonce()});
         var o: loop.Outcome = .{ .arena = .init(a.gpa) };
         errdefer o.deinit();
-        try loop.runInto(&o, env, .{ .prompt = prep.ids, .thinking = prep.thinking, .tools = tools_val, .conversation = conv_id }, sink);
+        try loop.runInto(&o, env, .{ .prompt = prep.ids, .thinking = prep.thinking, .tools = tools_val, .conversation = conv_id, .project_instructions = a.project_instructions }, sink);
         // stats from the last generation
         if (o.gens.len > 0) {
             const g = o.gens[o.gens.len - 1];
@@ -239,6 +242,7 @@ const Gen = struct {
         // harness turn: the repeat guard may end a looping reply
         const saved_guard = s.guard_repeat;
         s.guard_repeat = true;
+        s.guard_skip = repeat_guard.toolSpan(e.tok); // a tool call's body is never cut
         defer s.guard_repeat = saved_guard;
         // a long prefill stops between chunks too, not only between tokens (#4)
         const saved_hook = s.st.chunk_hook;

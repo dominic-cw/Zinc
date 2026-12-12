@@ -87,14 +87,15 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     // temp runs (no conversation) and API turns (harness_warm false) skip the warm
     // pool: a shell bound to a temp dir deleted after the call would be useless,
     // and /v1 turns stay faithful to the client (one-shot runs, no shared state).
-    // A warm-served call emits nothing (c.warm: the loop must not begin a stream);
-    // a streamed one-shot call emits the final text's prefix in order (below).
+    // Both paths stream stdout live through c.emit, under the same cap the
+    // result text gets (emitted bytes must prefix the final text).
     const use_warm = !temp and c.harness_warm and c.env.warm != null;
-    if (!use_warm) c.send("stdout:\n");
+    const header = "stdout:\n";
+    const emit_cap = c.env.max_result -| header.len;
+    c.send(header);
     var r = (if (use_warm) blk: {
-        c.warm = true;
-        break :blk c.env.warm.?.run(a, c.conversation, work, lang, try need(args, "code"), .{});
-    } else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code"), .emit = c.emit })) catch |e| switch (e) {
+        break :blk c.env.warm.?.runEmit(a, c.conversation, work, lang, try need(args, "code"), .{}, c.emit, emit_cap);
+    } else sandbox.run(a, io, .{ .workspace = work, .language = lang, .code = try need(args, "code"), .emit = tool.capEmit(a, c.emit, emit_cap) })) catch |e| switch (e) {
         error.BwrapMissing => return .{ .ok = false, .text = sandbox.missing_hint, .summary = "No sandbox" },
         else => return e,
     };

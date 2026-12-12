@@ -19,7 +19,6 @@ const K = 8;
 var N: usize = 512; // ZINC_XPF_BENCH_N: the first part's chunk
 const LH = 4; // layers in RAM
 const L = 40; // layers a chunk
-const threads = 8; // the engine's default on a 16-thread CPU
 
 const Rig = struct {
     io: std.Io,
@@ -32,7 +31,9 @@ const Rig = struct {
     cpu: Cpu,
 };
 
-pub fn run(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !u8 {
+/// threads 0: the engine's default (os.defaultThreads).
+pub fn run(io: std.Io, gpa: std.mem.Allocator, want_threads: usize, out: *std.Io.Writer) !u8 {
+    const threads = if (want_threads > 0) want_threads else @import("../sys/os.zig").defaultThreads();
     const gpu = Gpu.init(gpa, 0) catch {
         try out.writeAll("no GPU\n");
         return 1;

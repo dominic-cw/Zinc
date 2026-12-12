@@ -182,6 +182,66 @@ test "advise: the ranges are advised at handoff, before the layer's experts run"
     try testing.expect(spins < 10_000_000); // published while layer 0 has not released
 }
 
+/// The ranges advise mode advised (the leader calls it; read after tseq).
+const Advised = struct {
+    var at: [64]usize = undefined;
+    var n: std.atomic.Value(usize) = .init(0);
+    fn hook(r: []const u8) void {
+        const i = n.fetchAdd(1, .monotonic);
+        if (i < at.len) at[i] = @intFromPtr(r.ptr);
+    }
+};
+
+test "advise: RAM-tier (hot) experts are never advised, cold ones are" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const L = 3;
+    const E = 16;
+    var ls: [L]bpx.Layer = undefined;
+    for (&ls) |*l| l.* = try layer(arena.allocator(), E, 256, 128);
+    var hot: [L * E]bool = @splat(false);
+    hot[1 * E + 1] = true; // layer 1's experts 1 and 3 live in anonymous RAM
+    hot[1 * E + 3] = true;
+    hot[2 * E + 2] = true; // another layer's: no effect on layer 1
+    pf.advise_hook = Advised.hook;
+    defer pf.advise_hook = null;
+    Advised.n.store(0, .monotonic);
+    const ah = try pf.Ahead.create(testing.allocator, testing.io, &ls, &.{}, 4, 256, .{ .threads = 3, .mode = .advise });
+    defer ah.destroy();
+    ah.hot = &hot;
+    const sel = [_]u32{ 1, 2, 3, 4 };
+    ah.handoff(0, null, &sel, &sel); // posts layer 1
+    var spins: usize = 0;
+    while (ah.tseq.load(.seq_cst) != ah.gen.load(.acquire) and spins < 10_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    try testing.expect(spins < 10_000_000);
+    var want: [8][]const u8 = undefined;
+    _ = pf.ranges(ls[1], &.{ 2, 4 }, &want);
+    try testing.expectEqual(@as(usize, 8), Advised.n.load(.monotonic)); // experts 2 and 4, four ranges each
+    for (want, Advised.at[0..8]) |w, p| try testing.expectEqual(@intFromPtr(w.ptr), p);
+    try testing.expectEqual(@as(usize, 1), ah.n_threads); // the leader only: advise touches nothing
+}
+
+test "load mode still reads RAM-tier experts (into the caches)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const E = 16;
+    var ls: [2]bpx.Layer = undefined;
+    for (&ls) |*l| l.* = try layer(arena.allocator(), E, 256, 128);
+    var hot: [2 * E]bool = @splat(true); // a whole-copy tier: every expert hot
+    const ah = try pf.Ahead.create(testing.allocator, testing.io, &ls, &.{}, 4, 256, .{ .threads = 3 });
+    defer ah.destroy();
+    try testing.expectEqual(@as(usize, 3), ah.n_threads);
+    ah.hot = &hot;
+    const sel = [_]u32{ 1, 2, 3, 4 };
+    ah.handoff(0, null, &sel, &sel);
+    for (ah.job.skip) |w| try testing.expectEqual(@as(u64, 0), w); // the caller wrote job: no race
+    ah.release();
+    var spins: usize = 0;
+    while (ah.done.load(.acquire) != ah.gen.load(.acquire) and spins < 10_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    try testing.expect(spins < 10_000_000);
+    try testing.expectEqual(@as(usize, 16), ah.n_rg); // all four experts touched
+}
+
 test "auto-enable: gated on resident experts and 8+ physical cores; env overrides both ways" {
     const gpa = testing.allocator;
     const rot = @import("rot_test.zig");
@@ -281,6 +341,8 @@ test "auto-enable: gated on resident experts and 8+ physical cores; env override
     try testing.expect(got != null);
     defer slot2.deinit();
     try testing.expectEqual(pf.Mode.advise, got.?.o.mode);
+    try testing.expectEqual(@as(usize, 1), got.?.n_threads); // no touchers in advise mode
+    try testing.expect(got.?.hot != null and got.?.hot.?.ptr == t.hot.ptr); // the tier's hot bits
     // ZINC_PREFETCH=0 is the documented off switch, even with a partial tier
     _ = setenv("ZINC_PREFETCH", "0", 1);
     var slot3: pf.Slot = .{};

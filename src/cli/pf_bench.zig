@@ -371,7 +371,8 @@ fn attnParts(gpa: std.mem.Allocator, pool: *Pool, gpu: ?*Gpu, rnd: std.Random, n
                 const PfSel = @import("../engine/pf_sel.zig").PfSel;
                 var slot: ?*PfSel = null;
                 defer if (slot) |y| y.deinit();
-                if (try PfSel.take(&slot, gpa, gpu.?, &c, &as, p0 + n, n)) |y| {
+                // (cap tot: gr holds the largest chunk's groups too, and keysUp sends them all)
+                if (try PfSel.take(&slot, gpa, gpu.?, &c, &as, tot, n)) |y| {
                     t_gsel = 1e9;
                     for (0..3) |_| {
                         try B.syncStream(gpu.?.stream);

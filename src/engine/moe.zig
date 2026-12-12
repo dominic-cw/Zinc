@@ -565,12 +565,10 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
             expertBp(j.c, j.bp, j.sel[i], j.aq, j.sum, j.scale, j.st.moe_gu[i * 2 * j.c.moe_inter ..][0 .. 2 * j.c.moe_inter], j.st.moe_y[i * j.c.hidden_size ..][0..j.c.hidden_size]);
         }
     };
-    // (timed by the caller, moe.step) The env override is cached once; the default is
-    // derived from THIS call's pool every time, never from the first caller's pool.
-    const np = parts orelse (if (libc.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch defaultParts(st.pool) else defaultParts(st.pool));
+    // (timed by the caller, moe.step) The default follows THIS call's pool and expert count.
+    const dp = defaultParts(st.pool, sel.len);
+    const np = if (libc.getenv("ZINC_EXPERT_PARTS")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch dp else dp;
     if (np > 1) {
-        // each expert's rows in parts (zn bench experts, 8 threads: 2 beat 1 and 4; a 4-core
-        // pool gets 1 -- 8 experts already fill it and each extra part redoes the activation)
         bpx.experts(st.pool, bp, sel, aq[0..H], sum[0..na], scale[0..na], c.moe_inter, H, np, st.moe_gu[0 .. sel.len * 2 * c.moe_inter], st.moe_y[0 .. sel.len * H]);
         return;
     }
@@ -579,39 +577,33 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
     if (st.pool) |pl| pl.run(sel.len, &job, Job.work) else for (0..sel.len) |i| Job.work(&job, i);
 }
 
-/// Row ranges per expert in decode (ZINC_EXPERT_PARTS; default 2, or 1 on a pool of <= 4
-/// threads: fewer, larger tasks, and no activation redone per part). Only the env
-/// override is cached; the default follows each call's pool (tests swap pools).
-var parts: ?usize = null;
-
-fn defaultParts(pool: ?*@import("pool.zig").Pool) usize {
+/// Row ranges per expert in decode (ZINC_EXPERT_PARTS overrides).
+/// Pools of 5+ threads: 2 (zn bench experts, 8 threads: 2 beat 1 and 4). Pools of <= 4:
+/// from this layer's nc CPU experts (0-8 with the VRAM cache), min(4, ceil(8 / nc)): 1 at 8,
+/// 2 at 4-7, 3 at 3, 4 at 1-2. One task an expert left 1-3 experts on 1-3 of 4 cores and made
+/// 5 cost about what 8 cost (CPU audit 12-11, F2). No pool, no workers or no experts: 1.
+fn defaultParts(pool: ?*@import("pool.zig").Pool, nc: usize) usize {
     const p = pool orelse return 1;
-    return if (p.threads.len + 1 >= 5) 2 else 1;
+    if (p.threads.len == 0 or nc == 0) return 1;
+    if (p.threads.len + 1 >= 5) return 2;
+    return @min(4, (8 + nc - 1) / nc);
 }
 
-const Parts = struct {
-    // test seam: what bpStep would use for this pool, env aside and cache aside
-    fn testDefault(pool: ?*@import("pool.zig").Pool) usize {
-        return if (parts) |n| n else defaultParts(pool);
-    }
-};
-
-test "audit-parts: decode parts follow this call's pool, not the first caller's" {
+test "audit-parts: decode parts follow this call's pool and expert count" {
     const P = @import("pool.zig").Pool;
-    // two real pools: 4 threads -> 1 part, 8 threads -> 2 parts, in either order
+    const g1 = try P.create(std.testing.allocator, std.testing.io, 1);
+    defer g1.destroy();
     const g4 = try P.create(std.testing.allocator, std.testing.io, 4);
     defer g4.destroy();
     const g8 = try P.create(std.testing.allocator, std.testing.io, 8);
     defer g8.destroy();
-    try std.testing.expectEqual(@as(usize, 1), defaultParts(g4));
-    try std.testing.expectEqual(@as(usize, 2), defaultParts(g8));
-    try std.testing.expectEqual(@as(usize, 1), defaultParts(null));
-    // the env cache must not freeze a pool-derived value
-    const saved = parts;
-    defer parts = saved;
-    parts = null;
-    try std.testing.expectEqual(@as(usize, 1), Parts.testDefault(g4));
-    try std.testing.expectEqual(@as(usize, 2), Parts.testDefault(g8));
+    // 4 threads: nc 0..8 -> parts
+    for ([_]usize{ 1, 4, 4, 3, 2, 2, 2, 2, 1 }, 0..) |want, nc| {
+        try std.testing.expectEqual(want, defaultParts(g4, nc));
+        try std.testing.expectEqual(@as(usize, if (nc == 0) 1 else 2), defaultParts(g8, nc));
+        try std.testing.expectEqual(@as(usize, 1), defaultParts(g1, nc));
+        try std.testing.expectEqual(@as(usize, 1), defaultParts(null, nc));
+    }
 }
 
 /// One expert: y = down(silu(gate) * up) with int8 activations.

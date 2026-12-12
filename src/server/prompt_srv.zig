@@ -97,7 +97,7 @@ test "/v1: an API turn gets no Zinc prompt, whatever the saved settings" {
     const body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Mine.\"},{\"role\":\"user\",\"content\":\"hi\"}]}";
     const req = try std.fmt.allocPrint(a, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\ncontent-length: {d}\r\n\r\n{s}", .{ body.len, body });
     try std.testing.expect(try forApi(a, cfg, req) == null);
-    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"api\":true}}", null);
+    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"api\":true}}", null, .{});
     try std.testing.expect(try forApi(a, cfg, req) == null); // prompt.api no longer reaches /v1
     try std.testing.expect(try forApi(a, cfg, "GET /v1/models HTTP/1.1\r\n\r\n") == null);
 }
@@ -132,7 +132,7 @@ test "the switch: off sends no prompt and no runtime block; the tools' rules sta
     const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const cfg: http.ServerConfig = .{ .io = io, .home = home };
     try std.testing.expect(std.mem.indexOf(u8, (try handle(a, cfg, "GET", "/zinc/system-prompt")).?.body, "\"runtime\":\"Runtime facts") != null);
-    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"enabled\":false}}", null);
+    _ = try settings_api.handle(a, io, home, "PUT", "/zinc/settings", "{\"prompt\":{\"enabled\":false}}", null, .{});
     const got = (try handle(a, cfg, "GET", "/zinc/system-prompt")).?.body;
     try std.testing.expect(std.mem.indexOf(u8, got, "\"system\":\"\",\"runtime\":\"\"") != null);
     try std.testing.expect(try handle(a, cfg, "PUT", "/zinc/system-prompt") == null);

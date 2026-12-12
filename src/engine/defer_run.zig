@@ -4,10 +4,11 @@
 const std = @import("std");
 const bpx = @import("bpx.zig");
 const silu = @import("math.zig").siluX;
-const Pool = @import("pool.zig").Pool;
+const pool_mod = @import("pool.zig");
+const Pool = pool_mod.Pool;
+const Spin = pool_mod.Spin;
 
 pub const max_n = 16; // experts a row
-const spin_limit = 40000; // as Pool: bridges a layer's GPU phase
 const closed: u64 = std.math.maxInt(u32);
 const U32 = std.atomic.Value(u32);
 
@@ -184,14 +185,12 @@ pub const Runner = struct {
     /// Wait for the last kick's experts.
     pub fn join(r: *Runner) void {
         if (r.pool) |p| return p.finish();
-        var spins: u32 = 0;
+        var s = Spin.init(@import("../sys/os.zig").monoNs);
         while (true) {
             const d = r.done.load(.acquire);
             if (d == r.n.load(.monotonic)) return;
-            if (spins < spin_limit) {
-                spins += 1;
-                std.atomic.spinLoopHint();
-            } else r.io.futexWaitUncancelable(u32, &r.done.raw, d);
+            if (!s.expired()) continue;
+            r.io.futexWaitUncancelable(u32, &r.done.raw, d);
         }
     }
 
@@ -213,12 +212,10 @@ pub const Runner = struct {
     fn worker(r: *Runner) void {
         var seen: u32 = 0;
         while (true) {
-            var spins: u32 = 0;
+            var s = Spin.init(@import("../sys/os.zig").monoNs);
             while (r.epoch.load(.acquire) == seen) {
-                if (spins < spin_limit) {
-                    spins += 1;
-                    std.atomic.spinLoopHint();
-                } else r.io.futexWaitUncancelable(u32, &r.epoch.raw, seen);
+                if (!s.expired()) continue;
+                r.io.futexWaitUncancelable(u32, &r.epoch.raw, seen);
             }
             seen = r.epoch.load(.acquire);
             if (r.stop) return;

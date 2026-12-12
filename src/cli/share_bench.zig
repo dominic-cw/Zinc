@@ -166,10 +166,13 @@ fn gpuLabel(io: std.Io, a: std.mem.Allocator, gpu_up: bool, pf: *const @import("
         if (hal.Backend.info()) |d| {
             const name = a.dupe(u8, d.nameSlice()) catch d.nameSlice();
             const vram = @as(f64, @floatFromInt(d.vram_total)) / gib;
-            if (hal.vulkan()) {
-                var buf: [512]u8 = undefined;
-                const desc = @import("../gpu/vulkan.zig").Backend.describe(&buf);
-                return std.fmt.allocPrint(a, "{s}, {d:.1} GiB VRAM, Vulkan ({s})", .{ name, vram, desc }) catch name;
+            // comptime: a Debug Mac build keeps the call, and vulkan_hal.c is empty there
+            if (comptime !hal.metal) {
+                if (hal.vulkan()) {
+                    var buf: [512]u8 = undefined;
+                    const desc = @import("../gpu/vulkan.zig").Backend.describe(&buf);
+                    return std.fmt.allocPrint(a, "{s}, {d:.1} GiB VRAM, Vulkan ({s})", .{ name, vram, desc }) catch name;
+                }
             }
             if (comptime hal.metal) { // Metal's Backend has no HIP or CUDA fields
                 return std.fmt.allocPrint(a, "{s}, {d:.1} GiB unified memory, Metal", .{ name, vram }) catch name;
@@ -344,7 +347,13 @@ fn prog(err: *std.Io.Writer, comptime fmt: []const u8, args: anytype) !void {
     try err.flush();
 }
 
-pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err_in: *std.Io.Writer) !u8 {
+    // model paths (relative ones too, which the scrubber keeps) and the load lines are the
+    // user's: they go out unmirrored, never into a telemetry ring (main passes its Tee)
+    var ub: [512]u8 = undefined;
+    var un = @import("telemetry.zig").Unmirrored.init(err_in, &ub);
+    defer un.w.flush() catch {};
+    const err = &un.w;
     const saved_current = engine.placement.current;
     const saved_mtp = engine.placement.mtp_pending;
     const saved_cap = @import("../engine/attn_dev.zig").max_cap;
@@ -365,8 +374,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         try err.flush();
         return 4;
     }
-    const cpus = std.Thread.getCpuCount() catch 16;
-    const threads = if (o.threads > 0) o.threads else if (@import("../sys/os.zig").darwin) @import("../sys/os.zig").defaultThreads() else @max(1, cpus / 2);
+    const threads = if (o.threads > 0) o.threads else @import("../sys/os.zig").defaultThreads();
 
     // Load exactly as `zn gen` / `zn bench model` do; its messages go to stderr.
     var log: std.Io.Writer.Allocating = .init(a);
@@ -582,6 +590,24 @@ test "share without a model is a clear error, nothing on stdout" {
     try testing.expectEqual(@as(usize, 0), out.written().len);
     try testing.expect(std.mem.indexOf(u8, err.written(), "no model") != null);
     try testing.expect(std.mem.indexOf(u8, err.written(), "zn pull") != null);
+}
+
+test "share: a model path given to bench --share stays out of the telemetry ring" {
+    const testing = std.testing;
+    const tel = @import("telemetry.zig");
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    var teeb: [256]u8 = undefined;
+    var tee = tel.Tee.init(&sink.writer, &teeb); // main's stderr
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const rc = try run(testing.io, testing.allocator, &.{ "--model", "my-models/zn-share-secret-xyz" }, &out.writer, &tee.w);
+    try testing.expect(rc != 0);
+    try tee.w.flush();
+    const ring = try tel.ringText(testing.allocator);
+    defer testing.allocator.free(ring);
+    try testing.expect(std.mem.indexOf(u8, ring, "zn-share-secret-xyz") == null);
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "zn-share-secret-xyz") != null); // still printed
 }
 
 test "share --dry runs the tiny model end to end, markdown only on stdout" {

@@ -70,6 +70,7 @@ const IntelDev = extern struct {
     device_id: u32,
 };
 
+const watch = @import("init_watch.zig");
 extern "c" fn zinc_rocm_device_count() c_int;
 extern "c" fn zinc_rocm_device_info(ordinal: c_int, out: *RocmDev) bool;
 extern "c" fn zinc_intel_device_count() c_int;
@@ -82,6 +83,12 @@ pub const GpuDevice = struct {
     vram_total: u64,
     vram_free: u64,
     nv_gen: NvidiaGen = .legacy,
+    cc: c_int = 0,
+
+    /// A CUDA card zn can run kernels on (compute 6.1+); other vendors: true.
+    pub fn usable(self: *const GpuDevice) bool {
+        return self.vendor != .nvidia_cuda or self.cc >= hal.min_cc;
+    }
 
     pub fn nameSlice(self: *const GpuDevice) []const u8 {
         return std.mem.sliceTo(&self.name, 0);
@@ -100,31 +107,31 @@ pub fn discoverAll(alloc: std.mem.Allocator) ![]GpuDevice {
     var list: std.ArrayList(GpuDevice) = .empty;
     errdefer list.deinit(alloc);
 
-    // 1. NVIDIA CUDA devices (0..15)
-    var ord: c_int = 0;
-    while (ord < 16 and !hal.metal) : (ord += 1) {
-        if (!hal.Backend.init(ord)) break;
-        if (hal.Backend.info()) |d| {
+    // 1. NVIDIA CUDA devices: enumerate without a context per card (hal).
+    if (!hal.metal and !hal.vulkan()) {
+        var buf: [16]hal.Cand = undefined;
+        const cs = hal.Backend.candidates(&buf);
+        for (cs) |c| {
             var name: [128]u8 = @splat(0);
-            @memcpy(&name, &d.name);
+            @memcpy(&name, &c.name);
             try list.append(alloc, .{
                 .vendor = .nvidia_cuda,
-                .ordinal = @intCast(ord),
+                .ordinal = @intCast(c.ordinal),
                 .name = name,
-                .vram_total = d.vram_total,
-                .vram_free = d.vram_free,
-                .nv_gen = NvidiaGen.fromComputeCap(d.cc_major, d.cc_minor),
+                .vram_total = c.vram_total,
+                .vram_free = c.vram_free,
+                .nv_gen = NvidiaGen.fromComputeCap(@divTrunc(c.cc, 10), @mod(c.cc, 10)),
+                .cc = c.cc,
             });
         }
-        hal.Backend.shutdown();
     }
 
     // 2. AMD ROCm HIP devices
-    const n_rocm = zinc_rocm_device_count();
+    const n_rocm = watch.run(.other, zinc_rocm_device_count, .{});
     var r: c_int = 0;
     while (r < n_rocm) : (r += 1) {
         var rd: RocmDev = undefined;
-        if (zinc_rocm_device_info(r, &rd)) {
+        if (watch.run(.other, zinc_rocm_device_info, .{ r, &rd })) {
             try list.append(alloc, .{
                 .vendor = .amd_rocm,
                 .ordinal = @intCast(r),
@@ -136,11 +143,11 @@ pub fn discoverAll(alloc: std.mem.Allocator) ![]GpuDevice {
     }
 
     // 3. Intel Level Zero devices
-    const n_intel = zinc_intel_device_count();
+    const n_intel = watch.run(.other, zinc_intel_device_count, .{});
     var ii: c_int = 0;
     while (ii < n_intel) : (ii += 1) {
         var id: IntelDev = undefined;
-        if (zinc_intel_device_info(ii, &id)) {
+        if (watch.run(.other, zinc_intel_device_info, .{ ii, &id })) {
             try list.append(alloc, .{
                 .vendor = .intel_ze,
                 .ordinal = @intCast(ii),

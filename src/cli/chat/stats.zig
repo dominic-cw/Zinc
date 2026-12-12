@@ -15,7 +15,7 @@ pub fn line(buf: []u8, s: Stats, width: usize) []const u8 {
     const ctx = .{ count(&a, s.context), count(&b, s.limit) };
     const first = if (s.ttft_ns > 0) s.ttft_ns else s.prefill_ns;
     const ttft = @as(f64, @floatFromInt(first)) / 1e9;
-    const flag = if (s.interrupted) "  stopped" else if (s.truncated) "  cut" else if (s.answered_now) "  answered now" else if (s.think_cut) "  thinking capped" else "";
+    const flag = if (s.interrupted) "  stopped" else if (s.context_full) "  cut: context full" else if (s.truncated) "  cut" else if (s.answered_now) "  answered now" else if (s.think_cut) "  thinking capped" else "";
     const pct: u64 = if (s.drafted == 0) 0 else s.accepted * 100 / s.drafted;
     var tmp: [256]u8 = undefined;
     var mid: [256]u8 = undefined;

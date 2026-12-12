@@ -228,19 +228,26 @@ test "read-ahead: a running draft forbids the swap, nothing is stored, the send 
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     try http.writeAll(fds[1], dreq);
+    // Hold the scheduler before the draft is filed, and wait out a tick already
+    // running: the draft stays queued (running() counts a queued draft) and cannot
+    // finish (it reuses the slot's whole history, so one tick would complete it
+    // before the send's swap check). Holding only after running() raced: when no
+    // tick had admitted the draft yet, its own queued ticket made waiting() nonzero
+    // below, the hold was released at once and the draft could end first.
+    sched.hold.store(true, .release);
+    defer sched.hold.store(false, .release); // an early return must not leave it held
+    sched.pause();
+    sched.unpause();
     const dth = try std.Thread.spawn(.{}, http.testConnection, .{ gpa, cfg, fds[0] });
-    // wait until the draft's ticket is filed (running()), then send: the send's
-    // pre-turn compaction must see the draft and store nothing. Hold the scheduler
-    // so the draft cannot finish (it reuses the slot's whole history, so it would
-    // otherwise complete during the send's token count); release it once the send's
-    // own ticket is filed, i.e. after its swap check.
+    // wait until the draft's ticket is filed, then send: the send's pre-turn
+    // compaction must see the draft and store nothing; release the hold once the
+    // send's own ticket is filed too, i.e. after its swap check.
     const draft = @import("draft.zig");
     var waited: usize = 0;
-    while (!draft.running(r.id)) : (waited += 1) {
+    while (!draft.running(r.id) or sched.waiting() < 1) : (waited += 1) {
         if (waited > 30_000) return error.Timeout;
         std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     }
-    sched.hold.store(true, .release);
     const Sender = struct {
         r: *ct.Rig,
         cfg: http.ServerConfig,
@@ -257,7 +264,7 @@ test "read-ahead: a running draft forbids the swap, nothing is stored, the send 
     var sender: Sender = .{ .r = &r, .cfg = cfg, .text = text };
     const sth = try std.Thread.spawn(.{}, Sender.run, .{&sender});
     waited = 0;
-    while (sched.waiting() == 0) : (waited += 1) {
+    while (sched.waiting() < 2) : (waited += 1) { // the draft's ticket and the send's
         if (waited > 30_000) return error.Timeout;
         std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     }

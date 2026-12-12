@@ -20,6 +20,7 @@ const chat = @import("../tok/chat.zig");
 const agent_api = @import("agent_api.zig");
 const turn_mode = @import("turn_mode.zig");
 const think_req = @import("think_req.zig");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const think_level = @import("../tok/think_level.zig");
 const sampler = @import("../tok/sampler.zig");
 const loop = tools.loop;
@@ -49,6 +50,9 @@ pub const Request = struct {
     tools_opt: turn_mode.ApiTools = .none,
     /// API opt-in to Zinc Auto thinking (X-Zinc-Think: auto); harness turns always may.
     think_auto: bool = false,
+    /// AGENTS.md/CLAUDE.md project instructions are in the prompt: the turn
+    /// starts tainted (the injection gate in loop.zig).
+    project_instructions: bool = false,
 };
 
 /// Whether this /v1/chat/completions request runs zn's tools: only on an explicit opt-in
@@ -58,7 +62,12 @@ pub fn wants(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
     // an arena: classify parses leaky; alloc is the request arena and dies with it
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    return turn_mode.classify(arena.allocator(), req).tools != .none;
+    return wantsTurn(cfg, turn_mode.classify(arena.allocator(), req));
+}
+
+/// wants, for a request classified already.
+pub fn wantsTurn(cfg: http.ServerConfig, t: turn_mode.Turn) bool {
+    return cfg.tools != null and t.tools != .none;
 }
 
 /// This API request's opt-in (above), for chatTurn's gating.
@@ -116,7 +125,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     if (root_v != .object) return error.InvalidRequest;
     var root = root_v.object;
     const conv = if (req.conversation.len > 0) req.conversation else try freshId(a, cfg.io);
-    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness, .doom_guard = turn_mode.features(.{ .mode = req.mode }).repeat_guard };
+    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness, .doom_guard = turn_mode.features(.{ .mode = req.mode }).doom_guard };
     var list: []Value = undefined;
     if (req.api == .openai) {
         // harness only: an API turn renders exactly what the client sent (no prefetch)
@@ -164,14 +173,19 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
-    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg, .turn = .{ .mode = req.mode, .api = req.api, .think_auto = req.think_auto }, .harness = feats.repeat_guard };
+    var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg, .turn = .{ .mode = req.mode, .api = req.api, .think_auto = req.think_auto }, .guard_repeat = feats.repeat_guard };
     defer gen.releaseHeld();
     var e = env;
     e.gen = .{ .ctx = &gen, .step = Gen.step };
     // streamed prefill is harness-only (item 7): /v1 opt-in turns stay faithful
     const harness_turn = turn_mode.features(.{ .mode = req.mode }).zinc_prompt or req.mode == .harness;
     if (harness_turn) e.prefill = .{ .ctx = &gen, .begin = Gen.pfBegin, .try_begin = Gen.pfTryBegin, .feed = Gen.pfFeed, .finish = Gen.pfFinish, .release_for_tool = Gen.pfReleaseForTool, .rollback = Gen.pfRollback };
-    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv, .user = try think_level.typedUser(a, root) }, sink);
+    // zn chat against a server says when its prompt carries AGENTS.md/CLAUDE.md
+    // (the server cannot tell them from a user's own system text); it can only
+    // add taint, so the client's word is safe to take
+    const zpi = root.get("zinc_project_instructions");
+    const project = req.project_instructions or (zpi != null and zpi.? == .bool and zpi.?.bool);
+    try loop.runInto(&o, e, .{ .prompt = prompt.ids, .thinking = prompt.thinking, .tools = merged, .conversation = conv, .user = try think_level.typedUser(a, root), .project_instructions = project }, sink);
     return o;
 }
 
@@ -241,7 +255,8 @@ const Gen = struct {
     head_tools: usize = 0,
     thinking: bool,
     seed: u64,
-    harness: bool = false,
+    /// The repeat guard (turn_mode.features): a looping reply ends (an API turn: length).
+    guard_repeat: bool = false,
     n: u64 = 0,
     fit: ?usize = null, // the fit count of a refused step (Session.last_fit)
     // streaming prefill (loop.Prefiller, harness turns only): serial mode
@@ -254,7 +269,8 @@ const Gen = struct {
     stream_fixed: [3]usize = .{ 0, 0, 0 },
     stream_fed: usize = 0,
     grow_t: ?*@import("lane.zig").Ticket = null,
-    grow_released: bool = false,
+    grow_released: bool = false, // parked while the tool runs; pfFinish/step take it back
+    grow_park_pending: bool = false, // release_for_tool fired before any ticket existed
 
     fn releaseHeld(g: *Gen) void {
         if (g.grow_t != null) {
@@ -281,24 +297,37 @@ const Gen = struct {
     fn cancelGrow(g: *Gen) void {
         const t = g.grow_t orelse return;
         g.grow_t = null;
+        const ga = if (g.cfg.scheduler) |s| s.gpa else g.gpa;
         if (g.grow_released) {
-            // parked: ask back first so the scheduler retires it (releases
-            // its stash/buffers) instead of leaking a live ticket
             t.take();
-            t.want_back = true;
-            t.lock.unlock();
-            g.waitGrow(t);
-            const ga = g.schedGpa();
-            ga.destroy(t);
-            g.grow_released = false;
-            return;
+            if (t.parked and !t.slot_released) {
+                // the park never landed (parkGrows has not run): cancel it
+                // here and take the normal rollback path below
+                t.parked = false;
+                t.want_back = false;
+                t.lock.unlock();
+            } else if (t.parked and t.slot_released) {
+                // truly parked: retire without touching any slot, and set
+                // cancel too, so a tick that re-admits it finishes it at
+                // once instead of leaving it live (unparkGrows' error path
+                // made the same retire; finish() on a released slot would
+                // touch another request's session)
+                t.want_back = true;
+                t.cancel.store(true, .release);
+                t.lock.unlock();
+                g.waitGrow(t);
+                ga.destroy(t);
+                g.grow_released = false;
+                return;
+            } else {
+                t.lock.unlock(); // already back on a slot: normal rollback
+            }
         }
         t.take();
         t.rollback = true;
         t.lock.unlock();
         t.cancel.store(true, .release);
         g.waitGrow(t);
-        const ga = if (g.cfg.scheduler) |s| s.gpa else g.gpa;
         ga.destroy(t);
         g.grow_released = false;
     }
@@ -378,6 +407,13 @@ const Gen = struct {
             owned0_owned = false;
             ga.free(owned0);
             t_owned = false;
+            // the tool is already running (release_for_tool fired before this
+            // ticket existed): park at once, so the slot is not held for the run
+            if (g.grow_park_pending) {
+                g.grow_park_pending = false;
+                s.releaseGrow(t);
+                g.grow_released = true;
+            }
             g.stream_fed += prompt.len -| started;
             return;
         }
@@ -419,6 +455,9 @@ const Gen = struct {
         const g: *Gen = @ptrCast(@alignCast(ctx));
         g.stream_fed += ids.len;
         if (g.grow_t) |t| {
+            // main's model: the slot comes back at the first output (and on
+            // each feed), so prefilling overlaps the rest of the tool run;
+            // park only while the tool is silent (release_for_tool, above)
             const ga = g.schedGpa();
             if (g.grow_released) try g.reacquire();
             t.take();
@@ -447,8 +486,14 @@ const Gen = struct {
 
     fn pfReleaseForTool(ctx: *anyopaque) void {
         const g: *Gen = @ptrCast(@alignCast(ctx));
-        const t = g.grow_t orelse return;
         const s = g.cfg.scheduler orelse return;
+        // No ticket yet (the streamer begins lazily at the first emitted byte,
+        // after this fires): arm the park for pfTryBegin, which creates the
+        // ticket and parks it before feeding anything.
+        const t = g.grow_t orelse {
+            g.grow_park_pending = true;
+            return;
+        };
         if (g.grow_released) return;
         s.releaseGrow(t);
         g.grow_released = true;
@@ -491,6 +536,7 @@ const Gen = struct {
     fn pfRollback(ctx: *anyopaque) void {
         const g: *Gen = @ptrCast(@alignCast(ctx));
         g.stream_fed = 0;
+        g.grow_park_pending = false;
         if (g.grow_t != null) {
             g.cancelGrow();
             return;
@@ -540,19 +586,21 @@ const Gen = struct {
         var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() }; // (ttft: from the step's start)
         lm.generation_usage = &usage;
         defer lm.generation_usage = null;
-        var think = try think_req.budgetFor(a, g.tok, root, g.thinking, g.turn);
+        var think = try think_req.budgetFor(a, g.tok, root, g.thinking, g.turn, http.thinkClock());
         if (sink.answer_now != null and think != null) think.?.answer_now = sink.answer_now;
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
         var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
-        // harness turns only (turn_mode): the repeat guard may end a looping reply
-        lm.guard_repeat = g.harness;
+        // the repeat guard may end a looping reply (harness and API turns, turn_mode)
+        lm.guard_repeat = g.guard_repeat;
+        lm.guard_skip = repeat_guard.toolSpan(g.tok); // a tool call's body is never cut
         defer lm.guard_repeat = false;
         _ = lm.generateStream(a, prompt, g.gp.max_tokens, im_end, g.gp.sample, &live, Live.onToken) catch |e| {
             g.fit = lm.last_fit;
             http.noteFrontFit(lm.last_fit);
             if (e != error.StopSequence) return e;
         };
+        http.noteRate(usage);
         try live.dec.feed(live.filt.rest(), &live, Live.onEvent);
         try live.dec.flush(&live, Live.onEvent);
         if (live.filt.hit != null or live.stopped) live.calls.clearRetainingCapacity(); // a stop string ends the turn
@@ -560,7 +608,7 @@ const Gen = struct {
         if (asked) live.calls.clearRetainingCapacity(); // the bridge closed the thinking: this reply is the answer
         const reused_out = lm.reused_tokens -| g.stream_fed;
         g.stream_fed = 0;
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool, .answered_now = asked, .stop = live.filt.hit, .reused = reused_out, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
+        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool or (lm.looping and g.turn.mode == .api), .answered_now = asked, .stop = live.filt.hit, .reused = reused_out, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
     }
 };
 

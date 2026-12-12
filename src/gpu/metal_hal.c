@@ -187,6 +187,7 @@ typedef struct {
     uint64_t vram_total, vram_free;
     int cc_major, cc_minor, sm_count, warp_size;
     bool has_int8_dot, has_fp16_mma;
+    uint32_t mem_clock_khz, mem_bus_bits; /* 0: unknown */
 } DevInfo;
 
 bool zinc_mtl_mem_info(uint64_t *free_, uint64_t *total) {

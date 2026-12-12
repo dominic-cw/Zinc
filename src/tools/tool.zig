@@ -215,6 +215,31 @@ pub fn capBytes(s: []const u8, max: usize) usize {
     return n;
 }
 
+/// `emit` capped at `cap` bytes on a UTF-8 boundary (as capBytes), so streamed
+/// stdout stays a prefix of the clipped result; null when `cap` is 0. Once the
+/// cap binds (a sequence straddling it included) nothing more is emitted: a
+/// later chunk would leave a hole. Lives in `arena` (the call's).
+pub fn capEmit(arena: std.mem.Allocator, emit: ?Ctx.Emit, cap: usize) ?Ctx.Emit {
+    const e = emit orelse return null;
+    if (cap == 0) return null;
+    const C = struct {
+        inner: Ctx.Emit,
+        cap: usize,
+        fed: usize = 0,
+        fn put(ctx: *anyopaque, bytes: []const u8) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            if (c.fed >= c.cap) return;
+            const room = c.cap - c.fed;
+            const n = capBytes(bytes, room);
+            if (n > 0) c.inner.put(bytes[0..n]);
+            c.fed = if (bytes.len >= room) c.cap else c.fed + n;
+        }
+    };
+    const c = arena.create(C) catch return null;
+    c.* = .{ .inner = e, .cap = cap };
+    return .{ .ctx = c, .f = C.put };
+}
+
 pub fn str(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = args.get(key) orelse return null;
     return if (v == .string) v.string else null;
@@ -227,6 +252,25 @@ pub fn int(args: std.json.ObjectMap, key: []const u8) ?i64 {
         .string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " "), 10) catch null,
         else => null,
     };
+}
+
+test "capEmit: a sequence straddling the cap ends emission, no hole after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Sink = struct {
+        fn f(ctx: *anyopaque, bytes: []const u8) void {
+            const b: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx));
+            b.appendSlice(std.testing.allocator, bytes) catch {};
+        }
+    };
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(std.testing.allocator);
+    const e = capEmit(arena.allocator(), .{ .ctx = &got, .f = Sink.f }, 4).?;
+    e.put("abc");
+    e.put("\xc3\xa9x"); // room 1 lands inside the 2-byte sequence: cut before it
+    e.put("yz"); // past the cut: emitting it would skip the sequence
+    try std.testing.expectEqualStrings("abc", got.items);
+    try std.testing.expect(capEmit(arena.allocator(), .{ .ctx = &got, .f = Sink.f }, 0) == null);
 }
 
 test "registry values carry the schema" {

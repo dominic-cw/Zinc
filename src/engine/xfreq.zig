@@ -71,7 +71,8 @@ pub fn save(x: *const XCache) void {
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = b }) catch {};
 }
 
-/// At start, before any step: counts from the file, each layer's slots filled with its top.
+/// At start, before any step: counts from the file, each layer's slots filled with its top,
+/// and the RAM tier's scores from the rest (memory audit 12-11: it started empty).
 pub fn load(x: *XCache, layers: []const ?bpx.Layer) void {
     model_cache = x;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -82,6 +83,17 @@ pub fn load(x: *XCache, layers: []const ?bpx.Layer) void {
     if (!decode(b, x, x.s.cnt)) return;
     @memset(x.s.at, x.s.token);
     seed(x, layers) catch {};
+    const t = @import("xtier.zig").current orelse return;
+    const prior = x.gpa.alloc(f32, x.layers * x.experts) catch return;
+    defer x.gpa.free(prior);
+    tierSeed(x, prior);
+    t.seed(prior);
+}
+
+/// The saved counts of the experts the CPU will run: 0 for a seeded slot or a resident
+/// layer (the tier would only hold a second copy of what VRAM serves).
+fn tierSeed(x: *const XCache, out: []f32) void {
+    for (out, 0..) |*v, i| v.* = if (x.resident(i / x.experts) or x.s.slot_of[i] >= 0) 0 else x.s.cnt[i];
 }
 
 fn seed(x: *XCache, layers: []const ?bpx.Layer) !void {
@@ -154,6 +166,22 @@ test "decode refuses a NaN, an inf and a -1, leaving out untouched; encode of a 
     defer t.allocator.free(nb);
     var got: [8]f32 = undefined;
     try t.expect(decode(nb, &x, &got) and got[6] == 0);
+}
+
+test "the tier is seeded with what VRAM does not hold" {
+    const t = std.testing;
+    var x: XCache = undefined;
+    x.layers = 2;
+    x.experts = 4;
+    x.s = try @import("xslots.zig").Slots.init(t.allocator, 4, &.{ 1, 1 }, .{ .half = 1e9 });
+    defer x.s.deinit(t.allocator);
+    var res = [_]hal.DevPtr{ 1, 0 }; // layer 0 resident
+    x.res = &res;
+    for (x.s.cnt, 0..) |*c, i| c.* = @floatFromInt(i + 1);
+    x.s.slot_of[5] = 0; // layer 1, expert 1 has a slot
+    var got: [8]f32 = undefined;
+    tierSeed(&x, &got);
+    try t.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 5, 0, 7, 8 }, &got);
 }
 
 test "only the model's cache saves (an MTP head's would overwrite its counts)" {

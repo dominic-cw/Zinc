@@ -209,6 +209,58 @@ test "trunk cache: conversion and cached-read speed (ZINC_BENCH_STARTUP=1)" {
     }
 }
 
+test "trunk cache: a package's q8r64 trunk is used directly, a raw checkpoint's is cached" {
+    const a = testing.allocator;
+    const rows = 32;
+    const cols = 128;
+    const rb = @import("mat.zig").q8RowBytes(cols);
+    const data = try a.alloc(u8, rows * rb);
+    defer a.free(data);
+    for (data, 0..) |*v, i| v.* = @truncate(i * 37 + 11);
+    const m: Mat = .{ .enc = .q8r64, .rows = rows, .cols = cols, .data = data };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/gpu", .{tmp.sub_path});
+    defer a.free(dir);
+    tc.source_is_package = true;
+    defer tc.source_is_package = false;
+    const pkg = try tc.Cache.open(a, testing.io, dir, 7, &.{data});
+    defer pkg.deinit();
+    var hold: ?[]u8 = null;
+    const got = try tc.q8Rows(a, pkg, &.{m}, 6, rb, &hold);
+    try testing.expectEqualSlices(u8, data, got);
+    try testing.expectEqual(@as(u64, 0), pkg.stats.written);
+    pkg.finish();
+    const pkg_file = try std.fmt.allocPrint(a, "{s}/{x:0>16}.bin", .{ dir, @as(u64, 7) });
+    defer a.free(pkg_file);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, pkg_file, .{}));
+    tc.source_is_package = false;
+    const raw = try tc.Cache.open(a, testing.io, dir, 8, &.{data});
+    defer raw.deinit();
+    if (hold) |h| a.free(h);
+    hold = null;
+    const got2 = try tc.q8Rows(a, raw, &.{m}, 6, rb, &hold);
+    try testing.expectEqualSlices(u8, data, got2);
+    try testing.expect(raw.stats.written > 0);
+    raw.finish();
+    const raw_file = try std.fmt.allocPrint(a, "{s}/{x:0>16}.bin", .{ dir, @as(u64, 8) });
+    defer a.free(raw_file);
+    try std.Io.Dir.cwd().access(testing.io, raw_file, .{});
+    tc.source_is_package = true;
+    const rawm: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = data };
+    const pkg2 = try tc.Cache.open(a, testing.io, dir, 9, &.{data});
+    defer pkg2.deinit();
+    if (hold) |h| a.free(h);
+    hold = null;
+    const got3 = try tc.rawBytes(a, pkg2, &.{rawm}, &hold);
+    try testing.expectEqualSlices(u8, data, got3);
+    try testing.expectEqual(@as(u64, 0), pkg2.stats.written);
+    pkg2.finish();
+    const pkg2_file = try std.fmt.allocPrint(a, "{s}/{x:0>16}.bin", .{ dir, @as(u64, 9) });
+    defer a.free(pkg2_file);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, pkg2_file, .{}));
+}
+
 test "trunk cache: an MTP head's cached 4-bit experts equal freshly made ones" {
     const gpa = testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);

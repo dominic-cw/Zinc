@@ -11,6 +11,10 @@ comptime {
     _ = zinc.testkit; // the runner's weak zinc_test_global must link here too
 }
 
+test {
+    _ = @import("e2e_gpu_test.zig"); // a stuck GPU driver, faked
+}
+
 /// One token per printable ASCII byte, plus the chat template's control tokens.
 fn tokenizerJson(w: *std.Io.Writer) !void {
     try w.writeAll("{\"model\":{\"vocab\":{\"\\n\":10");
@@ -59,7 +63,7 @@ fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
     return startCtx(io, a, root, "16384");
 }
 
-fn startCtx(io: std.Io, a: std.mem.Allocator, root: []const u8, ctx: []const u8) !Server {
+fn startCtx(io: std.Io, a: std.mem.Allocator, root: []const u8, ctx: ?[]const u8) !Server {
     const dir = try modelDir(io, a, root);
     const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
     try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.zinc", .{home}));
@@ -71,8 +75,9 @@ fn startCtx(io: std.Io, a: std.mem.Allocator, root: []const u8, ctx: []const u8)
     const ps = try std.fmt.allocPrint(a, "{d}", .{port});
     const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
     defer log.close(io);
+    const args: []const []const u8 = if (ctx) |c| &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--sessions", "2", "--ctx", c } else &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--sessions", "2" };
     const child = try std.process.spawn(io, .{
-        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", ctx, "--sessions", "2" },
+        .argv = args,
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .{ .file = log },
@@ -343,4 +348,49 @@ test "zn chat on a small-context server: the tool prompt does not fit, it chats 
     try t.expect(!r.tools); // fell back
     try t.expect(r.last.tokens > 0 and r.last.prompt > 0);
     try t.expect(std.mem.indexOf(u8, out.written(), "error") == null);
+}
+
+test "a context of 2^62 in config.json starts at the model's 1M, not an overflow" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "home/.zinc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.zinc/config.json", .data = "{\"version\":2,\"ctx\":4611686018427387904}" });
+    var s = startCtx(io, a, root, null) catch |e| {
+        std.debug.print("serve.log:\n{s}\n", .{std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), a, .limited(1 << 20)) catch ""});
+        return e;
+    };
+    defer s.child.kill(io);
+    const r = try zinc.hclient.fetch(a, "GET", s.port, "/v1/models", null, "", 10);
+    try t.expect(std.mem.indexOf(u8, r.body, "\"context_length\":1048576") != null);
+}
+
+test "a bad experts file stops serve with a printed reason, not a silent exit 4" {
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const dir = try modelDir(io, a, root);
+    try tmp.dir.createDirPath(io, "home/.zinc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "garbage.q4x", .data = "garbage-not-an-experts-file" });
+    const bad = try std.fmt.allocPrint(a, "{s}/garbage.q4x", .{root});
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", try std.fmt.allocPrint(a, "{s}/home", .{root}));
+    try env.put("PATH", "/usr/bin:/bin");
+    const ps = try std.fmt.allocPrint(a, "{d}", .{try freePort()});
+    const r = try std.process.run(a, io, .{ .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", "4096", "--experts", bad }, .environ_map = &env, .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } } });
+    const said = try std.mem.concat(a, u8, &.{ r.stdout, r.stderr });
+    t.expect(r.term == .exited and r.term.exited == 4 and std.mem.indexOf(u8, said, "garbage.q4x") != null) catch |e| {
+        std.debug.print("zn serve: {any}\n{s}\n", .{ r.term, said });
+        return e;
+    };
 }

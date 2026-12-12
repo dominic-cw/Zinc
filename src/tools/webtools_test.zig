@@ -12,6 +12,7 @@ const Fx = struct {
     t: tool.Cites = .{},
     buf: [128]u8 = undefined,
     lines: std.ArrayList(u8) = .empty,
+    p: @import("pacer.zig").Pacer = .{},
 
     fn prog(ctx: *anyopaque, line: []const u8) void {
         const ls: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx));
@@ -60,6 +61,7 @@ const replies = [_]@import("fake_server.zig").Reply{
     .{ .path = "/brave", .status = "401 Unauthorized", .ctype = "application/json", .body = "{}" },
     .{ .path = "/blocked/", .status = "202 Accepted", .body = "<div class=\"anomaly-modal\">bots</div>" },
     .{ .path = "/lite/", .body = "<table><tr><td><a rel=\"nofollow\" href=\"https://example.org/llm-news\" class='result-link'>LLM news this week</a></td></tr><tr><td class='result-snippet'>What is new in language models.</td></tr></table>" },
+    .{ .path = "/lite-late/", .delay_ms = 1000, .body = "<table><tr><td><a rel=\"nofollow\" href=\"https://example.org/llm-news\" class='result-link'>LLM news this week</a></td></tr><tr><td class='result-snippet'>What is new in language models.</td></tr></table>" },
     .{ .path = "/mirror-abs/1", .body = "mirror page body text here" },
     .{ .path = "/hang", .hang = true },
 };
@@ -95,7 +97,7 @@ test "web_search: junk out, one number per page, dates, a repeat costs nothing" 
     var f: Fx = .{ .s = .{ .sock = -1, .port = 0, .replies = &replies } };
     try f.s.start();
     defer f.s.stop();
-    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, f.s.url(&f.buf, "/html/?q=")), .lite_url = try a.dupe(u8, f.s.url(&f.buf, "/lite/?q=")), .wiki_url = try a.dupe(u8, f.s.url(&f.buf, "/lite/?q=")) } };
+    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .pacer = &f.p, .search_url = try a.dupe(u8, f.s.url(&f.buf, "/html/?q=")), .lite_url = try a.dupe(u8, f.s.url(&f.buf, "/lite-late/?q=")), .wiki_url = try a.dupe(u8, f.s.url(&f.buf, "/lite/?q=")) } };
     const r = try f.call(a, "web_search", "{\"query\":\"newest large language model research\",\"recency\":\"month\",\"n\":8}");
     try testing.expect(r.ok);
     try testing.expect(std.mem.startsWith(u8, r.text, "Results for \"newest large language model research 20")); // the year added
@@ -177,12 +179,12 @@ test "backends: SearXNG on a private address, a failing one falls back to DuckDu
     try f.s.start();
     defer f.s.stop();
     // no allow_private: only the configured SearXNG URL may be private
-    f.env = .{ .io = testing.io, .web = .{ .timeout_ms = 3000, .pace_ms = 0 }, .search = .{ .backend = .searxng, .url = try a.dupe(u8, f.s.url(&f.buf, "")) } };
+    f.env = .{ .io = testing.io, .web = .{ .timeout_ms = 3000, .pace_ms = 0, .pacer = &f.p }, .search = .{ .backend = .searxng, .url = try a.dupe(u8, f.s.url(&f.buf, "")) } };
     const r = try f.call(a, "web_search", "{\"query\":\"x\"}");
     try testing.expect(has(r.text, "[1] From SearXNG\nhttps://searx.example/a"));
     try testing.expectError(error.PrivateAddress, f.fetch(a, "/news", "")); // fetches still refuse it
     var b2: [128]u8 = undefined;
-    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, f.s.url(&b2, "/html/?q=")), .lite_url = try a.dupe(u8, f.s.url(&b2, "/lite/?q=")), .wiki_url = try a.dupe(u8, f.s.url(&b2, "/lite/?q=")) }, .search = .{ .backend = .brave, .key = "secret-key", .url = try a.dupe(u8, f.s.url(&f.buf, "/brave")) } };
+    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .pacer = &f.p, .search_url = try a.dupe(u8, f.s.url(&b2, "/html/?q=")), .lite_url = try a.dupe(u8, f.s.url(&b2, "/lite/?q=")), .wiki_url = try a.dupe(u8, f.s.url(&b2, "/lite/?q=")) }, .search = .{ .backend = .brave, .key = "secret-key", .url = try a.dupe(u8, f.s.url(&f.buf, "/brave")) } };
     const fb = try f.call(a, "web_search", "{\"query\":\"llm research\"}");
     // first-answer race: lite may win, so the engine named may be either DDG host
     try testing.expect(has(fb.text, "(Brave failed (Unauthorized); these are from DuckDuckGo"));
@@ -190,10 +192,11 @@ test "backends: SearXNG on a private address, a failing one falls back to DuckDu
     // DuckDuckGo's 202: once more after a pause, then the lite page; "latest": year and a month
     var b3: [128]u8 = undefined;
     var b4: [128]u8 = undefined;
-    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .search_url = try a.dupe(u8, f.s.url(&b3, "/blocked/?q=")), .lite_url = try a.dupe(u8, f.s.url(&b4, "/lite/?q=")) } };
+    f.env = .{ .io = testing.io, .web = .{ .allow_private = true, .timeout_ms = 3000, .pace_ms = 0, .pacer = &f.p, .search_url = try a.dupe(u8, f.s.url(&b3, "/blocked/?q=")), .lite_url = try a.dupe(u8, f.s.url(&b4, "/lite-late/?q=")) } };
     const lt = try f.call(a, "web_search", "{\"query\":\"latest LLM news\"}");
     try testing.expect(lt.ok);
     try testing.expect(has(lt.text, " (past month; today is ") and has(lt.text, "(the newest asked: added the year and kept to the past month)"));
+    if (!has(lt.text, "(DuckDuckGo refused")) std.debug.print("lt.text: {s}\n", .{lt.text});
     try testing.expect(has(lt.text, "(DuckDuckGo refused (rests 30 s); these are from DuckDuckGo lite)"));
     try testing.expect(has(lt.text, "] LLM news this week\nhttps://example.org/llm-news"));
 }

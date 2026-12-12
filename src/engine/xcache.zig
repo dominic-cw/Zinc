@@ -177,21 +177,21 @@ pub const XCache = struct {
         errdefer x.deinit();
         x.off = ofs[0..4].*;
         x.bits = o.bits;
-        x.region = try xslab.Region.init(gpa, layers * experts * x.stride, slab_bytes, n * x.stride);
+        x.region = try xslab.Region.initFor(.experts, gpa, layers * experts * x.stride, slab_bytes, n * x.stride);
         x.pool = x.region.base;
         x.phys = try gpa.alloc(u32, n);
         for (x.phys, 0..) |*v, i| v.* = @intCast(i);
         x.lbp = try gpa.alloc(bpx.Layer, layers);
-        x.table = try gpu.allocF32(max_route_rows * (1 + max_hits));
-        x.wts = try gpu.allocF32(max_route_rows * max_hits);
-        x.gu = try gpu.allocF32(max_hits * 2 * inter);
-        x.aq = try gpu.allocF32(max_hits * inter / 4);
-        x.as = try gpu.allocF32(max_hits * inter / 64);
-        x.yk = try gpu.allocF32(max_hits * hidden);
-        x.yg = try gpu.allocF32(hidden);
-        x.xq = try gpu.allocF32(hidden / 4);
-        x.xs = try gpu.allocF32(hidden / 64);
-        x.mix = try gpu.allocF32(mix_head + max_hits * hidden);
+        x.table = try gpu.allocFor(.scratch, max_route_rows * (1 + max_hits));
+        x.wts = try gpu.allocFor(.scratch, max_route_rows * max_hits);
+        x.gu = try gpu.allocFor(.scratch, max_hits * 2 * inter);
+        x.aq = try gpu.allocFor(.scratch, max_hits * inter / 4);
+        x.as = try gpu.allocFor(.scratch, max_hits * inter / 64);
+        x.yk = try gpu.allocFor(.scratch, max_hits * hidden);
+        x.yg = try gpu.allocFor(.scratch, hidden);
+        x.xq = try gpu.allocFor(.scratch, hidden / 4);
+        x.xs = try gpu.allocFor(.scratch, hidden / 64);
+        x.mix = try gpu.allocFor(.scratch, mix_head + max_hits * hidden);
         x.mixbuf = try gpa.alloc(f32, mix_head + max_hits * hidden);
         const nb = @max(1, x.s.o.fills) * slot_bytes;
         x.rowbuf = if (hal.Backend.allocHostRing(nb)) |r| blk: {
@@ -240,7 +240,7 @@ pub const XCache = struct {
             x.res = try x.gpa.alloc(Ptr, x.layers);
             @memset(x.res, 0);
         }
-        const p = try hal.Backend.alloc(x.experts * x.slot_bytes);
+        const p = try hal.Backend.allocFor(.experts, x.experts * x.slot_bytes);
         errdefer hal.Backend.free(p);
         for (0..x.experts) |e| {
             try x.fillAt(p + e * x.slot_bytes, &bp.gu[e], &bp.dn[e], x.rowbuf[0..x.slot_bytes]);
