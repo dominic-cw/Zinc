@@ -26,8 +26,7 @@ pub const Server = struct {
 
     pub fn stop(s: *Server) void {
         s.quit.store(true, .release);
-        _ = libc.shutdown(s.sock, libc.SHUT.RDWR);
-        _ = libc.close(s.sock);
+        @import("../sys/pc.zig").closeListener(s.sock, s.port);
         if (s.thread) |t| t.join();
         for (s.answers[0..s.n]) |t| if (t) |x| x.join();
     }

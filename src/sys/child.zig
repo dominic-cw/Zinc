@@ -62,6 +62,7 @@ pub fn mark(m: *std.process.Environ.Map) !void {
 }
 
 test "the parent's pid leaves the environment without shifting it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no POSIX environ block
     const a = std.testing.allocator;
     const strs = [_][:0]u8{ try a.dupeSentinel(u8, "A=1", 0), try a.dupeSentinel(u8, key ++ "=4242", 0), try a.dupeSentinel(u8, "B=2", 0) };
     defer for (strs) |s| a.free(s);

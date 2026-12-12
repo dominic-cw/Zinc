@@ -20,7 +20,10 @@ pub fn main(init: std.process.Init) !void {
     defer walker.deinit();
     while (try walker.next(io)) |e| {
         if (e.kind != .file or hidden(e.path)) continue;
-        try paths.append(gpa, try gpa.dupe(u8, e.path));
+        // URL-style keys ('/' on Windows too: the server looks assets up by request path)
+        const p = try gpa.dupe(u8, e.path);
+        std.mem.replaceScalar(u8, p, '\\', '/');
+        try paths.append(gpa, p);
     }
     std.mem.sortUnstable([]const u8, paths.items, {}, lessThan);
 

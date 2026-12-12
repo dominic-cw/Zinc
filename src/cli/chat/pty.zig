@@ -8,6 +8,7 @@ const Display = @import("display.zig").Display;
 const term = @import("term.zig");
 
 test "pty: editor draws, answers a reply, and Ctrl+O/Ctrl+R/Esc stay on screen" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no pty
     const p = Pty.open() orelse return error.SkipZigTest;
     defer p.close();
     // set a sane size so width() agrees

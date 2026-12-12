@@ -38,7 +38,7 @@ fn bytes(a: std.mem.Allocator, c: ?*tc.Cache, k: Case) ![]u8 {
         .q8 => try tc.q8Rows(a, c, k.ms, k.gl, Gpu.q8gRowBytes(k.ms[0].cols, k.gl), &hold),
         .q6 => try tc.q6Rows(a, c, k.ms, @import("gpu.zig").q6gRowBytes(k.ms[0].cols, 64), &hold),
         .raw => try tc.rawBytes(a, c, k.ms, &hold),
-        .q4, .bp4 => unreachable,
+        .q4, .bp4, .q4g => unreachable,
     };
     return a.dupe(u8, b);
 }
@@ -77,12 +77,14 @@ test "trunk cache: cached bytes equal converted ones, and a mismatch rebuilds" {
     // a file left by a start that died while writing goes; a live writer's stays
     try std.Io.Dir.cwd().createDirPath(testing.io, dir);
     const dead = try std.fmt.allocPrint(a, "{s}/0000000000000001.bin.999999999.tmp", .{dir});
-    const live = try std.fmt.allocPrint(a, "{s}/0000000000000002.bin.1.tmp", .{dir});
+    // pid 1 (init) runs on POSIX; Windows has none, so the live writer is this process there
+    const live_pid: i64 = if (@import("builtin").os.tag == .windows) libc.getpid() else 1;
+    const live = try std.fmt.allocPrint(a, "{s}/0000000000000002.bin.{d}.tmp", .{ dir, live_pid });
     for ([_][]const u8{ dead, live }) |p| try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = p, .data = "x" });
 
     const cold = try run(dir, 1, ks);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, dead, .{}));
-    try std.Io.Dir.cwd().access(testing.io, live, .{}); // pid 1 runs
+    try std.Io.Dir.cwd().access(testing.io, live, .{}); // its writer runs
     try testing.expect(cold.misses > 0 and cold.hits == 0 and cold.written > 0);
     const warm = try run(dir, 1, ks);
     try testing.expectEqual(@as(u64, 0), warm.misses);

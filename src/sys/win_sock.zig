@@ -154,30 +154,43 @@ pub fn setsockopt(fd: c_int, level: c_int, name: c_int, v: ?*const anyopaque, n:
 /// WSAPoll over sockets; a non-socket entry (a CRT fd) counts as always readable.
 pub fn poll(fds: [*]pollfd, n: usize, timeout: c_int) c_int {
     var buf: [16]WSAPOLLFD = undefined;
+    var at: [16]usize = undefined; // buf[j] polls fds[at[j]]
     if (n > buf.len) return -1;
     var other: c_int = 0;
-    for (fds[0..n], buf[0..n]) |*p, *q| {
+    var m: usize = 0;
+    for (fds[0..n], 0..) |*p, i| {
         p.revents = 0;
-        const ok = isSock(p.fd);
-        if (p.fd >= 0 and !ok) {
+        if (p.fd < 0) continue; // ignored, as POSIX does (WSAPoll would answer NVAL at once)
+        if (!isSock(p.fd)) {
             p.revents = p.events & POLL.IN;
             if (p.revents != 0) other += 1;
+            continue;
         }
-        q.* = .{ .fd = if (ok) s(p.fd) else INVALID, .events = if (ok) p.events & (POLL.IN | POLL.OUT) else 0, .revents = 0 };
+        buf[m] = .{ .fd = s(p.fd), .events = p.events & (POLL.IN | POLL.OUT), .revents = 0 };
+        at[m] = i;
+        m += 1;
     }
     // WSAPoll with no sockets fails: sleep out the timeout instead
-    var live = false;
-    for (buf[0..n]) |q| live = live or q.fd != INVALID;
-    if (!live) {
+    if (m == 0) {
         if (other == 0 and timeout > 0) api.Sleep(@intCast(timeout));
         return other;
     }
-    const r = api.WSAPoll(&buf, @intCast(n), if (other > 0) 0 else timeout);
+    const r = api.WSAPoll(&buf, @intCast(m), if (other > 0) 0 else timeout);
     if (r < 0) return fail();
-    for (fds[0..n], buf[0..n]) |*p, q| if (q.fd != INVALID) {
-        p.revents = q.revents;
-    };
-    return r + other;
+    var ready: c_int = other;
+    for (buf[0..m], at[0..m]) |q, i| {
+        const p = &fds[i];
+        var rev = q.revents;
+        // WSAPoll says POLLHUP on the peer's FIN, half-close included; POSIX keeps that a
+        // readable EOF (read returns 0) and HUP for a dead connection, so do the same
+        if (rev & POLL.HUP != 0 and rev & POLL.ERR == 0) {
+            rev &= ~@as(i16, POLL.HUP);
+            if (p.events & POLL.IN != 0) rev |= POLL.IN;
+        }
+        p.revents = rev;
+        if (rev != 0) ready += 1;
+    }
+    return ready;
 }
 
 /// A connected loopback TCP pair (Windows has no socketpair).

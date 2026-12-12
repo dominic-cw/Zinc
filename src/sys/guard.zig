@@ -156,6 +156,7 @@ pub fn advice(missing: []const u8, assume: std.Target.Cpu.Feature.Set) []const u
 }
 
 test "guard: missingNames names only the assumed features the fake CPU lacks" {
+    if (!x86) return error.SkipZigTest; // the guard (and nativeSnap) is x86 Linux/macOS only
     var buf: [256]u8 = undefined;
     const full = std.Target.x86.featureSet(&.{ .avx2, .f16c, .avx512f, .avx512bw, .avx512vnni, .gfni });
     // fake CPU: everything except avx512bw (leaf7 ebx bit30) and gfni (ecx bit8)

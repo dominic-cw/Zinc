@@ -7,7 +7,7 @@ const Row = struct { ms: u64, name: []const u8 };
 pub fn main(init: std.process.Init.Minimal) !void {
     const a = std.heap.page_allocator;
     var rows: std.ArrayList(Row) = .empty;
-    var args = init.args.iterate();
+    var args = try init.args.iterateAllocator(a);
     _ = args.skip();
     while (args.next()) |path| {
         const text = slurp(a, path) orelse continue;
@@ -44,16 +44,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
 }
 
 fn slurp(a: std.mem.Allocator, path: []const u8) ?[]u8 {
-    const p = a.dupeSentinel(u8, path, 0) catch return null;
-    const fd = std.c.open(p, .{ .ACCMODE = .RDONLY });
-    if (fd < 0) return null;
-    defer _ = std.c.close(fd);
-    var out: std.ArrayList(u8) = .empty;
-    var buf: [1 << 16]u8 = undefined;
-    while (true) {
-        const n = std.c.read(fd, &buf, buf.len);
-        if (n <= 0) break;
-        out.appendSlice(a, buf[0..@intCast(n)]) catch return null;
-    }
-    return out.items;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch null;
 }

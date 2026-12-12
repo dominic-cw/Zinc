@@ -218,7 +218,7 @@ pub fn testFile(dir: []const u8, name: []const u8, pages: usize, buf: *[std.fs.m
     const path = try std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0);
     const fd = libc.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(libc.mode_t, 0o600));
     if (fd < 0) return error.Open;
-    defer _ = std.c.close(fd);
+    defer _ = libc.close(fd);
     var b: [page]u8 = undefined;
     for (0..pages) |p| {
         for (&b, 0..) |*x, i| x.* = @truncate(p *% 131 +% i *% 7);

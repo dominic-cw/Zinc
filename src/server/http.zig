@@ -1448,6 +1448,7 @@ pub fn reportChatFailureMode(fd: libc.fd_t, api: chat.Api, err: anyerror, stream
 }
 
 test "a failed Responses stream: response.error is {code, message}" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no AF_UNIX socketpair
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     defer _ = std.c.close(fds[1]);
@@ -3164,6 +3165,8 @@ test "Content-Length: overflow is 413, garbage or conflicting values are 400" {
 }
 
 test "a request that drips in past the read deadline gets 408" {
+    // Windows: the pair is loopback TCP; closing with the unread drip resets it and the 408 is lost
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const Drip = struct {
         fn run(fd: libc.fd_t) void {
             const t0 = nowMs();
@@ -3260,6 +3263,8 @@ test "a chat request queued past queue_timeout gets 503/529 with Retry-After" {
         try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "shutting down") != null);
     }
     // a queued client that hangs up is dropped without waiting out the timeout
+    // (Windows: the pair is loopback TCP, where a close is a FIN like a half-close: no hangup)
+    if (@import("builtin").os.tag == .windows) return;
     var fds: [2]libc.fd_t = undefined;
     try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
     try writeAll(fds[1], "POST /v1/messages HTTP/1.1\r\nHost: localhost" ++ body);
@@ -3369,6 +3374,8 @@ test "a client that leaves mid-stream ends generation and frees the model" {
             // a small send buffer: the reply cannot run ahead of the peer
             var small: c_int = 1;
             _ = libc.setsockopt(fds[0], libc.SOL.SOCKET, libc.SO.SNDBUF, &small, @sizeOf(c_int));
+            // Windows: the pair is loopback TCP, whose autotuned receive window holds the whole reply
+            if (@import("builtin").os.tag == .windows) _ = libc.setsockopt(fds[1], libc.SOL.SOCKET, libc.SO.RCVBUF, &small, @sizeOf(c_int));
             try writeAll(fds[1], req);
             _ = libc.shutdown(fds[1], libc.SHUT.WR);
             const peer = try std.Thread.spawn(.{}, Peer.run, .{ fds[1], limit });
@@ -3843,7 +3850,10 @@ test "live streams stop on peer close and the fixture session can generate again
         peer.join();
 
         try std.testing.expect(saw_content);
-        try std.testing.expectError(error.SocketWriteFailed, result);
+        if (@import("builtin").os.tag == .windows) {
+            // loopback TCP: the close resets the pair, and the poll may see that before a write fails
+            if (result) |_| return error.TestUnexpectedResult else |e| try std.testing.expect(e == error.SocketWriteFailed or e == error.ClientDisconnected);
+        } else try std.testing.expectError(error.SocketWriteFailed, result);
         try std.testing.expect(session.tokens_generated - before < gp.max_tokens);
         try std.testing.expectEqual(0, session.history.items.len);
         try std.testing.expectEqual(0, session.reused_tokens);

@@ -166,6 +166,7 @@ test "explain names the fix for missing model, OOM and bind failures" {
 }
 
 test "portOwner names this process for a socket it listens on" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: portOwner reads /proc
     const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
     defer _ = std.c.close(fd);
     var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };

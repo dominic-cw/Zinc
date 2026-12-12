@@ -57,7 +57,7 @@ const State = struct {
         if ((f.stat(st.io) catch return null).kind != .file) return null; // no FIFOs/dirs
         var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const n = f.realPath(st.io, &pb) catch return null;
-        const real = pb[0..n];
+        const real = slashes(pb[0..n]);
         for (st.seen.items) |s| if (std.mem.eql(u8, s, real)) return null;
         if (exact) |e| {
             if (!std.mem.eql(u8, e, real)) return null;
@@ -105,7 +105,13 @@ pub fn load(a: std.mem.Allocator, io: std.Io, home: []const u8, cwd: []const u8)
 fn realDir(a: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]const u8 {
     var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const n = std.Io.Dir.cwd().realPathFile(io, dir, &b) catch return null;
-    return a.dupe(u8, b[0..n]) catch null;
+    return a.dupe(u8, slashes(b[0..n])) catch null;
+}
+
+/// Real paths with '/' (Windows gives '\'), so they compare with the joined ones.
+fn slashes(p: []u8) []u8 {
+    if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, p, '\\', '/');
+    return p;
 }
 
 fn join(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
@@ -333,8 +339,8 @@ test "audit1: escaping imports and a symlinked AGENTS.md are refused; no git sto
     const abs = try std.fmt.allocPrint(a, "{s}/outside.md", .{root});
     try w(tmp.dir, "repo/AGENTS.md", try std.fmt.allocPrint(a, "repo rules\n@../outside.md\n@link.md\n@inside.md\n@{s}", .{abs}));
     try w(tmp.dir, "repo/inside.md", "inside import");
-    try tmp.dir.symLink(io, "../outside.md", "repo/link.md", .{});
-    try tmp.dir.symLink(io, "../outside.md", "repo2/AGENTS.md", .{});
+    try @import("../../testkit.zig").symLink(tmp.dir, "../outside.md", "repo/link.md");
+    try @import("../../testkit.zig").symLink(tmp.dir, "../outside.md", "repo2/AGENTS.md");
     try w(tmp.dir, "plain/AGENTS.md", "at the git root");
     try w(tmp.dir, "plain/sub/AGENTS.md", "sub only");
     try w(tmp.dir, "AGENTS.md", "above the git root leak");
@@ -409,7 +415,7 @@ test "audit1-fix: a project import into home is refused (home is the parent of t
     // a home file replaced by a symlink to the key is refused (exact path):
     // the opened file's real path is the key, not ~/.claude/CLAUDE.md.
     try tmp.dir.deleteFile(io, "home/.claude/CLAUDE.md");
-    try tmp.dir.symLink(io, "../repo/.ssh/id_ed25519", "home/.claude/CLAUDE.md", .{});
+    try @import("../../testkit.zig").symLink(tmp.dir, "../repo/.ssh/id_ed25519", "home/.claude/CLAUDE.md");
     // the literal @~/.ssh_key line above: '~' is a relative name under the
     // repo, so it never resolved; the absolute form is exercised below.
     const abs_key = try std.fmt.allocPrint(a, "{s}/home/.ssh_key", .{root});

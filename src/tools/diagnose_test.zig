@@ -12,6 +12,7 @@ fn envRestore(name: [*:0]const u8, saved: ?[*:0]const u8) void {
 }
 
 test "plan: C checker runs inside bwrap with only /usr and the workspace visible" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: plans assume bwrap and POSIX tool paths
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -96,7 +97,7 @@ const Tmp = struct {
             var cur = try a.dupe(u8, t.dir);
             while (it.next()) |part| {
                 cur = try std.fs.path.join(a, &.{ cur, part });
-                std.Io.Dir.cwd().createDir(std.testing.io, cur, .fromMode(0o755)) catch {};
+                std.Io.Dir.cwd().createDir(std.testing.io, cur, if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(0o755)) catch {};
             }
         };
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = p, .data = data });
@@ -124,6 +125,7 @@ test "kindOf maps extensions" {
 }
 
 test "plan: zig uses ast-check, python adds ruff, others map to their tools" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: plans assume bwrap and POSIX tool paths
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -180,6 +182,7 @@ test "plan: zig uses ast-check, python adds ruff, others map to their tools" {
 }
 
 test "plan: rust needs allow_exec and a Cargo.toml; ts needs a tsconfig" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: plans assume bwrap and POSIX tool paths
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -209,6 +212,7 @@ test "plan: rust needs allow_exec and a Cargo.toml; ts needs a tsconfig" {
 }
 
 test "plan: exec-capable checkers (tsc/go/cargo) need allow_exec" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: plans assume bwrap and POSIX tool paths
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -318,6 +322,7 @@ test "hook: only errors new since the snapshot are shown (line shifts ignored)" 
 }
 
 test "check: gcc warnings are dropped by default, shown on request" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: plans assume bwrap and POSIX tool paths
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -491,6 +496,7 @@ test "real python: compile probe error mentions the file, never <string>" {
 }
 
 test "realRunner: absolute deadline — trickling output cannot extend the timeout" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: sh scripts and process groups
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -508,6 +514,7 @@ test "realRunner: absolute deadline — trickling output cannot extend the timeo
 }
 
 test "realRunner: timeout kills the whole process group (grandchild dies too)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: sh scripts and process groups
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -550,6 +557,7 @@ test "hook: ZINC_DIAG=0 disables snapshot (no checker runs, nothing reported)" {
 }
 
 test "realRunner: pipes closed but child still running — wait is bounded by the deadline" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: sh scripts and process groups
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();

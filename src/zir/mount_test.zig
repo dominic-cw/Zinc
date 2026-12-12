@@ -839,6 +839,7 @@ test "zir load: ZINC_EXPERTS_RANDOM advises the experts' file views themselves (
 }
 
 test "zir load: capResident never releases copied (non-file-backed) pages" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no anonymous mmap
     const page = std.heap.pageSize();
     const len = page * 64;
     const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
@@ -872,6 +873,7 @@ test "zir load: partEdges clamps a short mid-page congruent part" {
 }
 
 test "zir load: capResident hands back pages past the budget without reading" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no anonymous mmap
     const page = std.heap.pageSize();
     const len = page * 64;
     const m = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
