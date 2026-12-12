@@ -68,6 +68,7 @@ pub const list = [_]Kernel{
     // the q4g trunk (ZINC_TRUNK_Q4)
     .{ .name = "mvn_q4q8", .src = "q4", .dot = true },
     .{ .name = "mm_q4_h", .src = "q4" },
+    .{ .name = "k_hc_up_mix_q4", .src = "q4" },
     .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },
     .{ .name = "k_xpf_dn_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DCOOP" } },
     .{ .name = "k_xpf_gu_r_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES", "-DCOOP" } },

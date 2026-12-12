@@ -292,8 +292,9 @@ pub const Dev = struct {
         if (libc.getenv("ZINC_GPU_ATTN")) |v| {
             gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
         } else if (!@import("builtin").is_test) gpu_attn = true;
-        // the PLE core on the GPU (ZINC_PLE_GPU=1)
-        if (libc.getenv("ZINC_PLE_GPU")) |v| ple_gpu = !std.mem.eql(u8, std.mem.span(v), "0");
+        // the PLE core on the GPU (ZINC_PLE_GPU=1; on Vulkan by default: ~2-3% faster decode
+        // on an RDNA 3.5 iGPU, ZINC_PLE_GPU=0 keeps it on the host)
+        if (libc.getenv("ZINC_PLE_GPU")) |v| ple_gpu = !std.mem.eql(u8, std.mem.span(v), "0") else if (hal.vulkan() and !@import("builtin").is_test) ple_gpu = true;
         gpu.graphs_on = hal.Backend.graphsAvailable() and libc.getenv("ZINC_NO_GRAPHS") == null;
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
         gpu.act8 = if (libc.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
@@ -780,6 +781,7 @@ pub const Dev = struct {
         var nr: u32 = @intCast(c.hc_lowrank);
         var inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc));
         if (d.fuse_hc and !no_fuse and H % 64 == 0 and try d.gpu.hcUpMix(h.up, d.rank, d.normed, d.xl, hc, inv_hc)) return;
+        if (d.fuse_hc and !no_fuse and H % 64 == 0 and try d.gpu.hcUpMixQ4(h.up, d.rank, d.normed, d.xl, hc, inv_hc)) return;
         if (try d.gpu.slotFor(d.rank, nr)) |sl| {
             var xq = sl.xq;
             var xs = sl.xs;

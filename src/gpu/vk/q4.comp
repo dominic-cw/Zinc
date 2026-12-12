@@ -203,3 +203,47 @@ void main() {
         }
 }
 #endif
+
+// hyper's up, the sigmoid gates and the mix in one launch (k_rank_act_q, the up matvec and
+// k_mix_q of a decode step): rank [R] raw (silu(r / hc) here, in f32), up q4g [hc H][R]
+// (R = 256), normed [hc H]; out [H] = sum_k sigm(up_k . a) normed_k / hc and its int8 copy.
+// A workgroup 64 columns: a thread a gate row (hc = 4 streams x 64), then one warp mixes.
+#ifdef K_k_hc_up_mix_q4
+#include "exact.glsl"
+#include "quant.glsl"
+PC { ptr w, rank, normed, out_, xq, xs; uint H; float inv_hc; } p;
+shared float ra[256];
+shared float gt[256];
+void main() {
+    uint tid = TID.x, H = p.H, base = BID.x * 64;
+    ra[tid] = siluf(F32(p.rank).v[tid] * p.inv_hc);
+    barrier();
+    uint k = tid / 64, jl = tid % 64;
+    uint64_t r = p.w + uint64_t(k * H + base + jl) * q4RowBytes(256);
+    F16 sc = F16(r + 128);
+    float acc = 0.f;
+    for (uint g = 0; g < 8; g++) {
+        uvec4 v = U32x4(r + uint64_t(g) * 16).v[0];
+        uint wd[4] = uint[4](v.x, v.y, v.z, v.w);
+        float s = 0.f;
+        for (uint q = 0; q < 4; q++) {
+            uint o = g * 32 + q * 8;
+            for (uint b = 0; b < 4; b++) {
+                uint byte = (wd[q] >> (8 * b)) & 0xFFu;
+                s += float(int(byte & 15u) - 8) * ra[o + b] + float(int(byte >> 4) - 8) * ra[o + 4 + b];
+            }
+        }
+        acc += s * float(sc.v[g]);
+    }
+    gt[tid] = sigm(acc);
+    barrier();
+    if (tid >= 32) return;
+    F32 nr = F32(p.normed);
+    float s0 = 0.f, s1 = 0.f;
+    for (uint kk = 0; kk < 4; kk++) {
+        s0 += gt[kk * 64 + tid] * nr.v[kk * H + base + tid];
+        s1 += gt[kk * 64 + 32 + tid] * nr.v[kk * H + base + 32 + tid];
+    }
+    put64q(p.out_, p.xq, p.xs, base, tid, s0 * 0.25f, s1 * 0.25f);
+}
+#endif

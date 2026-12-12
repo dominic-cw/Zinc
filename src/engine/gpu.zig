@@ -1937,6 +1937,33 @@ pub const Gpu = struct {
     /// k_rank_act_q, the hyper-connection's up matvec and k_mix_q in one launch (rank: the
     /// down projection's floats, out: the mixed input with its int8 slot), bit for bit what
     /// they give apart. False: this shape or backend has no such kernel; run them apart.
+    /// hcUpMix for a q4g up matrix on Vulkan (k_hc_up_mix_q4: the rank's activation, the up
+    /// rows, the gates and the mix in one launch; ZINC_HC_UPMIX=0 off). False: run them apart.
+    pub fn hcUpMixQ4(self: *Gpu, up: Mat, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, hc: usize, inv_hc: f32) !bool {
+        if (!hal.vulkan() or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
+        const S = struct {
+            var on: ?bool = null;
+        };
+        if (S.on == null) S.on = if (libc.getenv("ZINC_HC_UPMIX")) |e| !std.mem.eql(u8, std.mem.span(e), "0") else true;
+        if (!S.on.?) return false;
+        const w = self.findHit(up) orelse return false;
+        if (!w.q4) return false;
+        const H = up.rows / 4;
+        const sl = (try self.slotFor(out, H)) orelse return false;
+        if (prof.on) prof.shape(up.rows, up.cols);
+        var pw = w.dev;
+        var pr = rank;
+        var pn = normed;
+        var po = out;
+        var pq = sl.xq;
+        var ps = sl.xs;
+        var hh: u32 = @intCast(H);
+        var iv = inv_hc;
+        var params = [_]?*anyopaque{ &pw, &pr, &pn, &po, &pq, &ps, &hh, &iv };
+        try self.launch(try self.func("k_hc_up_mix_q4"), .{ @intCast(H / 64), 1, 1 }, .{ 256, 1, 1 }, 0, &params);
+        return true;
+    }
+
     pub fn hcUpMix(self: *Gpu, up: Mat, rank: hal.DevPtr, normed: hal.DevPtr, out: hal.DevPtr, hc: usize, inv_hc: f32) !bool {
         if (hal.metal or hal.vulkan() or self.hcum_off or !self.act8 or hc != 4 or up.cols != 256 or up.rows % (4 * 64) != 0) return false;
         const w = self.findHit(up) orelse return false;
