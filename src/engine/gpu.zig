@@ -1584,16 +1584,6 @@ pub const Gpu = struct {
     /// but for a chunk of a q6 matrix: its whole).
     /// Y = a q4g weight X (n tokens, int8 activations): mvn_q4q8 up to 16 tokens (the
     /// weights read once for all), mm_q4_h's f16 cooperative matrices from there.
-    /// mvn_q4q8's most threads a row (ZINC_MVN_TPR): 128, not 256, for the long short rows
-    /// (hyper's down, 256 x 8192) measured faster on an RDNA 3.5 iGPU.
-    fn mvnTprMax() u32 {
-        const S = struct {
-            var v: ?u32 = null;
-        };
-        if (S.v == null) S.v = if (libc.getenv("ZINC_MVN_TPR")) |e| std.fmt.parseInt(u32, std.mem.span(e), 10) catch 128 else 128;
-        return S.v.?;
-    }
-
     fn mmQ4(self: *Gpu, w: Hit, rows_n: usize, cols_n: usize, n: usize, x: hal.DevPtr, y: hal.DevPtr, keep: bool) !void {
         if (!self.act8 or cols_n % 64 != 0) return error.Q4NeedsAct8;
         var pq: hal.DevPtr = undefined;
@@ -1628,7 +1618,6 @@ pub const Gpu = struct {
                 var tpr: u32 = 4;
                 while (tpr < 256 and tpr * 2 <= ng) tpr *= 2;
                 if (tpr > 32 and rows_n >= 2048) tpr = 32; // (enough rows to fill the GPU a warp each)
-                tpr = @min(tpr, mvnTprMax());
                 const rpb = 256 / tpr;
                 var p2 = [_]?*anyopaque{ &pw, &pq2, &ps2, &py2, &rows, &cols, &n2, &tpr };
                 try self.launch(self.k_q4.?[0], .{ @intCast((rows_n + rpb - 1) / rpb), 1, 1 }, .{ 256, 1, 1 }, 0, &p2);
