@@ -112,6 +112,7 @@ typedef struct {
     VkCommandBuffer cap;
     bool capturing, cap_broken;
     uint64_t cap_value;
+    bool nobar; /* zinc_vk_no_barrier: the next command goes in without the barrier before it */
 } Stream;
 static Stream *def, **streams; /* the default stream; every live one (frees wait for them) */
 static int nstreams;
@@ -158,7 +159,8 @@ static VkCommandBuffer cmd(Stream *s) {
         s->rec = s->at, s->at = (s->at + 1) % NCB, s->n = 0;
     }
     VkCommandBuffer cb = s->ring[s->rec].cb;
-    barrier(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+    if (!s->nobar) barrier(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+    s->nobar = false;
     s->n++;
     return cb;
 }
@@ -166,7 +168,8 @@ static VkCommandBuffer cmd(Stream *s) {
 /* a launch's command buffer: the capture's while one is open */
 static VkCommandBuffer cmd_launch(Stream *s) {
     if (!s->capturing) return cmd(s);
-    barrier(s->cap, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+    if (!s->nobar) barrier(s->cap, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+    s->nobar = false;
     return s->cap;
 }
 
@@ -419,6 +422,14 @@ bool zinc_vk_capture_end(void *sp, void **exec) {
 
 /* broken: its launches ran when the capture broke; never submitted again */
 bool zinc_vk_graph_broken(void *exec) { return exec && ((Graph *)exec)->broken; }
+
+/* the stream's next command may overlap the ones since the last barrier: the caller vouches
+   that it reads nothing they write and writes nothing they read or write */
+void zinc_vk_no_barrier(void *s) {
+    lock(&mu);
+    st(s)->nobar = true;
+    unlock(&mu);
+}
 
 bool zinc_vk_graph_launch(void *exec, void *sp) {
     Graph *g = exec;

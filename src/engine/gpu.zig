@@ -32,6 +32,7 @@ fn envIs(name: [*:0]const u8, val: []const u8) bool {
 var group_off = false;
 /// ZINC_NO_GEMM=1: the old batched int8 kernel (float activations) for prefill (A/B).
 var gemm_off = false;
+var overlap_off = false; // ZINC_VK_OVERLAP=0: Gpu.noBarrier does nothing
 /// ZINC_NO_TC=1: prefill GEMMs of 64+ tokens on dp4a (mm_q8q8), not the tensor cores.
 pub var tc_off = false;
 fn mmh_on() bool {
@@ -197,6 +198,7 @@ pub const Gpu = struct {
         handoff.Handoff.init();
         group_off = libc.getenv("ZINC_NO_GROUP") != null;
         gemm_off = libc.getenv("ZINC_NO_GEMM") != null;
+        overlap_off = if (libc.getenv("ZINC_VK_OVERLAP")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         skinny_off = libc.getenv("ZINC_NO_SKINNY") != null;
         if (hal.metal and !hal.metalWanted()) {
             diag.set("the Metal backend is experimental: ZINC_GPU=metal (or ZINC_METAL=1) turns it on (docs/32)", .{});
@@ -1420,6 +1422,14 @@ pub const Gpu = struct {
         try B.syncStream(self.stream);
         self.trips += 1;
         if (prof.on or prof.segs) prof.collect();
+    }
+
+    /// The next launch may overlap the ones since the last barrier (Vulkan, launched as they
+    /// come: not while graphs buffer or capture, nor under the profiler; ZINC_VK_OVERLAP=0
+    /// off). The caller vouches it reads nothing they write and writes nothing they touch.
+    pub fn noBarrier(self: *Gpu) void {
+        if (overlap_off or self.graphs_on or prof.on) return;
+        B.noBarrier(self.stream);
     }
 
     pub fn launch(self: *Gpu, f: hal.Func, grid: [3]u32, block: [3]u32, smem: u32, params: []?*anyopaque) !void {

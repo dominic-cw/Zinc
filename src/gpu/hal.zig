@@ -746,6 +746,11 @@ const Dispatch = struct {
     pub fn graphBroken(exec: ?*anyopaque) bool {
         return vulkan() and Vk.graphBroken(exec);
     }
+    /// Vulkan: the next launch on s goes in without a barrier before it (it may overlap the
+    /// launches since the last one); elsewhere nothing (streams keep their order).
+    pub fn noBarrier(s: Stream) void {
+        if (vulkan()) Vk.noBarrier(s);
+    }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         return if (vulkan()) Vk.launch(f, grid, block, smem, s, params) else Cuda.launch(f, grid, block, smem, s, params);
     }

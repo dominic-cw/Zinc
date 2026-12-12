@@ -943,9 +943,19 @@ pub const Dev = struct {
 
     /// The shared expert of x (d.xl): d.shy and its gate's input d.scale.
     pub fn shared(d: *Dev, c: anytype, m: anytype, scale_done: bool) !void {
+        try d.sharedIn(m, scale_done);
+        try d.sharedOut(c, m);
+    }
+
+    /// shared's first half: gate | up (and the scale) from x's int8 copy.
+    pub fn sharedIn(d: *Dev, m: anytype, scale_done: bool) !void {
+        try d.gpu.mvDevMany(&.{ m.sh_gate, m.sh_up }, d.xl, d.sg);
+        if (!scale_done) try d.gpu.mvDev(m.sh_scale, d.xl, d.scale);
+    }
+
+    /// shared's second half: silu(gate) up through down into d.shy.
+    pub fn sharedOut(d: *Dev, c: anytype, m: anytype) !void {
         const gpu = d.gpu;
-        try gpu.mvDevMany(&.{ m.sh_gate, m.sh_up }, d.xl, d.sg);
-        if (!scale_done) try gpu.mvDev(m.sh_scale, d.xl, d.scale);
         if (!no_fuse and c.shared_inter == 512 and try gpu.mvSiluDown(m.sh_down, d.sg, d.su, d.shy)) return;
         var sg = d.sg;
         var su = d.su;
@@ -1196,14 +1206,29 @@ pub const Dev = struct {
             }
             // routed as soon as the logits are made
             const tw = Gpu.now();
-            if (groute) try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob) else {
+            // overlap (Vulkan): the routing, the shared expert's gate/up and the experts' input
+            // all read only x (its floats, its int8 copy, the router's logits); then the shared
+            // down beside the experts' gate/up (neither reads what the other writes)
+            const lap = groute and res and !serial_shared and d.dfr == null;
+            var early_in: ?[2]Ptr = null;
+            if (groute) {
+                try d.xc.?.route(off(d.xl, H), E, c.top_k, c.norm_topk_prob);
+                if (lap) {
+                    gpu.noBarrier();
+                    try d.sharedIn(m, scale_done);
+                    gpu.noBarrier();
+                    early_in = try expertIn(d.xc.?, m, d.xl);
+                    try d.sharedOut(c, m);
+                    gpu.noBarrier();
+                }
+            } else {
                 if (xr) |r| try xroute.drain(d, c, st, r);
                 if (res) try gpu.getWithPinned(d.host_xl[H..][0..E], off(d.xl, H), pinned_xl) else try gpu.getWithPinned(d.host_xl[0 .. H + E], d.xl, pinned_xl);
             }
             st.step_prof.wait += Gpu.now() - tw;
             // Submit the shared work before CPU routing or expert work. Keep it in the
             // current graph segment when routing and experts both stay on the GPU.
-            if (!serial_shared) {
+            if (!serial_shared and !lap) {
                 try d.shared(c, m, scale_done);
                 if (!groute) try gpu.segEnd();
             }
@@ -1231,7 +1256,7 @@ pub const Dev = struct {
             if (!res) if (ahead) |a| a.handoff(li, d.host_xl[0..H], null, st.moe_sel[0..nsel]);
             if (res) {
                 const xc = d.xc.?;
-                const rin = try expertIn(xc, m, d.xl);
+                const rin = early_in orelse try expertIn(xc, m, d.xl);
                 xc.setLayer(m.bp.?);
                 if (groute) try xc.runRouted(li, rin[0], rin[1], d.y) else {
                     var es: [xcache.max_hits]u32 = undefined;

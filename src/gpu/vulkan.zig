@@ -63,6 +63,7 @@ extern "c" fn zinc_vk_capture_end(s: Stream, exec: *?*anyopaque) bool;
 extern "c" fn zinc_vk_graph_launch(exec: *anyopaque, s: Stream) bool;
 extern "c" fn zinc_vk_graph_destroy(exec: ?*anyopaque) void;
 extern "c" fn zinc_vk_graph_broken(exec: ?*anyopaque) bool;
+extern "c" fn zinc_vk_no_barrier(s: ?*anyopaque) void;
 extern "c" fn zinc_vk_wait_flag(f: *const volatile u32, s: Stream) bool;
 extern "c" fn zinc_vk_event_create() Event;
 extern "c" fn zinc_vk_event_create_timed() Event;
@@ -101,6 +102,9 @@ pub const Backend = struct {
     }
     pub fn graphBroken(exec: ?*anyopaque) bool {
         return zinc_vk_graph_broken(exec);
+    }
+    pub fn noBarrier(s: Stream) void {
+        zinc_vk_no_barrier(s);
     }
     pub fn init(ordinal: c_int) bool {
         return watch.run(.vulkan, zinc_vk_init, .{ordinal});
