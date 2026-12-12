@@ -277,6 +277,51 @@ void main() {
 }
 #endif
 
+// prefill's k_inject (inj activated: [n][hc]), y + sigm(scale) * shy first when shy is set,
+// then k_group_rms_q of the new streams: a workgroup a (token, stream) group of H
+#ifdef K_k_add_rms_qn
+PC { ptr streams, y, shy, scale, inj, w, out_, xq, xs; uint group; float eps; uint hc; } p;
+void main() {
+    // a warp a 64-column piece (lanes ln, ln + 32), up to 4 pieces: values stay in registers
+    uint o = BID.x * p.group, t = BID.x / p.hc, ln = TID.x & 31, wp = TID.x >> 5, nw = BDIM.x >> 5;
+    F32 g = F32(p.streams + uint64_t(o) * 4), y = F32(p.y + uint64_t(t) * p.group * 4), shy = F32(p.shy + uint64_t(t) * p.group * 4);
+    F32 ww = F32(p.w + uint64_t(BID.x % p.hc) * p.group * 4);
+    bool sh = p.shy != 0;
+    float f = F32(p.inj).v[BID.x], sg = sh ? sigm(F32(p.scale).v[t]) : 0.f, ss = 0.f;
+    float va[4], vb[4];
+    for (uint k = 0; k < 4; k++) {
+        uint c = wp + k * nw;
+        va[k] = 0.f;
+        vb[k] = 0.f;
+        if (c * 64 < p.group) {
+            uint i0 = c * 64 + ln, i1 = i0 + 32;
+            float a = g.v[i0] + f * (sh ? y.v[i0] + sg * shy.v[i0] : y.v[i0]);
+            float b = g.v[i1] + f * (sh ? y.v[i1] + sg * shy.v[i1] : y.v[i1]);
+            g.v[i0] = a;
+            g.v[i1] = b;
+            va[k] = a;
+            vb[k] = b;
+            ss += a * a + b * b;
+        }
+    }
+    float inv = inversesqrt(blockSum(ss) / p.group + p.eps);
+    for (uint k = 0; k < 4; k++) {
+        uint c = wp + k * nw;
+        if (c * 64 < p.group) put64q(p.out_, p.xq, p.xs, o + c * 64, ln, va[k] * inv * ww.v[c * 64 + ln], vb[k] * inv * ww.v[c * 64 + 32 + ln]);
+    }
+}
+#endif
+
+// s[t][k][:] += y[t][:] (MTP's fuse: the embedding projection into each stream)
+#ifdef K_k_add_bc
+PC { ptr s, y; uint H, hc, n; } p;
+void main() {
+    uint i = GIDX;
+    if (i >= p.H * p.hc * p.n) return;
+    F32(p.s).v[i] += F32(p.y).v[(i / (p.H * p.hc)) * p.H + i % p.H];
+}
+#endif
+
 #ifdef K_k_rank_act_q
 PC { ptr r, xq, xs; uint n; float inv_hc; } p;
 void main() {
@@ -353,6 +398,100 @@ void main() {
         }
         streams.v[i] += key.v[i] + siluf(acc);
         ring.v[uint(uint64_t(p.pos) * H4 + ch)] = scratch.v[i];
+    }
+}
+#endif
+
+// PLE core for a chunk (ple.zig coreChunk), three passes. 1: a workgroup a (stream, token):
+// key normed, the gate from it and the normed stream, key = gate * value, cin its norm.
+#ifdef K_k_ple_norm_n
+PC { ptr streams, key, value, key1p, query1p, conv1p, cin; uint H, hc; float eps; } p;
+void main() {
+    uint s = BID.x, t = BID.y, H = p.H, H4 = H * p.hc;
+    uint64_t base = (uint64_t(t) * H4 + uint64_t(s) * H) * 4, wb = uint64_t(s) * H * 4;
+    F32 streams = F32(p.streams + base), key = F32(p.key + base), cin = F32(p.cin + base);
+    F32 value = F32(p.value + uint64_t(t) * H * 4);
+    F32 key1p = F32(p.key1p + wb), query1p = F32(p.query1p + wb), conv1p = F32(p.conv1p + wb);
+    float ss = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) ss += key.v[i] * key.v[i];
+    float inv = inversesqrt(blockSum(ss) / H + p.eps);
+    for (uint i = TID.x; i < H; i += BDIM.x) key.v[i] *= inv * key1p.v[i];
+    ss = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) ss += streams.v[i] * streams.v[i];
+    inv = inversesqrt(blockSum(ss) / H + p.eps);
+    float d = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) d += key.v[i] * streams.v[i] * inv * query1p.v[i];
+    float gate = blockSum(d) * inversesqrt(float(H));
+    float mag = sqrt(max(abs(gate), 1e-6f));
+    gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
+    float sg = sigm(gate);
+    ss = 0.f;
+    for (uint i = TID.x; i < H; i += BDIM.x) {
+        float k = sg * value.v[i];
+        key.v[i] = k;
+        ss += k * k;
+    }
+    inv = inversesqrt(blockSum(ss) / H + p.eps);
+    for (uint i = TID.x; i < H; i += BDIM.x) cin.v[i] = key.v[i] * inv * conv1p.v[i];
+}
+#endif
+
+// 2: a thread a (channel, token): the dilated causal conv over cin (earlier tokens of the
+// chunk, else the ring, slot (pos + t - age) mod frames), streams += key + silu(conv).
+#ifdef K_k_ple_conv_n
+PC { ptr streams, key, cin, convw, ring; uint pos, frames, H4, K, dil; } p;
+void main() {
+    uint ch = BID.x * BDIM.x + TID.x, t = BID.y;
+    if (ch >= p.H4) return;
+    F32 cin = F32(p.cin), convw = F32(p.convw), ring = F32(p.ring);
+    uint at = t * p.H4 + ch;
+    float acc = convw.v[ch * p.K + p.K - 1] * cin.v[at];
+    for (uint k = 0; k + 1 < p.K; k++) {
+        uint age = (p.K - 1 - k) * p.dil;
+        float x = age <= t ? cin.v[at - age * p.H4] : ring.v[uint(uint64_t(((p.pos + t) % p.frames + p.frames - age) % p.frames) * p.H4 + ch)];
+        acc += convw.v[ch * p.K + k] * x;
+    }
+    F32 streams = F32(p.streams);
+    streams.v[at] += F32(p.key).v[at] + siluf(acc);
+}
+#endif
+
+// 3: the ring keeps the chunk's last m (= min(n, frames)) inputs, token t in (pos + t) mod frames.
+#ifdef K_k_ple_ring_n
+PC { ptr cin, ring; uint pos, frames, H4, n, m; } p;
+void main() {
+    uint ch = BID.x * BDIM.x + TID.x;
+    if (ch >= p.H4) return;
+    uint t = p.n - p.m + BID.y;
+    F32(p.ring).v[uint(uint64_t((p.pos + t) % p.frames) * p.H4 + ch)] = F32(p.cin).v[t * p.H4 + ch];
+}
+#endif
+
+// The PLE n-gram rows of a chunk from the q4g32 table in VRAM (prefill_dev.pleDev): ids
+// [n][ncol] global rows, bases [shards] u64 (rps rows of rb bytes each), out [n][ncol][cols].
+// A workgroup a (column, token), a thread two values; rowq.decodeRow's values, a marked row's
+// (first scale 0xffff) BF16 side row in its place.
+#ifdef K_k_ple_gather
+PC { ptr bases, hot, ids, out_; uint rps, rb, cols, ncol; } p;
+void main() {
+    uint c = BID.x, t = BID.y, k = TID.x;
+    uint r = U32(p.ids + (uint64_t(t) * p.ncol + c) * 4).v[0];
+    uint s = r / p.rps, ri = r % p.rps;
+    uvec2 bw = U32x2(p.bases + uint64_t(s) * 8).v[0];
+    uint64_t row = (uint64_t(bw.y) << 32 | uint64_t(bw.x)) + uint64_t(ri) * p.rb;
+    uint pl = p.cols / 2;
+    uint64_t o = p.out_ + (uint64_t(t) * p.ncol * p.cols + uint64_t(c) * p.cols) * 4;
+    if (uint(U16(row + pl).v[0]) == 0xffffu) {
+        uint hi = U32(row).v[0];
+        for (uint i = k; i < p.cols; i += BDIM.x) F32(o + i * 4).v[0] = uintBitsToFloat(uint(U16(p.hot + (uint64_t(hi) * p.cols + i) * 2).v[0]) << 16);
+        return;
+    }
+    for (uint b = k; b < pl; b += BDIM.x) {
+        uint v = uint(U8(row + b).v[0]);
+        uint i = 2 * b;
+        float s0 = float(F16(row + pl + (i / 32) * 2).v[0]);
+        F32(o + i * 4).v[0] = float(int(v & 15u) - 8) * s0;
+        F32(o + (i + 1) * 4).v[0] = float(int(v >> 4) - 8) * s0;
     }
 }
 #endif

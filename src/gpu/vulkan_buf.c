@@ -106,6 +106,12 @@ typedef struct {
     int nw;
     Buf stage;
     uint64_t stage_used;
+    /* graph capture (zinc_vk_capture_*): launches record into cap, which is kept and
+       submitted again by zinc_vk_graph_launch; any other command breaks the capture (what
+       it recorded is submitted at once and the rest runs as usual) */
+    VkCommandBuffer cap;
+    bool capturing, cap_broken;
+    uint64_t cap_value;
 } Stream;
 static Stream *def, **streams; /* the default stream; every live one (frees wait for them) */
 static int nstreams;
@@ -137,8 +143,12 @@ static void barrier(VkCommandBuffer cb, uint32_t dst_stage, uint32_t dst_access)
     vkCmdPipelineBarrier(cb, STAGE_COMPUTE_SHADER | STAGE_TRANSFER | STAGE_HOST, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
+static bool flush(Stream *s);
+static void cap_break(Stream *s);
+
 /* the stream's recording command buffer, with a barrier after everything before it */
 static VkCommandBuffer cmd(Stream *s) {
+    if (s->capturing) cap_break(s); /* (a copy, a transfer: not in a graph) */
     if (s->rec < 0) {
         Cmd *c = &s->ring[s->at];
         if (c->value && !wait_sem(s->tl, c->value)) return NULL;
@@ -153,7 +163,42 @@ static VkCommandBuffer cmd(Stream *s) {
     return cb;
 }
 
+/* a launch's command buffer: the capture's while one is open */
+static VkCommandBuffer cmd_launch(Stream *s) {
+    if (!s->capturing) return cmd(s);
+    barrier(s->cap, STAGE_COMPUTE_SHADER | STAGE_TRANSFER, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+    return s->cap;
+}
+
+/* cb submitted on s's timeline after its earlier work; its value in *v */
+static bool submit_cb(Stream *s, VkCommandBuffer cb, uint64_t *v) {
+    uint64_t val = ++s->submitted;
+    uint32_t stages[NWAIT];
+    for (int i = 0; i < s->nw; i++) stages[i] = STAGE_ALL;
+    VkTimelineSemaphoreSubmitInfo ti = { ST_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL, (uint32_t)s->nw, s->wval, 1, &val };
+    VkSubmitInfo si = { ST_SUBMIT_INFO, &ti, (uint32_t)s->nw, s->wsem, stages, 1, &cb, 1, &s->tl };
+    VkResult r = vkQueueSubmit(queue, 1, &si, (uint64_t)0);
+    s->nw = 0;
+    if (r != 0) {
+        fprintf(stderr, "zn: Vulkan submit failed (%d)%s\n", r, r == -4 ? ": the device is lost (a kernel fault or hang)" : "");
+        s->submitted--;
+        return false;
+    }
+    *v = val;
+    return true;
+}
+
+/* a command other than a launch in a capture: what it recorded runs now, in order */
+static void cap_break(Stream *s) {
+    s->capturing = false, s->cap_broken = true;
+    flush(s); /* the work recorded before the capture began */
+    barrier(s->cap, STAGE_HOST, ACCESS_HOST_READ | ACCESS_HOST_WRITE);
+    vkEndCommandBuffer(s->cap);
+    submit_cb(s, s->cap, &s->cap_value);
+}
+
 static bool flush(Stream *s) {
+    if (s->capturing) cap_break(s);
     if (s->rec < 0) return true;
     VkCommandBuffer cb = s->ring[s->rec].cb;
     barrier(cb, STAGE_HOST, ACCESS_HOST_READ | ACCESS_HOST_WRITE);
@@ -176,16 +221,19 @@ static bool flush(Stream *s) {
 
 /* submit at FLUSH_AT commands, or early when the GPU has run dry (so it starts) */
 static void after(Stream *s) {
+    if (s->capturing) return;
     uint64_t done = 0;
     if (s->n >= FLUSH_AT || (s->n >= eager && sem_value(s->tl, &done) == 0 && done >= s->submitted)) flush(s);
 }
 
 /* submit and wait; mu is held on entry and exit, released while waiting */
+static void prof_late(void); /* (vulkan_kern.c) */
 static bool sync_locked(Stream *s) {
     if (!flush(s)) return false;
     uint64_t v = s->submitted;
     unlock(&mu);
     bool ok = wait_sem(s->tl, v);
+    if (ok) prof_late();
     lock(&mu);
     if (ok && s->submitted == v && s->rec < 0) s->stage_used = 0;
     return ok;
@@ -320,4 +368,74 @@ bool zinc_vk_event_elapsed(void *a, void *b, float *ms) {
     if (vkGetQueryPoolResults(dev, y->qp, 0, 1, sizeof t1, &t1, sizeof t1, QUERY_RESULT_64 | QUERY_RESULT_WAIT) != 0) return false;
     *ms = (float)((double)(int64_t)(t1 - t0) * props.properties.limits.timestampPeriod * 1e-6);
     return true;
+}
+
+/* ---- graphs: a segment of launches recorded once, submitted again as it is ---- */
+typedef struct { VkCommandBuffer cb; VkCommandPool pool; Stream *s; uint64_t value; bool broken; } Graph;
+static int graphs_ok = -1;
+
+bool zinc_vk_graphs_available(void) {
+    if (graphs_ok < 0) {
+        /* opt-in (ZINC_VK_GRAPHS=1): replaying the captured buffers measured slower than
+           recording them again on AMD's Windows driver (decode 82 -> 74 t/s, rounds of 3 streams
+           111 -> 88) */
+        const char *v = getenv("ZINC_VK_GRAPHS");
+        graphs_ok = v && strcmp(v, "0") && !getenv("ZINC_VK_PROF");
+    }
+    return dev && graphs_ok;
+}
+
+bool zinc_vk_capture_begin(void *sp) {
+    if (!zinc_vk_graphs_available()) return false;
+    lock(&mu);
+    Stream *s = st(sp);
+    bool ok = !s->capturing;
+    VkCommandBuffer cb = NULL;
+    VkCommandBufferAllocateInfo ai = { ST_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->pool, 0, 1 };
+    ok = ok && vkAllocateCommandBuffers(dev, &ai, &cb) == 0;
+    VkCommandBufferBeginInfo bi = { ST_COMMAND_BUFFER_BEGIN_INFO, NULL, 0x4 /* SIMULTANEOUS_USE */, NULL };
+    ok = ok && vkBeginCommandBuffer(cb, &bi) == 0;
+    if (ok) s->cap = cb, s->capturing = true, s->cap_broken = false, s->cap_value = 0;
+    unlock(&mu);
+    return ok;
+}
+
+bool zinc_vk_capture_end(void *sp, void **exec) {
+    lock(&mu);
+    Stream *s = st(sp);
+    Graph *g = calloc(1, sizeof *g);
+    g->cb = s->cap, g->pool = s->pool, g->s = s;
+    if (s->cap_broken) {
+        g->broken = true, g->value = s->cap_value;
+    } else if (s->capturing) {
+        barrier(s->cap, STAGE_HOST, ACCESS_HOST_READ | ACCESS_HOST_WRITE);
+        vkEndCommandBuffer(s->cap);
+    }
+    s->capturing = false, s->cap_broken = false, s->cap = NULL;
+    unlock(&mu);
+    *exec = g;
+    return true;
+}
+
+/* broken: its launches ran when the capture broke; never submitted again */
+bool zinc_vk_graph_broken(void *exec) { return exec && ((Graph *)exec)->broken; }
+
+bool zinc_vk_graph_launch(void *exec, void *sp) {
+    Graph *g = exec;
+    if (!g || g->broken) return g != NULL;
+    lock(&mu);
+    Stream *s = st(sp);
+    bool ok = flush(s) && submit_cb(s, g->cb, &g->value);
+    unlock(&mu);
+    return ok;
+}
+
+void zinc_vk_graph_destroy(void *exec) {
+    Graph *g = exec;
+    if (!g || !dev) return;
+    if (g->value) wait_sem(g->s->tl, g->value);
+    lock(&mu);
+    vkFreeCommandBuffers(dev, g->pool, 1, &g->cb);
+    unlock(&mu);
+    free(g);
 }

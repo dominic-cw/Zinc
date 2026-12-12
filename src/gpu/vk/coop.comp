@@ -83,3 +83,183 @@ void main() {
     }
 }
 #endif
+
+// mm_q8q8's product on f16 cooperative matrices, F32 sums over the whole row: weights and
+// tokens go to shared memory as f16 (int8 code x its group's scale), so no per-group int32
+// tile has to come back through shared memory to be scaled. Not mm_q8q8's floats bit for
+// bit (each operand rounds once to f16, relative 2^-11; the sums are F32): prefill only.
+// A workgroup: 128 rows x 64 tokens, 8 subgroups of 32 x 32; K in steps of 32, the global
+// loads two steps ahead of the step computing (memory latency on an APU is long).
+#ifdef K_mm_q8q8_h
+PC { ptr w, xq, xs, y; uint rows, cols, n; } p;
+#define SH 20 // words a row: 32 f16 and 8 of padding
+shared uint sA[2 * 128 * SH], sB[2 * 64 * SH];
+
+uint tid, r0, t0, ng;
+uint64_t rb;
+struct Stage { uvec4 a; uvec2 b; float fa, fb; };
+
+Stage fetchH(uint ks) {
+    Stage v;
+    uint k0 = ks * 32, g = k0 / 64;
+    uint r = r0 + (tid >> 1), h = tid & 1;
+    v.a = r < p.rows ? U32x4(p.w + uint64_t(r) * rb + k0 + 16 * h).v[0] : uvec4(0);
+    v.fa = r < p.rows ? float(F16(p.w + uint64_t(r) * rb + p.cols).v[g]) : 0.f;
+    uint t = t0 + (tid >> 2), q = tid & 3;
+    v.b = t < p.n ? U32x2(p.xq + uint64_t(t) * p.cols + k0 + 8 * q).v[0] : uvec2(0);
+    v.fb = t < p.n ? F32(p.xs + (uint64_t(t) * ng + g) * 4).v[0] : 0.f;
+    return v;
+}
+// 4 int8 codes (a word) times s: two words of f16 pairs
+uvec2 h4(uint v, float s) {
+    vec4 f = vec4(float(int(v << 24) >> 24), float(int(v << 16) >> 24), float(int(v << 8) >> 24), float(int(v) >> 24)) * s;
+    return uvec2(packHalf2x16(f.xy), packHalf2x16(f.zw));
+}
+void stashH(Stage v, uint b) {
+    uint oa = b * 128 * SH + (tid >> 1) * SH + (tid & 1) * 8;
+    uvec2 a0 = h4(v.a.x, v.fa), a1 = h4(v.a.y, v.fa), a2 = h4(v.a.z, v.fa), a3 = h4(v.a.w, v.fa);
+    sA[oa] = a0.x, sA[oa + 1] = a0.y, sA[oa + 2] = a1.x, sA[oa + 3] = a1.y;
+    sA[oa + 4] = a2.x, sA[oa + 5] = a2.y, sA[oa + 6] = a3.x, sA[oa + 7] = a3.y;
+    uint ob = b * 64 * SH + (tid >> 2) * SH + (tid & 3) * 4;
+    uvec2 b0 = h4(v.b.x, v.fb), b1 = h4(v.b.y, v.fb);
+    sB[ob] = b0.x, sB[ob + 1] = b0.y, sB[ob + 2] = b1.x, sB[ob + 3] = b1.y;
+}
+
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[2][2];
+uint wr, wt;
+void step(uint b) {
+    for (uint kk = 0; kk < 32; kk += 16) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[2];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> x[2];
+        for (uint i = 0; i < 2; i++) {
+            coopMatLoad(a[i], sA, b * 128 * SH + (wr + 16 * i) * SH + kk / 2, SH, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x[i], sB, b * 64 * SH + (wt + 16 * i) * SH + kk / 2, SH, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++) c[i][j] = coopMatMulAdd(a[i], x[j], c[i][j]);
+    }
+}
+
+void main() {
+    tid = TID.x, r0 = BID.x * 128, t0 = BID.y * 64, ng = p.cols / 64;
+    rb = (uint64_t(p.cols) + p.cols / 32 + 15) & ~uint64_t(15);
+    uint sg = tid >> 5, lane = tid & 31;
+    wr = (sg & 3) * 32, wt = (sg >> 2) * 32;
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) c[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
+    uint k0 = 0, k1 = p.cols / 32; // (even: cols % 64 == 0)
+    stashH(fetchH(k0), 0);
+    Stage n1 = fetchH(k0 + 1), n2;
+    barrier();
+    // two steps an iteration, so the stages in flight stay in named registers
+    for (uint ks = k0; ks < k1; ks += 2) {
+        if (ks + 2 < k1) n2 = fetchH(ks + 2);
+        step(0);
+        stashH(n1, 1); // step ks + 1
+        barrier();
+        if (ks + 3 < k1) n1 = fetchH(ks + 3);
+        step(1);
+        if (ks + 2 < k1) stashH(n2, 0);
+        barrier();
+    }
+    uint64_t yb = p.y;
+    // out through shared memory (a subgroup's 16 x 16 tile at a time), only rows and tokens in range
+    uint base = sg * 256;
+    for (uint i = 0; i < 2; i++)
+        for (uint j = 0; j < 2; j++) {
+            coopMatStore(c[i][j], sA, base, 16, gl_CooperativeMatrixLayoutColumnMajor); // [token][row]
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane; e < 256; e += 32) {
+                uint tt = e / 16, rr = e % 16;
+                uint row = r0 + wr + 16 * i + rr, t = t0 + wt + 16 * j + tt;
+                if (row < p.rows && t < p.n) F32(yb + (uint64_t(t) * p.rows + row) * 4).v[0] = uintBitsToFloat(sA[base + e]);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+}
+#endif
+
+
+// mm_bf16 for prefill on f16 cooperative matrices: y [n][rows] = W x, W bf16 rows, x [n][cols]
+// f32, both to f16 in shared memory (bf16's 8 bits of mantissa fit f16's 10; exponents past
+// f16's range would not: the router and gates are small), F32 sums. Not mm_bf16's floats.
+#ifdef K_mm_bf16_h
+PC { ptr w, x, y; uint rows, cols, n; } p;
+#define SB 20 // words a row: 32 f16 and 8 of padding
+shared uint bA[2 * 128 * SB], bB[2 * 64 * SB];
+uint tid, r0, t0;
+struct BStage { uvec4 a; vec4 b0, b1; };
+BStage fetchB(uint ks) {
+    BStage v;
+    uint k0 = ks * 32, r = r0 + (tid >> 1), h = tid & 1, t = t0 + (tid >> 2), q = tid & 3;
+    v.a = r < p.rows ? U32x4(p.w + (uint64_t(r) * p.cols + k0 + 16 * h) * 2).v[0] : uvec4(0); // 8 bf16
+    // (16 bf16 a thread: two loads)
+    v.b0 = t < p.n ? F32x4(p.x + (uint64_t(t) * p.cols + k0 + 8 * q) * 4).v[0] : vec4(0.f);
+    v.b1 = t < p.n ? F32x4(p.x + (uint64_t(t) * p.cols + k0 + 8 * q + 4) * 4).v[0] : vec4(0.f);
+    return v;
+}
+uvec4 a2, a3; // (the second 8 bf16 of a thread's 16)
+void stashB(BStage v, uvec4 vb, uint b) {
+    uint oa = b * 128 * SB + (tid >> 1) * SB + (tid & 1) * 8;
+    uint w8[8] = uint[8](v.a.x, v.a.y, v.a.z, v.a.w, vb.x, vb.y, vb.z, vb.w);
+    for (uint i = 0; i < 8; i++) {
+        float lo = bf(w8[i] & 0xffffu), hi = uintBitsToFloat(w8[i] & 0xffff0000u);
+        bA[oa + i] = packHalf2x16(vec2(lo, hi));
+    }
+    uint ob = b * 64 * SB + (tid >> 2) * SB + (tid & 3) * 4;
+    bB[ob] = packHalf2x16(v.b0.xy), bB[ob + 1] = packHalf2x16(v.b0.zw), bB[ob + 2] = packHalf2x16(v.b1.xy), bB[ob + 3] = packHalf2x16(v.b1.zw);
+}
+uvec4 fetchB2(uint ks) {
+    uint k0 = ks * 32, r = r0 + (tid >> 1), h = tid & 1;
+    return r < p.rows ? U32x4(p.w + (uint64_t(r) * p.cols + k0 + 16 * h + 8) * 2).v[0] : uvec4(0);
+}
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cb[2][2];
+uint wrb, wtb;
+void stepB(uint b) {
+    for (uint kk = 0; kk < 32; kk += 16) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[2];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> x[2];
+        for (uint i = 0; i < 2; i++) {
+            coopMatLoad(a[i], bA, b * 128 * SB + (wrb + 16 * i) * SB + kk / 2, SB, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x[i], bB, b * 64 * SB + (wtb + 16 * i) * SB + kk / 2, SB, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++) cb[i][j] = coopMatMulAdd(a[i], x[j], cb[i][j]);
+    }
+}
+void main() {
+    tid = TID.x, r0 = BID.x * 128, t0 = BID.y * 64;
+    uint sg = tid >> 5, lane = tid & 31;
+    wrb = (sg & 3) * 32, wtb = (sg >> 2) * 32;
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) cb[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
+    uint nk = p.cols / 32;
+    stashB(fetchB(0), fetchB2(0), 0);
+    barrier();
+    for (uint ks = 0; ks < nk; ks++) {
+        uint b = ks & 1;
+        BStage nx;
+        uvec4 nx2;
+        if (ks + 1 < nk) nx = fetchB(ks + 1), nx2 = fetchB2(ks + 1);
+        stepB(b);
+        if (ks + 1 < nk) stashB(nx, nx2, b ^ 1);
+        barrier();
+    }
+    uint base = sg * 256;
+    for (uint i = 0; i < 2; i++)
+        for (uint j = 0; j < 2; j++) {
+            coopMatStore(cb[i][j], bA, base, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane; e < 256; e += 32) {
+                uint tt = e / 16, rr = e % 16;
+                uint row = r0 + wrb + 16 * i + rr, t = t0 + wtb + 16 * j + tt;
+                if (row < p.rows && t < p.n) F32(p.y + (uint64_t(t) * p.rows + row) * 4).v[0] = uintBitsToFloat(bA[base + e]);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+}
+#endif

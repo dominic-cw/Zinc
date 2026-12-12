@@ -41,6 +41,7 @@ typedef const void *A; /* allocation callbacks (always NULL) */
     X(VkResult, vkCreateCommandPool, (VkDevice, const VkCommandPoolCreateInfo *, A, VkCommandPool *))                  \
     X(void, vkDestroyCommandPool, (VkDevice, VkCommandPool, A))                                                        \
     X(VkResult, vkAllocateCommandBuffers, (VkDevice, const VkCommandBufferAllocateInfo *, CB *))                       \
+    X(void, vkFreeCommandBuffers, (VkDevice, VkCommandPool, uint32_t, const CB *))                                     \
     X(VkResult, vkBeginCommandBuffer, (CB, const VkCommandBufferBeginInfo *))                                          \
     X(VkResult, vkEndCommandBuffer, (CB))                                                                              \
     X(VkResult, vkResetCommandBuffer, (CB, uint32_t))                                                                  \
@@ -183,6 +184,7 @@ static uint32_t coop_int8_k(void) {
     return k;
 }
 
+static bool isa_on; /* ZINC_VK_ISA: pipeline executable properties enabled */
 static bool make_device(void) {
     VkPhysicalDeviceVulkan11Features f11 = { ST_VULKAN_1_1_FEATURES, NULL, {0} };
     VkPhysicalDeviceVulkan12Features f12 = { ST_VULKAN_1_2_FEATURES, &f11, {0} };
@@ -222,8 +224,15 @@ static bool make_device(void) {
         e.pNext = &ec;
         e12.f[F12_vulkanMemoryModel] = 1, e12.f[F12_vulkanMemoryModelDeviceScope] = f12.f[F12_vulkanMemoryModelDeviceScope];
     }
-    const char *exts[4];
+    const char *exts[5];
     uint32_t ne = 0;
+    /* ZINC_VK_ISA=dir (diagnostic): the driver's per-pipeline statistics and ISA (vulkan_kern.c) */
+    struct { uint32_t sType; const void *pNext; VkBool32 on; } pexec = { 1000269000u, NULL, 1 };
+    if (getenv("ZINC_VK_ISA") && has_ext(pd, "VK_KHR_pipeline_executable_properties")) {
+        exts[ne++] = "VK_KHR_pipeline_executable_properties";
+        pexec.pNext = e.pNext, e.pNext = (void *)&pexec;
+        isa_on = true;
+    }
     if ((has_budget = has_ext(pd, "VK_EXT_memory_budget"))) exts[ne++] = "VK_EXT_memory_budget";
     if (has_coop) exts[ne++] = "VK_KHR_cooperative_matrix";
     if ((has_hostmem = has_ext(pd, "VK_EXT_external_memory_host") && !getenv("ZINC_VK_NO_IMPORT"))) {

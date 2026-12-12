@@ -48,6 +48,11 @@ pub const Dims = struct {
         return 4 * (64 * (m.D + 1) + m.ih * (m.D + 64));
     }
 
+    /// The Vulkan k_attn_score reads keys from memory: only the queries and the heads' dots.
+    fn scoreSmemVk(m: Dims) usize {
+        return 4 * m.ih * (m.D + 64);
+    }
+
     fn kvd(m: Dims) usize {
         return m.nkv * m.hd;
     }
@@ -577,7 +582,7 @@ pub const AttnDev = struct {
         const s2 = if (m.ih <= 4 and m.D <= 512 and m.D % 4 == 0 and ng >= score2_from) a.g2[@intFromBool(a.f8)] else null;
         if (s2) |f| {
             try a.gpu.launch(f, .{ @intCast(@max(1, (ng + 255) / 256)), 1, 1 }, .{ 128, 1, 1 }, 0, &p1);
-        } else try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmem()), &p1);
+        } else try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(if (hal.vulkan()) m.scoreSmemVk() else m.scoreSmem()), &p1);
         if (a.twoLevel()) {
             var cs = a.cs;
             var ci = a.cs + topBlocks(ng) * m.kb * 4;

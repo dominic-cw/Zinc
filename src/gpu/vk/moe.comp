@@ -161,7 +161,11 @@ void main() {
 // for rows p, p + P, ...; the terms go to shared memory and lane r folds row r's in order
 // into acc[t & 1], as the CPU's acc[h]. Warps past the rows still meet the barriers.
 #ifdef K_k_xe_mv
+#ifdef ROWS // k_xe_mvr: the hits of n rows (routeRows' tables, rk a row), row r's x at xq + r xrow
+PC { ptr pool, slots, count; uint64_t slot_bytes, moff, soff; ptr xq, xs; uint64_t xstride; ptr out_; uint rows, cols; float zp; uint L, fmt, rk; uint64_t xrow; } p;
+#else
 PC { ptr pool, slots, count; uint64_t slot_bytes, moff, soff; ptr xq, xs; uint64_t xstride; ptr out_; uint rows, cols; float zp; uint L, fmt; } p;
+#endif
 shared float xe_t[8 * 4 * 33];
 uint xeSpread(uint v) { return (v * 0x00204081u) & 0x01010101u; }
 // bytes 0, 2 of a then of b; bytes 1, 3 (Q4's even and odd columns: __byte_perm 0x6420, 0x7531)
@@ -266,11 +270,20 @@ void xeRows(uint F, uint P, ptr tiles, ptr scales, ptr a8, ptr as_, ptr outp, ui
 #define XE_P(F) if (P == 1u) XE(F, 1u); else if (P == 2u) XE(F, 2u); else if (P == 4u) XE(F, 4u); else if (P == 8u) XE(F, 8u); else XE(F, 16u)
 void main() {
     uint i = BID.y;
+#ifdef ROWS
+    uint rr_ = i / p.rk;
+    uint64_t xo = uint64_t(rr_) * p.xrow + uint64_t(i) * p.xstride;
+    uint w = TID.x / 32, row0 = (BID.x * 8 + w) * 4, P = 32u / p.L;
+    bool live = row0 < p.rows;
+    ptr m = p.pool + uint64_t(U32(p.slots).v[rr_ * (1 + p.rk) + i % p.rk]) * p.slot_bytes;
+    ptr a8 = p.xq + xo, as_ = p.xs + (xo / 64) * 4, o = p.out_ + uint64_t(i) * p.rows * 4;
+#else
     if (i >= U32(p.count).v[0]) return; // the whole workgroup
     uint w = TID.x / 32, row0 = (BID.x * 8 + w) * 4, P = 32u / p.L;
     bool live = row0 < p.rows;
     ptr m = p.pool + uint64_t(U32(p.slots).v[i]) * p.slot_bytes;
     ptr a8 = p.xq + uint64_t(i) * p.xstride, as_ = p.xs + uint64_t(i) * (p.xstride / 64) * 4, o = p.out_ + uint64_t(i) * p.rows * 4;
+#endif
     if (p.fmt == 2u) {
         XE_P(2u);
     } else if (p.fmt == 3u) {
@@ -298,6 +311,18 @@ void main() {
 
 // y[j] = sum in routing order of w[o] * (expert o's row j): ord 0, the hits in order
 // (count[0] of them); else ord [n | codes], a code hit i or 0x80000000 | CPU row i (yc)
+// y[r] = row r's k hits in order (yk [r k + o][H], w [r k + o]), as k_xe_sum sums one row's
+#ifdef K_k_xe_sum_n
+PC { ptr yk, w, y; uint H, k; } p;
+void main() {
+    uint j = GIDX, r = BID.y;
+    if (j >= p.H) return;
+    precise float s = 0.f;
+    for (uint o = 0; o < p.k; o++) s = s + F32(p.w + (uint64_t(r) * p.k + o) * 4).v[0] * F32(p.yk + ((uint64_t(r) * p.k + o) * p.H + j) * 4).v[0];
+    F32(p.y + (uint64_t(r) * p.H + j) * 4).v[0] = s;
+}
+#endif
+
 #ifdef K_k_xe_sum
 PC { ptr yk, yc, ord, w, count, y; uint H; } p;
 void main() {
@@ -336,45 +361,58 @@ void main() {
 
 // moe.route, one warp: the k largest logits (lower index on ties), ascending by expert; the
 // weights exp(l - max) over their sum (norm) or over every logit's, in the CPU's order
-#if defined(K_k_route) || defined(K_k_route_n)
+#if defined(K_k_route) || defined(K_k_route_n) || defined(K_k_route_rows)
 shared uint sel[32];
+#define RT_PER 32 // logits a lane holds (E <= 1024)
 void route(F32 l, uint E, uint k, uint norm, U32 ids, F32 w) {
     uint ln = TID.x;
+    // each lane's logits in registers once (e = ln + 32 j), ascending e
+    float r[RT_PER];
+    uint live = 0u, nj = (E + 31) / 32;
     float mx = uintBitsToFloat(0xff800000u);
-    for (uint e = ln; e < E; e += 32) mx = max(mx, l.v[e]);
+    for (uint j = 0; j < RT_PER; j++) {
+        uint e = ln + 32 * j;
+        r[j] = j < nj && e < E ? l.v[e] : 0.f;
+        if (j < nj && e < E) live |= 1u << j, mx = max(mx, r[j]);
+    }
     mx = subgroupClusteredMax(mx, 32);
     for (uint i = 0; i < k; i++) {
+        // the lane's best untaken (strictly greater: the lower e wins a tie, as before)
         float bv = uintBitsToFloat(0xff800000u);
-        uint bi = 0xffffffffu;
-        for (uint e = ln; e < E; e += 32) {
-            bool taken = false;
-            for (uint j = 0; j < i; j++) taken = taken || sel[j] == e;
-            if (!taken && (bi == 0xffffffffu || l.v[e] > bv)) bv = l.v[e], bi = e;
-        }
+        uint bi = 0xffffffffu, bj = 0u;
+        for (uint j = 0; j < RT_PER; j++)
+            if ((live >> j & 1u) != 0u && (bi == 0xffffffffu || r[j] > bv)) bv = r[j], bi = ln + 32 * j, bj = j;
         for (uint o = 16; o > 0; o >>= 1) {
             float ov = subgroupShuffleXor(bv, o);
             uint oi = subgroupShuffleXor(bi, o);
             if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
         }
+        if (bi != 0xffffffffu && (bi & 31u) == ln) live &= ~(1u << bj);
         if (ln == 0) sel[i] = bi;
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
     }
-    if (ln != 0) return;
-    for (uint i = 1; i < k; i++)
-        for (uint j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
-            uint t = sel[j];
-            sel[j] = sel[j - 1];
-            sel[j - 1] = t;
-        }
-    float v[32];
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    if (ln == 0)
+        for (uint i = 1; i < k; i++)
+            for (uint j = i; j > 0 && sel[j - 1] > sel[j]; j--) {
+                uint t = sel[j];
+                sel[j] = sel[j - 1];
+                sel[j - 1] = t;
+            }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    // the exact exps and divisions a lane each; the sum in the same order as one lane's
+    uint sub0 = gl_SubgroupInvocationID & ~31u;
+    float vi = ln < k ? expRn(l.v[sel[ln]] - mx) : 0.f;
     precise float d = 0.f;
-    for (uint i = 0; i < k; i++) v[i] = expRn(l.v[sel[i]] - mx);
     if (norm != 0)
-        for (uint i = 0; i < k; i++) d += v[i];
+        for (uint i = 0; i < k; i++) d += subgroupShuffle(vi, sub0 | i);
     else
-        for (uint e = 0; e < E; e++) d += expRn(l.v[e] - mx);
-    for (uint i = 0; i < k; i++) ids.v[i] = sel[i], w.v[i] = divRn(v[i], d);
+        for (uint e0 = 0; e0 < E; e0 += 32) {
+            float ex = e0 + ln < E ? expRn(l.v[e0 + ln] - mx) : 0.f;
+            for (uint i = 0; i < 32 && e0 + i < E; i++) d += subgroupShuffle(ex, sub0 | i);
+        }
+    if (ln < k) ids.v[ln] = sel[ln], w.v[ln] = divRn(vi, d);
 }
 #endif
 
@@ -383,6 +421,18 @@ PC { ptr l; uint E, k, norm; ptr table, w; } p;
 void main() {
     if (TID.x == 0) U32(p.table).v[0] = p.k;
     route(F32(p.l), p.E, p.k, p.norm, U32(p.table + 4), F32(p.w));
+}
+#endif
+
+// k_route for n rows in one launch (a workgroup a row): row r's table at table + r (1 + k),
+// its weights at w + r k, the bytes n k_route launches write
+#ifdef K_k_route_rows
+PC { ptr l; uint E, k, norm; ptr table, w; } p;
+void main() {
+    uint64_t r = BID.x;
+    uint64_t tb = p.table + r * (1 + p.k) * 4;
+    if (TID.x == 0) U32(tb).v[0] = p.k;
+    route(F32(p.l + r * p.E * 4), p.E, p.k, p.norm, U32(tb + 4), F32(p.w + r * p.k * 4));
 }
 #endif
 
@@ -476,11 +526,16 @@ void xeRotQuant(uint n, ptr q, ptr qs) {
 #ifdef K_k_xe_rot_x
 PC { ptr x, xq, xs; uint n, seed; } p;
 void main() {
+#ifdef ROWS // k_xe_rot_xn: a workgroup a row, rows n apart
+    uint64_t r = BID.x;
+#else
+    uint64_t r = 0;
+#endif
     for (uint i = TID.x; i < p.n; i += BDIM.x) {
-        precise float v = F32(p.x).v[i] * rotSign(p.seed, i);
+        precise float v = F32(p.x + (r * p.n + i) * 4).v[0] * rotSign(p.seed, i);
         s[i] = v;
     }
-    xeRotQuant(p.n, p.xq, p.xs);
+    xeRotQuant(p.n, p.xq + r * p.n, p.xs + r * (p.n / 64) * 4);
 }
 #endif
 

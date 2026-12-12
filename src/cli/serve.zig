@@ -149,6 +149,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     var read_timeout_s: u32 = 60;
     var queue_timeout_s: u32 = 600;
     var n_sessions: usize = 3;
+    var dflash_dir: ?[]const u8 = null; // --dflash DIR: the DFlash2 block drafter (one session)
     var image_px: ?usize = null; // unset: vision_input.budget
     var conv_gb: ?u64 = null; // unset: a tenth of the disk's free space (conv_store.autoBudget)
     var conv_idle_min: u64 = conv_setup.default_idle_min;
@@ -200,7 +201,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         if (i + 1 >= args.len) return badFlag(err, a, usage);
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else return badFlag(err, a, usage);
+        if (std.mem.eql(u8, a, "--host")) host = @import("../server/access.zig").parse4(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--model")) dir = v else if (std.mem.eql(u8, a, "--ui")) ui_path = v else if (std.mem.eql(u8, a, "--port")) port = std.fmt.parseInt(u16, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--threads")) threads = @max(1, std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--ctx")) ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--kv-nvfp4-after")) engine.kv_room.nvfp4_after = engine.kv_room.parseAfter(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--gpu")) gpu_spec = gpu_opt.Spec.parse(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--experts")) experts = v else if (std.mem.eql(u8, a, "--spec")) spec_n = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--mtp")) mtp_path = v else if (std.mem.eql(u8, a, "--dflash")) dflash_dir = v else if (std.mem.eql(u8, a, "--api-key")) api_key = v else if (std.mem.eql(u8, a, "--sessions")) n_sessions = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), 1, @import("../engine/batch_dev.zig").max_streams) else if (std.mem.eql(u8, a, "--queue-timeout")) queue_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 86400) else if (std.mem.eql(u8, a, "--read-timeout")) read_timeout_s = std.math.clamp(std.fmt.parseInt(u32, v, 10) catch return badFlag(err, a, usage), 1, 3600) else if (std.mem.eql(u8, a, "--image-max-pixels")) image_px = std.math.clamp(std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage), engine.image.min_pixels, engine.image.max_pixels) else if (std.mem.eql(u8, a, "--conv-budget")) conv_gb = std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--conv-idle")) conv_idle_min = @max(1, std.fmt.parseInt(u64, v, 10) catch return badFlag(err, a, usage)) else if (std.mem.eql(u8, a, "--kv")) engine.kv_room.start_codec = engine.kv_room.codecOf(v) orelse return badFlag(err, a, usage) else if (std.mem.eql(u8, a, "--compact-at")) compact_at = std.fmt.parseInt(usize, v, 10) catch return badFlag(err, a, usage) else return badFlag(err, a, usage);
     }
     // the startup log: header, one row a stage, the ready line (--verbose: every line)
     ui.force_ascii = ascii_only or ascii_output;
@@ -218,6 +219,16 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .nvfp4 => .nvfp4,
         .int8 => .int8,
     };
+    // --dflash: one session (the drafter's context K/V and the taps follow one stream), no MTP
+    if (dflash_dir) |d| {
+        n_sessions = 1;
+        mtp_path = null;
+        engine.placement.want.dflash = @import("gen.zig").DFlash.vramFor(io, arena, d) catch |e| {
+            try err.print("zn serve: cannot read the DFlash2 drafter's config in '{s}': {s}\n", .{ d, @errorName(e) });
+            try err.flush();
+            return @backingInt(config.ExitCode.pack_invalid);
+        };
+    }
     engine.placement.want.sessions = n_sessions;
     engine.placement.want.mtp = mtp_path != null;
     engine.placement.ram_free = slots.knownRam(io);
@@ -305,6 +316,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             return @backingInt(config.ExitCode.pack_invalid);
         };
     }
+    var dflash: @import("gen.zig").DFlash = .{};
+    defer dflash.deinit();
+    if (dflash_dir) |path| {
+        settings.speculative = dflash.load(io, gpa, &model, pool, gpu, path, spec_n orelse 0) catch |e| {
+            try err.print("zn serve: cannot load the DFlash2 drafter '{s}': {s} ({s})\n", .{ path, @errorName(e), engine.diag.last });
+            try err.flush();
+            return @backingInt(config.ExitCode.pack_invalid);
+        };
+        settings.taps = &dflash.df.?.taps;
+        settings.lookup_depth = 0;
+    }
     sp.mark("mtp");
     // long prompts' states go to ~/.zinc/cache, conversations to cache/conv, keyed to
     // these weights and experts file
@@ -318,6 +340,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     engine.xcache.keep_empty = adapt_on;
     @import("../engine/xfreq.zig").variant = variant; // the last session's counts seed the cache
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
+    // ZINC_PLE_PRELOAD=1: prefill's PLE table into VRAM now, not in the first prompt (decode
+    // measured ~5% slower after it on Windows, cause not found: off by default)
+    if (dev) |d| if (if (libc.getenv("ZINC_PLE_PRELOAD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false) @import("../engine/prefill_dev.zig").preloadPle(&model, d);
+    // the mapped files' pages read for VRAM go back (Windows keeps them in the working set)
+    if (@import("builtin").os.tag == .windows) @import("../sys/win_mem.zig").trimWorkingSet();
     defer if (dev) |d| d.deinit();
     settings.dev = dev;
     // name big other VRAM users when the BUILT cache starts at 0 slots (not the plan's

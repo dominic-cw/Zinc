@@ -100,6 +100,11 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
         try quant(d, rx, bp, H, n);
         if (xcache.rowsBatched()) {
             try x.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
+            if (n > 1 and x.rowsReady() and k <= xcache.max_hits) { // every row at once (Vulkan)
+                const rot: ?[2]u32 = if (bp.rot) |rt| .{ rt.gu_seed, rt.dn_seed } else null;
+                try x.runRoutedRows(li, n, k, bf.x, rx.xq, rx.xs, rot, bf.y);
+                return cnt;
+            }
             for (0..n) |r| {
                 const q = try rowX(d, x, rx, bp, H, r);
                 try x.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));

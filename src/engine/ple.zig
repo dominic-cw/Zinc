@@ -119,9 +119,18 @@ pub fn step(c: *const Config, st: *State, p: *const Ple, ps: *PleState, token: u
 
 /// The token's n-gram embedding rows into emb; then the token joins the history.
 pub fn gather(c: *const Config, st: *const State, p: *const Ple, ps: *PleState, token: u32, emb: []f32) void {
+    const one = [1]u32{token};
+    if (dev_rows) |f| if (st.weight_probe == null and f(c, st, p, ps.hist, &one, emb)) {
+        push(ps.hist, token);
+        return;
+    };
     gatherWith(c, st, p, ps.hist, token, emb);
     push(ps.hist, token);
 }
+
+/// The rows from a VRAM copy of the table (prefill_dev, once it is loaded there): emb for
+/// tokens given the history before them; false: the host reads them (ZINC_PLE_HOST_ROWS=1).
+pub var dev_rows: ?*const fn (c: *const Config, st: *const State, p: *const Ple, before: []const u32, tokens: []const u32, emb: []f32) bool = null;
 
 pub fn push(hist: []u32, token: u32) void {
     var i = hist.len;
@@ -325,6 +334,10 @@ pub fn histAt(before: []const u32, tokens: []const u32, t: usize, out: *[max_his
 /// `gather` for a chunk of tokens (emb is [n][embed]). The rows come from a table far
 /// larger than RAM, so the tokens fault their rows in in parallel across the pool.
 pub fn gatherChunk(c: *const Config, st: *const State, p: *const Ple, ps: *PleState, tokens: []const u32, emb: []f32) void {
+    if (dev_rows) |f| if (st.weight_probe == null and f(c, st, p, ps.hist, tokens, emb)) {
+        for (tokens) |t| push(ps.hist, t);
+        return;
+    };
     const Ctx = struct {
         c: *const Config,
         st: *const State,

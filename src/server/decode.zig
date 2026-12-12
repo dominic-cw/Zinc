@@ -107,6 +107,14 @@ pub fn tick(s: *Scheduler) void {
     s.steps += 1;
 }
 
+fn batchDrafts() usize {
+    const S = struct {
+        var v: ?usize = null;
+    };
+    if (S.v == null) S.v = if (std.c.getenv("ZINC_BATCH_DRAFTS")) |e| std.fmt.parseInt(usize, std.mem.span(e), 10) catch 1 else 1;
+    return S.v.?;
+}
+
 /// Drop t's drafts this round (no room to verify them): not scored as rejected.
 fn undraft(s: *Scheduler, r: *Round) void {
     if (r.len > 1) s.undrafted += 1;
@@ -156,7 +164,10 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
         r.adapted = o.adapt and alone;
         if (r.adapted) ss.spec_depth.atContext(ss.st.pos);
         if (o.prior) |pr| ss.spec_depth.seed(pr);
-        const want = if (r.adapted) ss.spec_depth.pick(out.len) else out.len;
+        // in a batch: ZINC_BATCH_DRAFTS a stream (default 1: the other streams' rows fill the
+        // round; 3 streams with MTP measured 74 tok/s at 3 drafts, 97 at 0, 107 at 1)
+        // a block drafter (taps: DFlash2) drafts its whole block, as Session's fixed_draft
+        const want = if (o.drafter.taps) out.len else if (r.adapted) ss.spec_depth.pick(out.len) else if (alone) out.len else @min(out.len, batchDrafts());
         const t0 = Gpu.now();
         if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);
         r.draft_ns = Gpu.now() - t0;

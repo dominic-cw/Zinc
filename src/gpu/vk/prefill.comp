@@ -78,12 +78,24 @@ void main() {
 // A work item (expert in the piece, first slot, slot count) is up to 32 of one expert's
 // slots; a workgroup does 64 rows of one item. Codes go in as 2c - (L-1) with half the scale.
 #if defined(K_k_xpf_gu) || defined(K_k_xpf_dn)
+// RES: the experts resident in VRAM (xcache's slots), est bytes apart, tiles and scales
+// alike; GU4: Q4 gate_up (else BP3)
+#ifdef RES
+#define EST_ ; uint64_t est
+#else
+#define EST_
+#endif
 #ifdef K_k_xpf_gu
-PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; } p;
+PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols EST_; } p;
+#ifdef GU4
+#define BP3 false
+#define TB 512u
+#else
 #define BP3 true
 #define TB 384u
+#endif
 #else
-PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; } p;
+PC { ptr w, sc, work, xq, xs, out_; uint rows, cols EST_; } p;
 #define BP3 false
 #define TB 512u
 #endif
@@ -107,7 +119,11 @@ ivec4 ld4(bool x, uint o) { return x ? ivec4(sX[o], sX[o + 1], sX[o + 2], sX[o +
 void main() {
     uvec4 it = U32x4(p.work).v[BID.y];
     uint tid = TID.x, rows = p.rows, cols = p.cols, ng = cols / 128, rt0 = BID.x * 8;
+#ifdef RES
+    uint64_t m = p.w + uint64_t(it.x) * p.est, ms = p.sc + uint64_t(it.x) * p.est;
+#else
     uint64_t m = p.w + uint64_t(it.x) * (rows / 8) * ng * TB, ms = p.sc + uint64_t(it.x) * rows * ng * 2;
+#endif
 #ifdef K_k_xpf_gu
     if (tid < 32) srow[tid] = tid < it.z ? (p.order != 0 ? U32(p.order).v[it.y + tid] / p.k : it.y + tid) : 0xffffffffu;
 #else
@@ -212,5 +228,244 @@ void main() {
         if (pp != 0xffffffffu) s += F32(p.w).v[t * p.k + q] * F32(p.yk + (uint64_t(pp) * p.H + j) * 4).v[0];
     }
     y.v[0] = s;
+}
+#endif
+
+// ---- prefill's resident Q4 experts on f16 cooperative matrices (xpf_res.zig) ----
+// k_xpf_gu_r / k_xpf_dn_r's work and parameters with Q4 weights only, but no per-group int32
+// tile scaled through shared memory: weights go to shared memory as f16 ((c - 7.5) x their
+// row's scale), the int8 inputs as f16 (code x scale), sums F32 over the whole row. A
+// workgroup: 128 rows of one work item's up to 32 slots, 8 subgroups of 32 x 16; K by 64.
+#if defined(K_k_xpf_gu_h) || defined(K_k_xpf_dn_h)
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifdef K_k_xpf_gu_h
+PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; uint64_t est; } p;
+#else
+PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; uint64_t est; } p;
+#endif
+#define HS 36 // words a row: 64 f16 and 8 of padding
+shared uint hA[128 * HS], hB[32 * HS];
+shared uint hrow[32];
+uint tid, ng;
+uint64_t hm, hms;
+struct HStage { uvec4 a; uvec2 fa; uvec2 b; float fb; };
+
+// K-step ks (64 columns, half a scale group): thread tid loads 4 rows' words for 8 columns
+// of one of the 16 row tiles (16 contiguous bytes: tile layout [16 col-words][8 rows]) and
+// their 4 scales, and 8 int8 of one slot with their scale
+HStage hfetch(uint ks, uint rt0) {
+    HStage v;
+    uint g = ks / 2, rtl = tid >> 4, sw = (ks & 1) * 8 + ((tid & 15) >> 1), r4 = (tid & 1) * 4;
+    uint64_t tb = hm + (uint64_t(rt0 + rtl) * ng + g) * 512;
+    v.a = U32x4(tb + sw * 32 + r4 * 4).v[0];
+    v.fa = U32x2(hms + ((uint64_t(rt0 + rtl) * ng + g) * 8 + r4) * 2).v[0];
+    uint sl = tid >> 3, q = tid & 7, sr = hrow[sl];
+    uint k0 = ks * 64 + 8 * q;
+    v.b = sr != 0xffffffffu ? U32x2(p.xq + uint64_t(sr) * p.cols + k0).v[0] : uvec2(0);
+    v.fb = sr != 0xffffffffu ? F32(p.xs + (uint64_t(sr) * (p.cols / 64) + ks) * 4).v[0] : 0.f;
+    return v;
+}
+// f16 pairs by the exponent trick (as q4.comp's mm_q4_h): code c OR'd into 0x6400 is
+// 1024 + c, the bias comes off exactly, one multiply rounds. Within 8 weights (byte j: low
+// nibble 2j, high 2j + 1) the K order comes out 0, 4, 1, 5, 2, 6, 3, 7; the tokens' bytes
+// are paired the same way.
+uvec4 hq4f(uint v, f16vec2 s) {
+    const uint M = 0x64006400u;
+    const f16vec2 b8 = f16vec2(float16_t(1032.0)), h = f16vec2(float16_t(0.5));
+    uint p0 = (v & 0x000F000Fu) | M, p1 = ((v >> 4) & 0x000F000Fu) | M, p2 = ((v >> 8) & 0x000F000Fu) | M, p3 = ((v >> 12) & 0x000F000Fu) | M;
+    return uvec4(packFloat2x16((unpackFloat2x16(p0) - b8 + h) * s), packFloat2x16((unpackFloat2x16(p1) - b8 + h) * s),
+                 packFloat2x16((unpackFloat2x16(p2) - b8 + h) * s), packFloat2x16((unpackFloat2x16(p3) - b8 + h) * s));
+}
+// 8 int8 tokens' values (x: K 0..3, y: K 4..7) as f16 pairs in hq4f's order
+uvec4 hi8f(uint x, uint y, f16vec2 s) {
+    const uint M = 0x64006400u;
+    const f16vec2 b = f16vec2(float16_t(1152.0));
+    uint x02 = x & 0x00FF00FFu, x13 = (x >> 8) & 0x00FF00FFu, y46 = y & 0x00FF00FFu, y57 = (y >> 8) & 0x00FF00FFu;
+    uint q0 = (((x02 & 0xFFFFu) | (y46 << 16)) ^ 0x00800080u) | M, q1 = (((x13 & 0xFFFFu) | (y57 << 16)) ^ 0x00800080u) | M;
+    uint q2 = (((x02 >> 16) | (y46 & 0xFFFF0000u)) ^ 0x00800080u) | M, q3 = (((x13 >> 16) | (y57 & 0xFFFF0000u)) ^ 0x00800080u) | M;
+    return uvec4(packFloat2x16((unpackFloat2x16(q0) - b) * s), packFloat2x16((unpackFloat2x16(q1) - b) * s),
+                 packFloat2x16((unpackFloat2x16(q2) - b) * s), packFloat2x16((unpackFloat2x16(q3) - b) * s));
+}
+void hstash(HStage v) {
+    uint rtl = tid >> 4, sw = (tid & 15) >> 1, r4 = (tid & 1) * 4;
+    uint w4[4] = uint[4](v.a.x, v.a.y, v.a.z, v.a.w);
+    for (uint j = 0; j < 4; j++) {
+        f16vec2 sa = f16vec2(float16_t(unpackHalf2x16(v.fa[j >> 1])[j & 1])); // (the row's f16 scale)
+        uvec4 a = hq4f(w4[j], sa);
+        uint o = (rtl * 8 + r4 + j) * HS + sw * 4;
+        hA[o] = a.x, hA[o + 1] = a.y, hA[o + 2] = a.z, hA[o + 3] = a.w;
+    }
+    uint ob = (tid >> 3) * HS + (tid & 7) * 4;
+    uvec4 b0 = hi8f(v.b.x, v.b.y, f16vec2(float16_t(v.fb)));
+    hB[ob] = b0.x, hB[ob + 1] = b0.y, hB[ob + 2] = b0.z, hB[ob + 3] = b0.w;
+}
+
+void main() {
+    uvec4 it = U32x4(p.work).v[BID.y];
+    tid = TID.x, ng = p.cols / 128;
+    uint rows = p.rows, rt0 = BID.x * 16;
+    hm = p.w + uint64_t(it.x) * p.est, hms = p.sc + uint64_t(it.x) * p.est;
+#ifdef K_k_xpf_gu_h
+    if (tid < 32) hrow[tid] = tid < it.z ? (p.order != 0 ? U32(p.order).v[it.y + tid] / p.k : it.y + tid) : 0xffffffffu;
+#else
+    if (tid < 32) hrow[tid] = tid < it.z ? it.y + tid : 0xffffffffu;
+#endif
+    barrier();
+    // 8 subgroups: 32 rows (sg % 4) x 16 slots (sg / 4) each
+    uint sg = tid >> 5, lane = tid & 31, wr = (sg & 3) * 32, wt = (sg >> 2) * 16;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[2];
+    for (uint i = 0; i < 2; i++) c[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
+    uint nk = p.cols / 64;
+    HStage v = hfetch(0, rt0);
+    for (uint ks = 0; ks < nk; ks++) {
+        hstash(v);
+        barrier();
+        if (ks + 1 < nk) v = hfetch(ks + 1, rt0); // (in flight under the products)
+        for (uint kk = 0; kk < 64; kk += 16) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> x;
+            coopMatLoad(x, hB, wt * HS + kk / 2, HS, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint i = 0; i < 2; i++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopMatLoad(a, hA, (wr + 16 * i) * HS + kk / 2, HS, gl_CooperativeMatrixLayoutRowMajor);
+                c[i] = coopMatMulAdd(a, x, c[i]);
+            }
+        }
+        barrier();
+    }
+    // out by position: [slot][rows], through shared memory a subgroup's tile at a time
+    uint base = sg * 256;
+    for (uint i = 0; i < 2; i++) {
+        coopMatStore(c[i], hA, base, 16, gl_CooperativeMatrixLayoutColumnMajor); // [slot][row]
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint e = lane; e < 256; e += 32) {
+            uint tt = wt + e / 16, rr = wr + 16 * i + e % 16;
+            if (tt < it.z) F32(p.out_ + (uint64_t(it.y + tt) * rows + BID.x * 128 + rr) * 4).v[0] = uintBitsToFloat(hA[base + e]);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+}
+#endif
+
+// k_xpf_gu_h / k_xpf_dn_h with mm_q4_h's tiling: 128 rows x 32 slots a workgroup of 4
+// subgroups, each 32 rows x 32 slots (2 A and 2 B loads a 4 products), K-steps of 32
+// double-buffered (one barrier a step), the next two steps' loads in flight.
+#if defined(K_k_xpf_gu_h2) || defined(K_k_xpf_dn_h2)
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#ifdef K_k_xpf_gu_h2
+PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; uint64_t est; } p;
+#else
+PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; uint64_t est; } p;
+#endif
+#define H2S 20 // words a row: 32 f16 and 8 of padding
+shared uint gA[2 * 128 * H2S], gB[2 * 32 * H2S];
+shared uint hrow[32];
+uint tid, ng;
+uint64_t hm, hms;
+struct H2 { uvec4 a; uvec2 fa; uvec2 b; float fb; };
+
+// K-step ks (32 columns, a quarter scale group): thread tid loads one col-word of 4 rows
+// of one of the 16 row tiles (16 contiguous bytes; tile layout [16 col-words][8 rows]) and
+// their scales, and 8 int8 of one slot with their scale
+H2 h2fetch(uint ks) {
+    H2 v;
+    uint g = ks / 4, rtl = tid >> 3, sw = (ks & 3) * 4 + ((tid & 7) >> 1), r4 = (tid & 1) * 4;
+    uint64_t tb = hm + (uint64_t(BID.x * 16 + rtl) * ng + g) * 512;
+    v.a = U32x4(tb + sw * 32 + r4 * 4).v[0];
+    v.fa = U32x2(hms + ((uint64_t(BID.x * 16 + rtl) * ng + g) * 8 + r4) * 2).v[0];
+    uint sl = tid >> 2, q = tid & 3, sr = hrow[sl];
+    uint k0 = ks * 32 + 8 * q;
+    v.b = sr != 0xffffffffu ? U32x2(p.xq + uint64_t(sr) * p.cols + k0).v[0] : uvec2(0);
+    v.fb = sr != 0xffffffffu ? F32(p.xs + (uint64_t(sr) * (p.cols / 64) + ks / 2) * 4).v[0] : 0.f;
+    return v;
+}
+uvec4 h2q4f(uint v, f16vec2 s) {
+    const uint M = 0x64006400u;
+    const f16vec2 b8 = f16vec2(float16_t(1032.0)), h = f16vec2(float16_t(0.5));
+    uint p0 = (v & 0x000F000Fu) | M, p1 = ((v >> 4) & 0x000F000Fu) | M, p2 = ((v >> 8) & 0x000F000Fu) | M, p3 = ((v >> 12) & 0x000F000Fu) | M;
+    return uvec4(packFloat2x16((unpackFloat2x16(p0) - b8 + h) * s), packFloat2x16((unpackFloat2x16(p1) - b8 + h) * s),
+                 packFloat2x16((unpackFloat2x16(p2) - b8 + h) * s), packFloat2x16((unpackFloat2x16(p3) - b8 + h) * s));
+}
+uvec4 h2i8f(uint x, uint y, f16vec2 s) {
+    const uint M = 0x64006400u;
+    const f16vec2 b = f16vec2(float16_t(1152.0));
+    uint x02 = x & 0x00FF00FFu, x13 = (x >> 8) & 0x00FF00FFu, y46 = y & 0x00FF00FFu, y57 = (y >> 8) & 0x00FF00FFu;
+    uint q0 = (((x02 & 0xFFFFu) | (y46 << 16)) ^ 0x00800080u) | M, q1 = (((x13 & 0xFFFFu) | (y57 << 16)) ^ 0x00800080u) | M;
+    uint q2 = (((x02 >> 16) | (y46 & 0xFFFF0000u)) ^ 0x00800080u) | M, q3 = (((x13 >> 16) | (y57 & 0xFFFF0000u)) ^ 0x00800080u) | M;
+    return uvec4(packFloat2x16((unpackFloat2x16(q0) - b) * s), packFloat2x16((unpackFloat2x16(q1) - b) * s),
+                 packFloat2x16((unpackFloat2x16(q2) - b) * s), packFloat2x16((unpackFloat2x16(q3) - b) * s));
+}
+void h2stash(H2 v, uint bf) {
+    uint rtl = tid >> 3, sw = (tid & 7) >> 1, r4 = (tid & 1) * 4;
+    uint w4[4] = uint[4](v.a.x, v.a.y, v.a.z, v.a.w);
+    for (uint j = 0; j < 4; j++) {
+        f16vec2 sa = f16vec2(float16_t(unpackHalf2x16(v.fa[j >> 1])[j & 1]));
+        uvec4 a = h2q4f(w4[j], sa);
+        uint o = bf * 128 * H2S + (rtl * 8 + r4 + j) * H2S + sw * 4;
+        gA[o] = a.x, gA[o + 1] = a.y, gA[o + 2] = a.z, gA[o + 3] = a.w;
+    }
+    uint ob = bf * 32 * H2S + (tid >> 2) * H2S + (tid & 3) * 4;
+    uvec4 b0 = h2i8f(v.b.x, v.b.y, f16vec2(float16_t(v.fb)));
+    gB[ob] = b0.x, gB[ob + 1] = b0.y, gB[ob + 2] = b0.z, gB[ob + 3] = b0.w;
+}
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c2[2][2];
+uint wr2;
+void h2step(uint bf) {
+    for (uint kk = 0; kk < 32; kk += 16) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[2];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> x[2];
+        for (uint i = 0; i < 2; i++) {
+            coopMatLoad(a[i], gA, bf * 128 * H2S + (wr2 + 16 * i) * H2S + kk / 2, H2S, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x[i], gB, bf * 32 * H2S + (16 * i) * H2S + kk / 2, H2S, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++) c2[i][j] = coopMatMulAdd(a[i], x[j], c2[i][j]);
+    }
+}
+void main() {
+    uvec4 it = U32x4(p.work).v[BID.y];
+    tid = TID.x, ng = p.cols / 128;
+    uint rows = p.rows;
+    hm = p.w + uint64_t(it.x) * p.est, hms = p.sc + uint64_t(it.x) * p.est;
+#ifdef K_k_xpf_gu_h2
+    if (tid < 32) hrow[tid] = tid < it.z ? (p.order != 0 ? U32(p.order).v[it.y + tid] / p.k : it.y + tid) : 0xffffffffu;
+#else
+    if (tid < 32) hrow[tid] = tid < it.z ? it.y + tid : 0xffffffffu;
+#endif
+    barrier();
+    uint sg = tid >> 5, lane = tid & 31;
+    wr2 = sg * 32;
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) c2[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
+    uint k1 = p.cols / 32; // (even: cols % 128 == 0)
+    h2stash(h2fetch(0), 0);
+    H2 n1 = h2fetch(1), n2;
+    barrier();
+    for (uint ks = 0; ks < k1; ks += 2) {
+        if (ks + 2 < k1) n2 = h2fetch(ks + 2);
+        h2step(0);
+        h2stash(n1, 1);
+        barrier();
+        if (ks + 3 < k1) n1 = h2fetch(ks + 3);
+        h2step(1);
+        if (ks + 2 < k1) h2stash(n2, 0);
+        barrier();
+    }
+    uint base = sg * 256;
+    for (uint i = 0; i < 2; i++)
+        for (uint j = 0; j < 2; j++) {
+            coopMatStore(c2[i][j], gA, base, 16, gl_CooperativeMatrixLayoutColumnMajor); // [slot][row]
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane; e < 256; e += 32) {
+                uint tt = 16 * j + e / 16, rr = wr2 + 16 * i + e % 16;
+                if (tt < it.z) F32(p.out_ + (uint64_t(it.y + tt) * rows + BID.x * 128 + rr) * 4).v[0] = uintBitsToFloat(gA[base + e]);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
 }
 #endif

@@ -27,6 +27,8 @@ pub const Settings = struct {
     gpu: @FieldType(engine.State, "gpu") = null,
     dev: @FieldType(engine.State, "dev") = null,
     prefill_chunk: usize = 512,
+    /// A block drafter's taps (DFlash2, one session): the session's state writes them.
+    taps: ?*@import("../engine/taps.zig").Taps = null,
     /// Saved conversations: idle, evicted and shut-down slots go there (Session.saveConv).
     conv: @FieldType(Session, "conv") = null,
     /// The shared prefix cache (serial serving; the scheduler has its own) and <|im_start|>.
@@ -269,6 +271,7 @@ pub const Slots = struct {
         s.st.dev = c.dev;
         s.st.trunk = c.dev;
         s.st.prefill_chunk = c.prefill_chunk;
+        s.st.taps = c.taps;
         return s;
     }
 

@@ -49,6 +49,13 @@ const k = struct {
     extern "c" fn _get_osfhandle(fd: c_int) isize;
 };
 
+/// Give this process's working set back (its clean file-backed pages go to the standby
+/// list, which counts as available): after weights went up to VRAM from mapped files.
+pub fn trimWorkingSet() void {
+    const max = std.math.maxInt(usize);
+    _ = k.SetProcessWorkingSetSizeEx(k.GetCurrentProcess(), max, max, 0);
+}
+
 pub fn osHandle(fd: c_int) ?*anyopaque {
     const h = k._get_osfhandle(fd);
     return if (h == -1 or h == 0) null else @ptrFromInt(@as(usize, @bitCast(h)));

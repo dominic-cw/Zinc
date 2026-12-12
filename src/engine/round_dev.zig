@@ -149,9 +149,12 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     const pw = 2 * q_dim + 2 * kv_dim + idn;
     for (m.layers, st.layers, 0..) |*layer, *ls, li| {
         if (layer.ple) |*p| {
-            try gpu.get(ch.streams[0 .. n * H4], b.streams);
-            for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
-            try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+            // one path: the n-gram rows, projections and core on the device (ZINC_PLE_ROUND_GPU=0: host)
+            if (segs.len == 1 and pleRoundGpu() and st.trace == null) try v.plePathDev(c, st, d, b, p, li, tokens) else {
+                try gpu.get(ch.streams[0 .. n * H4], b.streams);
+                for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
+                try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+            }
         }
         try prefill_dev.pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
         if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, n, c.hc_count, b.normed, b.gate, b.streams);
@@ -256,4 +259,12 @@ fn cpuAttn(gpu: *@import("gpu.zig").Gpu, c: anytype, st: *State, a: *const attn.
     }
     st.pos = p0;
     try gpu.put(out, ch.o[0 .. n * q_dim]);
+}
+
+fn pleRoundGpu() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) S.v = if (std.c.getenv("ZINC_PLE_ROUND_GPU")) |e| !std.mem.eql(u8, std.mem.span(e), "0") else true;
+    return S.v.?;
 }

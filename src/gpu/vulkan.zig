@@ -44,6 +44,12 @@ extern "c" fn zinc_vk_buf_copy(dst: DevPtr, src: DevPtr, n: usize, s: Stream) bo
 extern "c" fn zinc_vk_stream_create() Stream;
 extern "c" fn zinc_vk_stream_destroy(s: Stream) void;
 extern "c" fn zinc_vk_stream_sync(s: Stream) bool;
+extern "c" fn zinc_vk_graphs_available() bool;
+extern "c" fn zinc_vk_capture_begin(s: Stream) bool;
+extern "c" fn zinc_vk_capture_end(s: Stream, exec: *?*anyopaque) bool;
+extern "c" fn zinc_vk_graph_launch(exec: *anyopaque, s: Stream) bool;
+extern "c" fn zinc_vk_graph_destroy(exec: ?*anyopaque) void;
+extern "c" fn zinc_vk_graph_broken(exec: ?*anyopaque) bool;
 extern "c" fn zinc_vk_wait_flag(f: *const volatile u32, s: Stream) bool;
 extern "c" fn zinc_vk_event_create() Event;
 extern "c" fn zinc_vk_event_create_timed() Event;
@@ -64,6 +70,25 @@ extern "c" fn zinc_vk_launch(f: Func, gx: u32, gy: u32, gz: u32, bx: u32, by: u3
 extern "c" fn zinc_vk_pipe_creations() u32;
 
 pub const Backend = struct {
+    pub fn graphsAvailable() bool {
+        return zinc_vk_graphs_available();
+    }
+    pub fn captureBegin(s: Stream) bool {
+        return zinc_vk_capture_begin(s);
+    }
+    pub fn captureEnd(s: Stream) ?*anyopaque {
+        var e: ?*anyopaque = null;
+        return if (zinc_vk_capture_end(s, &e)) e else null;
+    }
+    pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
+        return zinc_vk_graph_launch(exec, s);
+    }
+    pub fn graphDestroy(exec: ?*anyopaque) void {
+        zinc_vk_graph_destroy(exec);
+    }
+    pub fn graphBroken(exec: ?*anyopaque) bool {
+        return zinc_vk_graph_broken(exec);
+    }
     pub fn init(ordinal: c_int) bool {
         return zinc_vk_init(ordinal);
     }

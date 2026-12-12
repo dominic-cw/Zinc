@@ -43,6 +43,8 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
             engine.gpu_prec.trunk_q6 = false;
         }
     }
+    // ZINC_TRUNK_Q4=1|2 (Vulkan): the trunk as q4g, the lm_head too at 2
+    engine.gpu_prec.trunk_q4 = engine.Gpu.trunkQ4Usable();
     // the trunk's tier (ZINC_GPU_WEIGHTS=bf16|q8 overrides): tiered puts hyper and GDN bf16
     const p = try plan.startup(model, gpu.freeVram(), out);
     const reserve: u64 = 512 << 20;
@@ -52,7 +54,7 @@ pub fn setup(gpa: std.mem.Allocator, model: *const engine.Model, spec: Spec, out
     try out.flush();
     engine.startup.mark("plan");
     gpu.cache = openCache(gpa, model);
-    const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6 }) catch |e| {
+    const s = engine.offload.upload(gpu, model, .{ .release_host = true, .q8 = q8, .reserve = reserve, .q6 = engine.gpu_prec.trunk_q6, .q4 = engine.gpu_prec.trunk_q4 > 0 }) catch |e| {
         closeCache(gpu, out);
         try out.print("zn: copying weights to the GPU failed ({s}); use --gpu off to run on the CPU\n", .{@errorName(e)});
         try out.flush();

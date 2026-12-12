@@ -285,19 +285,23 @@ const Dispatch = struct {
         return if (vulkan()) Vk.paramSizes(f, out) else null;
     }
     pub fn graphsAvailable() bool {
-        return !vulkan() and Cuda.graphsAvailable();
+        return if (vulkan()) Vk.graphsAvailable() else Cuda.graphsAvailable();
     }
     pub fn captureBegin(s: Stream) bool {
-        return !vulkan() and Cuda.captureBegin(s);
+        return if (vulkan()) Vk.captureBegin(s) else Cuda.captureBegin(s);
     }
     pub fn captureEnd(s: Stream) ?*anyopaque {
-        return if (vulkan()) null else Cuda.captureEnd(s);
+        return if (vulkan()) Vk.captureEnd(s) else Cuda.captureEnd(s);
     }
     pub fn graphLaunch(exec: *anyopaque, s: Stream) bool {
-        return !vulkan() and Cuda.graphLaunch(exec, s);
+        return if (vulkan()) Vk.graphLaunch(exec, s) else Cuda.graphLaunch(exec, s);
     }
     pub fn graphDestroy(exec: ?*anyopaque) void {
-        if (!vulkan()) Cuda.graphDestroy(exec);
+        if (vulkan()) Vk.graphDestroy(exec) else Cuda.graphDestroy(exec);
+    }
+    /// Vulkan: a capture another command broke ran already; it is never launched again.
+    pub fn graphBroken(exec: ?*anyopaque) bool {
+        return vulkan() and Vk.graphBroken(exec);
     }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         return if (vulkan()) Vk.launch(f, grid, block, smem, s, params) else Cuda.launch(f, grid, block, smem, s, params);

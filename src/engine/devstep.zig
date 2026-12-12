@@ -98,6 +98,10 @@ pub const Dev = struct {
     ahead: prefetch.Slot = .{}, // routed experts read ahead into L3 (prefetch.zig)
     xpf: ?*@import("xpf.zig").XPf = null, // prefill's routed experts streamed to the GPU
     xpf_off: bool = false, // refused once: not asked again
+    k_convh: hal.Func = null, // k_gdn_conv_nh (Vulkan's conv over tokens at once)
+    // prefill's host chunk kept between prompts (prefill_dev.run): its pages fault in once
+    pf_chunk: ?*@import("prefill_dev.zig").KeptChunk = null,
+    pf_xres: ?*@import("xpf_res.zig").XRes = null, // prefill's resident-experts runner, kept likewise
     pfa: ?*@import("pf_attn.zig").PfAttn = null, // prefill attention's K/V, kept while a prompt goes on
     pfs: ?*@import("pf_sel.zig").PfSel = null, // prefill's index keys on the GPU, kept likewise
     gdn_on_dev: bool = false, // GDN state lives in VRAM for a whole prefill (gdnRun skips copies)
@@ -165,6 +169,9 @@ pub const Dev = struct {
         d.ahead = .{};
         d.xpf = null;
         d.xpf_off = false;
+        d.k_convh = null;
+        d.pf_chunk = null;
+        d.pf_xres = null;
         d.pfa = null;
         d.pfs = null;
         d.gdn_on_dev = false;
@@ -351,6 +358,8 @@ pub const Dev = struct {
             x.deinit();
         }
         if (d.xpf) |x| x.deinit();
+        @import("prefill_dev.zig").dropChunk(d);
+        if (d.pf_xres) |r| r.deinit();
         if (d.pfa) |x| x.deinit();
         if (d.pfs) |x| x.deinit();
         if (d.ad) |a| a.deinit();
@@ -584,6 +593,25 @@ pub const Dev = struct {
         return true;
     }
 
+    /// A layer's PLE buffers with this state's rings claimed into VRAM (as pleStep does):
+    /// prefill's chunk core runs there. Null when the layer cannot (the host path).
+    pub fn pleClaim(d: *Dev, c: anytype, st: *State, p: anytype, ps: *ple.PleState, li: usize) !?PleDev {
+        if (d.ple_off or hal.metal or hal.hip) return null;
+        const fresh = d.pledev[li] == null;
+        const pd = d.pleLayer(c, p, ps, li) catch {
+            d.ple_off = true;
+            return null;
+        };
+        if (d.ple_state == null or !pleIs(d.ple_state.?, st)) {
+            if (d.ple_state) |old| try d.plePull(old);
+            for (st.layers, d.pledev) |*ls, pdl| if (ls.ple) |*psl| if (pdl) |pl| {
+                try d.gpu.put(pl.ring, psl.ring);
+            };
+            d.ple_state = st;
+        } else if (fresh) try d.gpu.put(pd.ring, ps.ring);
+        return pd;
+    }
+
     fn freeChunk(d: *Dev) void {
         for ([_]*Ptr{ &d.c_raw, &d.c_z, &d.c_a, &d.c_b, &d.c_o, &d.c_qkv }) |p| {
             if (p.* != 0) d.gpu.freeDev(p.*);
@@ -653,7 +681,11 @@ pub const Dev = struct {
         var K: u32 = @intCast(c.conv_kernel);
         var nn: u32 = @intCast(n);
         var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
-        try d.gpu.launch(kn[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        if (hal.vulkan()) { // a thread a (channel, token), then the history shift
+            try d.gpu.launch(kn[0], .{ @intCast((cd + 255) / 256), @intCast(n), 1 }, .{ 256, 1, 1 }, 0, &p1);
+            if (d.k_convh == null) d.k_convh = try d.gpu.func("k_gdn_conv_nh");
+            try d.gpu.launch(d.k_convh.?, grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        } else try d.gpu.launch(kn[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
         var dku: u32 = @intCast(dk);
         var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
         var one: f32 = 1.0;
@@ -694,7 +726,7 @@ pub const Dev = struct {
             try d.gpu.launch(kc[2], .{ @intCast(nv), nch, 1 }, .{ 256, 1, 1 }, 0, &po);
         } else if (dk == 128 and dv <= 128) { // the state in registers (the real model's shape)
             if (d.k128 == null) d.k128 = try d.gpu.func("k_gdn_head_n128");
-            try d.gpu.launch(d.k128.?, .{ @intCast(nv), 1, 1 }, .{ 128, 1, 1 }, 0, &ph);
+            try d.gpu.launch(d.k128.?, .{ @intCast(nv), 1, 1 }, .{ if (hal.vulkan()) 512 else 128, 1, 1 }, 0, &ph); // (Vulkan: head1n's 512)
         } else try d.gpu.launch(kn[2], .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
         if (!d.gdn_on_dev) {
             try d.gpu.get(gs.s, gd.s);

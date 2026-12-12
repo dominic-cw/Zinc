@@ -180,6 +180,25 @@ pub const Verify = struct {
         }
     }
 
+    /// plePath for a one-path round on the device (prefill_dev.plePart: the VRAM table's
+    /// rows, the projections and the core there; no streams round trip); the ring comes back
+    /// after so the host state, x.nodes and keep are as plePath leaves them.
+    pub fn plePathDev(v: *Verify, c: anytype, st: *State, d: *Dev, b: anytype, p: anytype, li: usize, tokens: []const u32) !void {
+        const x = v.ple[li].?;
+        const ps = &st.layers[li].ple.?;
+        const H4 = st.streams.len;
+        try @import("prefill_dev.zig").plePart(c, st, d, b, p, ps, &v.ch, tokens, li);
+        if (d.ple_state) |cur| if (cur == st) {
+            try d.gpu.get(ps.ring, d.pledev[li].?.ring);
+            d.pleInvalidate(st);
+        };
+        const frames = ps.ring.len / H4;
+        for (0..tokens.len) |j| {
+            const slot = (x.next + j) % frames;
+            @memcpy(x.nodes[j * H4 ..][0..H4], ps.ring[slot * H4 ..][0..H4]);
+        }
+    }
+
     /// Layer li's GDN state back to the round's start (the next branch, or a cut back).
     pub fn restartGdn(v: *Verify, d: *Dev, ls: anytype, li: usize) !void {
         const x = v.gdn[li].?;

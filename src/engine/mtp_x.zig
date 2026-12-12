@@ -57,6 +57,7 @@ pub fn build(gpa: std.mem.Allocator, pool: ?*Pool, m: *const Moe, c: *const Conf
 /// Hold alone then decides, as before. Callers gate on this before creating a Hold.
 pub fn planned() bool {
     if (std.c.getenv("ZINC_MTP_XHOST") != null) return false;
+    if (std.c.getenv("ZINC_MTP_XVRAM") != null) return true; // (room enough, whatever the plan said)
     return if (placement.current) |p| p.vram == null or p.mtp_x else true;
 }
 
@@ -81,6 +82,9 @@ pub fn take(gpa: std.mem.Allocator, d: *Dev, bp: bpx.Layer, c: *const Config) !v
 pub fn give(d: *Dev) void {
     const x = d.xc orelse return;
     d.ahead.detach(); // the prefetcher stops reading this cache's slot_of before it is freed
+    // prefill's runner reads this cache's slots (a later take may reuse its address)
+    if (d.pf_xres) |r| r.deinit();
+    d.pf_xres = null;
     d.xc = null;
     x.deinit();
 }

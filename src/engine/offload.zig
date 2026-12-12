@@ -22,6 +22,8 @@ pub const Options = struct {
     /// With q8: matrices that would go up as int8 per 64 and have q6 kernels go up as q6
     /// instead (ZINC_TRUNK_Q6, set by gpu_opt.setup; gpu_prec.q6Role says which).
     q6: bool = false,
+    /// With q8: int8 matrices go up as q4g where gpu_prec.q4Role says (ZINC_TRUNK_Q4).
+    q4: bool = false,
 };
 
 pub const Summary = struct { matrices: usize = 0, bytes: u64 = 0, skipped_bytes: u64 = 0, q8: bool = false, fine_bytes: u64 = 0, raw_bytes: u64 = 0, q6_bytes: u64 = 0 };
@@ -89,6 +91,7 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
                 .raw => try gpu.upload(m),
                 .q8 => try gpu.uploadQ8(m),
                 .q6 => try gpu.uploadQ6(m),
+                .q4 => try gpu.uploadQ4(m),
                 .fine => try gpu.uploadQ8G(m, prec.fineGl(), true),
             }
             if (opts.release_host) m.dontNeed();
@@ -103,13 +106,14 @@ pub fn upload(gpu: *Gpu, model: *const Model, opts: Options) !Summary {
     return s;
 }
 
-const Kind = enum { raw, q8, fine, q6 };
+const Kind = enum { raw, q8, fine, q6, q4 };
 
 /// Whether the trunk cache holds `ms` as `k`: then the checkpoint is not read ahead.
 fn cached(gpu: *const Gpu, ms: []const Mat, k: Kind) bool {
     const gl: u8 = switch (k) {
         .raw => return tc.has(gpu.cache, ms, .raw, 0, 0),
         .q6 => return tc.has(gpu.cache, ms, .q6, 6, gpu_mod.q6gRowBytes(ms[0].cols, 64)),
+        .q4 => return tc.has(gpu.cache, ms, .q4g, 5, gpu_mod.q4gRowBytes(ms[0].cols)),
         .q8 => 6,
         .fine => prec.fineGl(),
     };
@@ -123,6 +127,7 @@ fn cached(gpu: *const Gpu, ms: []const Mat, k: Kind) bool {
 /// q8r64 (from a package) is int8 already; without opts.q8 the rest goes up as stored.
 fn kindOf(model: *const Model, opts: Options, m: Mat) Kind {
     const k = kindOf8(model, opts, m);
+    if (k == .q8 and opts.q4 and prec.q4Role(model, m)) return .q4;
     return if (k == .q8 and opts.q6 and prec.q6Role(model, m)) .q6 else k;
 }
 
@@ -143,6 +148,7 @@ fn sizeOf(m: Mat, k: Kind) usize {
         .q8 => m.rows * Gpu.q8RowBytes(m.cols),
         .fine => m.rows * Gpu.q8gRowBytes(m.cols, prec.fineGl()),
         .q6 => m.rows * gpu_mod.q6gRowBytes(m.cols, 64),
+        .q4 => m.rows * gpu_mod.q4gRowBytes(m.cols),
     };
 }
 
@@ -165,6 +171,7 @@ fn group(gpu: *Gpu, model: *const Model, opts: Options, allow_raw: bool, ms: []c
             .raw => gpu.uploadMany(run),
             .q8 => gpu.uploadQ8ManyG(run, 6, false),
             .q6 => gpu.uploadQ6Many(run),
+            .q4 => gpu.uploadQ4Many(run),
             .fine => gpu.uploadQ8ManyG(run, prec.fineGl(), true),
         }) catch {};
         if (opts.release_host) for (run) |m| m.dontNeed();

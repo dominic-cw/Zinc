@@ -1,5 +1,42 @@
 //! Qwen4 multi-token prediction with a separate one-layer decoder and KV cache.
 const std = @import("std");
+/// fuseDev's buffers in VRAM (one feed at a time, as prefill_dev's): kept, grown as needed.
+const Fz = struct {
+    gpu: ?*anyopaque = null,
+    cap: usize = 0,
+    x: u64 = 0,
+    y: u64 = 0,
+    h: u64 = 0,
+    s: u64 = 0,
+    en: u64 = 0,
+    hn: u64 = 0,
+
+    fn ensure(f: *Fz, gpu: anytype, m: *const Mtp, n: usize, h: usize, w: usize) !void {
+        if (f.gpu == @as(?*anyopaque, @ptrCast(gpu)) and f.cap >= n) return;
+        if (f.gpu) |g0| {
+            const g: @TypeOf(gpu) = @ptrCast(@alignCast(g0));
+            for ([_]*u64{ &f.x, &f.y, &f.h, &f.s, &f.en, &f.hn }) |p| if (p.* != 0) g.freeDev(p.*);
+        }
+        f.* = .{};
+        errdefer {
+            for ([_]*u64{ &f.x, &f.y, &f.h, &f.s, &f.en, &f.hn }) |p| if (p.* != 0) gpu.freeDev(p.*);
+            f.* = .{};
+        }
+        try gpu.segEnd();
+        f.x = try gpu.allocF32(n * h);
+        f.y = try gpu.allocF32(n * h);
+        f.h = try gpu.allocF32(n * w);
+        f.s = try gpu.allocF32(n * w);
+        f.en = try gpu.allocF32(h);
+        f.hn = try gpu.allocF32(w);
+        try gpu.put(f.en, m.embedding_norm);
+        try gpu.put(f.hn, m.hidden_norm);
+        f.gpu = @ptrCast(gpu);
+        f.cap = n;
+    }
+};
+var fz: Fz = .{};
+
 const libc = @import("../sys/pc.zig").c;
 const engine = @import("model.zig");
 const Mat = @import("mat.zig").Mat;
@@ -41,6 +78,7 @@ pub const Mtp = struct {
     /// The plan reserved the head's experts VRAM (placement.mtp_x): taken at load and
     /// re-taken while there is room, never given back by Hold's window.
     x_planned: bool = false,
+    feed_hold: bool = false, // the experts kept in VRAM between a prompt's feeds (feedGpu)
     /// Why drafts run on the host (null: its own device step); said by `where`.
     host_why: ?[]const u8 = "no GPU",
     /// Host drafts' head (ZINC_MTP_LOWRANK): the low-rank head's candidates, k a shard, scored
@@ -239,6 +277,10 @@ pub const Mtp = struct {
 
     /// After each speculative round (drafted: it had drafts): hold or give back the experts.
     pub fn roundDone(self: *Mtp, drafted: bool) void {
+        if (self.feed_hold and drafted) { // the prompt's done: back to where drafts run them
+            self.feed_hold = false;
+            if (!self.x_planned) self.giveExperts();
+        }
         if (self.x_planned) { // the plan's room: (re)take it, and leave Hold out of it
             if (!self.expertsHeld()) self.takeExperts();
             return;
@@ -407,6 +449,7 @@ pub const Mtp = struct {
         }
         const d = c.idx_head_dim;
         try self.tails.ensureUnusedCapacity(st.allocator, n * d);
+        if (self.dev) |dv| if (gpuFeedOn()) return self.feedGpu(dv, hiddens, tokens);
         const p0 = st.pos;
         const tail0 = try st.allocator.dupe(f32, st.layers[0].attn.?.tail);
         defer st.allocator.free(tail0);
@@ -424,6 +467,133 @@ pub const Mtp = struct {
             self.tails.appendSliceAssumeCapacity(tail0);
         }
         st.pos = p0 + n;
+    }
+
+    /// ZINC_MTP_FEED_GPU=0: a prompt's entries through the CPU prefill, as before.
+    fn gpuFeedOn() bool {
+        const v = std.c.getenv("ZINC_MTP_FEED_GPU") orelse return true;
+        return !std.mem.eql(u8, std.mem.span(v), "0");
+    }
+
+    /// feedBatch on the head's device step: every entry's fused input in two batched
+    /// multiplies (fuse's, a row each), then the GPU prefill from those streams. Each entry's
+    /// open-group tail is the last one's (a rewind into a prompt does not happen).
+    fn feedGpu(self: *Mtp, dv: anytype, hiddens: []const f32, tokens: []const u32) !void {
+        const st = &self.state;
+        const c = &self.decoder.cfg;
+        const n = tokens.len;
+        const h = c.hidden_size;
+        const hc = c.hc_count;
+        const w = h * hc;
+        const a = st.allocator;
+        if (fuseDev(self, dv, hiddens, tokens)) |_| return else |e| if (e != error.Unsupported) return e;
+        const xe = try a.alloc(f32, n * h);
+        defer a.free(xe);
+        const ye = try a.alloc(f32, n * h);
+        defer a.free(ye);
+        const hn = try a.alloc(f32, n * w);
+        defer a.free(hn);
+        const sm = try a.alloc(f32, n * w);
+        defer a.free(sm);
+        for (tokens, 0..) |t, i| {
+            const r = xe[i * h ..][0..h];
+            self.decoder.embed.row(t, r);
+            math.rmsNorm(r, self.embedding_norm, c.rms_norm_eps);
+            const q = hn[i * w ..][0..w];
+            @memcpy(q, hiddens[i * w ..][0..w]);
+            math.rmsNorm(q, self.hidden_norm, c.rms_norm_eps);
+        }
+        st.matmat(self.fc_embedding, n, xe, ye);
+        st.matmat(self.fc_hidden, n * hc, hn, sm);
+        for (0..n) |i| for (0..hc) |s| math.axpy(1, ye[i * h ..][0..h], sm[(i * hc + s) * h ..][0..h]);
+        // the experts in VRAM for the pass (its prefill reads them there), then back to where
+        // drafts run them
+        const held = self.expertsHeld();
+        if (!held) {
+            if (self.bp == null) self.bitplaneExperts(null) catch {};
+            if (self.bp) |bp| if (mtp_x.room(dv.gpu, mtp_x.gpuBytes(c))) mtp_x.take(self.state.allocator, dv, bp, c) catch {};
+        }
+        // (the plan's room: kept, as roundDone would take them again; a prompt's chunk: kept
+        // for its next, given back at the first drafting round; else back now)
+        const keep = n >= 256;
+        defer if (!held and self.expertsHeld() and !self.x_planned) {
+            if (keep) self.feed_hold = true else {
+                mtp_x.give(dv);
+                self.decoder.layers[0].moe.bp = null;
+            }
+        };
+        if (!held and self.expertsHeld()) self.decoder.layers[0].moe.bp = self.bp;
+        const pd = @import("prefill_dev.zig");
+        pd.streams_in = sm;
+        defer pd.streams_in = null;
+        try pd.run(&self.decoder, st, dv, tokens, 4096, null);
+        const d = c.idx_head_dim;
+        for (0..n) |_| self.tails.appendSliceAssumeCapacity(st.layers[0].attn.?.tail[0..d]);
+    }
+
+    /// feedGpu with the fuse in VRAM too: the embedding rows and the main streams up, their
+    /// norms (k_group_rms), fc_embedding and fc_hidden (mmDev) and the sum there, the
+    /// prefill reading its streams from VRAM (prefill_dev.streams_dev). Unsupported: the
+    /// host fuse (a matrix not resident, ZINC_MTP_FUSE_GPU=0).
+    fn fuseDev(self: *Mtp, dv: anytype, hiddens: []const f32, tokens: []const u32) !void {
+        if (std.c.getenv("ZINC_MTP_FUSE_GPU")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return error.Unsupported;
+        const st = &self.state;
+        const c = &self.decoder.cfg;
+        const gpu = dv.gpu;
+        if (gpu.find(self.fc_embedding) == null or gpu.find(self.fc_hidden) == null) return error.Unsupported;
+        const n = tokens.len;
+        const h = c.hidden_size;
+        const hc = c.hc_count;
+        const w = h * hc;
+        try fz.ensure(gpu, self, n, h, w);
+        const xe = try st.allocator.alloc(f32, n * h);
+        defer st.allocator.free(xe);
+        for (tokens, 0..) |t, i| self.decoder.embed.row(t, xe[i * h ..][0..h]);
+        try gpu.put(fz.x, xe);
+        try gpu.put(fz.h, hiddens[0 .. n * w]);
+        const rms = try gpu.func("k_group_rms");
+        var eps: f32 = c.rms_norm_eps;
+        var one: u32 = 1;
+        var px = fz.x;
+        var pen = fz.en;
+        var gh: u32 = @intCast(h);
+        var p1 = [_]?*anyopaque{ &px, &pen, &px, &gh, &eps, &one };
+        try gpu.launch(rms, .{ @intCast(n), 1, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        var ph = fz.h;
+        var phn = fz.hn;
+        var gw: u32 = @intCast(w);
+        var p2 = [_]?*anyopaque{ &ph, &phn, &ph, &gw, &eps, &one };
+        try gpu.launch(rms, .{ @intCast(n), 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
+        try gpu.mmDev(self.fc_embedding, n, fz.x, fz.y);
+        try gpu.mmDev(self.fc_hidden, n * hc, fz.h, fz.s);
+        var ps = fz.s;
+        var py = fz.y;
+        var hu: u32 = @intCast(h);
+        var hcu: u32 = @intCast(hc);
+        var nu: u32 = @intCast(n);
+        var p3 = [_]?*anyopaque{ &ps, &py, &hu, &hcu, &nu };
+        try gpu.launch(try gpu.func("k_add_bc"), .{ @intCast((n * w + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        const held = self.expertsHeld();
+        if (!held) {
+            if (self.bp == null) self.bitplaneExperts(null) catch {};
+            if (self.bp) |bp| if (mtp_x.room(dv.gpu, mtp_x.gpuBytes(c))) mtp_x.take(self.state.allocator, dv, bp, c) catch {};
+        }
+        const keep = n >= 256;
+        defer if (!held and self.expertsHeld() and !self.x_planned) {
+            if (keep) self.feed_hold = true else {
+                mtp_x.give(dv);
+                self.decoder.layers[0].moe.bp = null;
+            }
+        };
+        if (!held and self.expertsHeld()) self.decoder.layers[0].moe.bp = self.bp;
+        const pd = @import("prefill_dev.zig");
+        pd.streams_dev = fz.s;
+        defer pd.streams_dev = null;
+        st.pf_ahead = pd.sink_ahead; // (its K/V and selection stay in VRAM for the next feed)
+        defer st.pf_ahead = 0;
+        try pd.run(&self.decoder, st, dv, tokens, 4096, null);
+        const d = c.idx_head_dim;
+        for (0..n) |_| self.tails.appendSliceAssumeCapacity(st.layers[0].attn.?.tail[0..d]);
     }
 
     fn append(self: *Mtp, state_hidden: []const f32, token: u32, pos: usize, want_logits: bool) !?[]const f32 {

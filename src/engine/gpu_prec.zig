@@ -84,6 +84,19 @@ pub fn classOf(model: *const Model, m: Mat) ?Class {
 /// ZINC_TRUNK_Q6=1 and usable (Gpu.trunkQ6Usable): set once by gpu_opt.setup, before the plan.
 pub var trunk_q6 = false;
 
+/// ZINC_TRUNK_Q4 (Gpu.trunkQ4Usable): 0 off, 1 the trunk as q4g but the lm_head, 2 with it.
+pub var trunk_q4: u8 = 0;
+
+/// Whether `m`, were it int8 per 64, goes up as q4g: an int8-able matrix the q4 kernels take
+/// (columns a multiple of 64), not the router (its picks), not a small one (little to save:
+/// under 256 rows), the lm_head only at trunk_q4 2.
+pub fn q4Role(model: *const Model, m: Mat) bool {
+    if (trunk_q4 == 0 or !Gpu.q8Ok(m) or m.cols % 64 != 0 or m.rows < 256) return false;
+    if (m.data.ptr == model.lm_head.data.ptr) return trunk_q4 >= 2;
+    const c = classOf(model, m) orelse return false;
+    return c != .router;
+}
+
 /// Whether `m`, were it stored as int8 per 64, goes up as q6 (Gpu.uploadQ6Many) instead: its
 /// model has the specialized kernels (so every one-row matvec on it has an mvs_q6q8 kernel for
 /// its width) and no fused kernel reads it as int8 (q6Excluded). The switch is `trunk_q6`'s.
@@ -117,7 +130,7 @@ pub fn sizes(m: Mat) Sizes {
 
 pub fn sizesFor(m: Mat, q6: bool) Sizes {
     if (!Gpu.q8Ok(m)) return .{ .q8 = m.data.len, .fine = m.data.len, .bf16 = m.data.len };
-    return .{ .q8 = m.rows * (if (q6) gpu_mod.q6gRowBytes(m.cols, 64) else Gpu.q8RowBytes(m.cols)), .fine = m.rows * Gpu.q8gRowBytes(m.cols, fineGl()), .bf16 = m.rows * m.cols * 2 };
+    return .{ .q8 = m.rows * (if (q6) gpu_mod.q6gRowBytes(m.cols, 64) else if (trunk_q4 > 0 and m.cols % 64 == 0 and m.rows >= 256) gpu_mod.q4gRowBytes(m.cols) else Gpu.q8RowBytes(m.cols)), .fine = m.rows * Gpu.q8gRowBytes(m.cols, fineGl()), .bf16 = m.rows * m.cols * 2 };
 }
 
 test "class lists: names, groups and none" {

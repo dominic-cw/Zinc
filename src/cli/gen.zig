@@ -400,7 +400,7 @@ pub const Mtp = struct {
                 c.deinit();
             };
             try self.head.?.quantizeExpertsCached(cache);
-            if (gpu != null and engine.Mtp.xPlanned()) self.head.?.bitplaneExperts(cache) catch {};
+            if (gpu != null) self.head.?.bitplaneExperts(cache) catch {}; // (unplanned too: a prompt's GPU feed takes them)
         }
         if (gpu) |g| self.head.?.useGpu(g);
         if (self.head.?.dev == null) try lowRank(&self.head.?);

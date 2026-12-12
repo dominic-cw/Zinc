@@ -36,6 +36,10 @@ pub const PfAttn = struct {
     sd: Ptr = 0, // [n][kb] groups
     f: hal.Func = null,
     ftc: hal.Func = null, // k_pf_attend_tc (cc 8.0+), K/V F16 on the device then
+    fh: hal.Func = null, // k_pf_attend_h (Vulkan, f16 cooperative matrices; ZINC_PF_ATTN_H=0 off)
+    fh2: hal.Func = null, // k_pf_attend_h2, its second pass
+    hscr: Ptr = 0, // its scores, [n][nkv][8][hmax] f32
+    hmax: u32 = 0,
     cvt: hal.Func = null, // k_bf16_f16
     fq: hal.Func = null, // k_pf_qprep
     tab: Ptr = 0, // [n][rot] cos | sin, for qprep
@@ -125,6 +129,12 @@ pub const PfAttn = struct {
             x.ftc = f;
             x.cvt = (try gpu.func80("k_bf16_f16")).?;
         };
+        if (hal.vulkan() and gpu.coop and rep == 8 and c.head_dim == 256 and attnHOn()) {
+            x.hmax = @intCast(std.mem.alignForward(usize, x.kb * c.idx_group + c.idx_group, 32) + 32);
+            x.hscr = try B.alloc(n * c.num_kv_heads * 8 * (x.hmax + 2) * 4); // scores, then (max, sum)
+            x.fh = try gpu.func("k_pf_attend_h");
+            x.fh2 = try gpu.func("k_pf_attend_h2");
+        }
         x.fq = try gpu.func("k_pf_qprep");
         x.tab = try B.alloc(n * 4 * c.rotary_dim);
         x.nrm = try B.alloc(4 * c.head_dim);
@@ -269,6 +279,7 @@ pub const PfAttn = struct {
         B.free(x.sd);
         B.free(x.tab);
         B.free(x.nrm);
+        if (x.hscr != 0) B.free(x.hscr);
         if (x.stage.host_ptr != null) B.freeHostRing(&x.stage);
         x.gpa.free(x.lix);
         x.gpa.free(x.kv);
@@ -434,7 +445,18 @@ pub const PfAttn = struct {
         var toff = toff_;
         var p = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &first, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff };
         if (x.ftc) |f| return x.gpu.launch(f, .{ @intCast(n), x.nkv, 1 }, .{ 128, 1, 1 }, 0, &p);
+        if (x.fh) |f| {
+            var sc = x.hscr;
+            var hm = x.hmax;
+            var ph = [_]?*anyopaque{ &pq, &pg, &pk, &pv, &ps, &po, &sc, &first, &nh, &nkv, &hd, &gsz, &kb, &scale, &toff, &hm };
+            try x.gpu.launch(f, .{ @intCast(n), x.nkv, 1 }, .{ 256, 1, 1 }, 0, &ph);
+            return x.gpu.launch(x.fh2, .{ @intCast(n), x.nkv, 1 }, .{ 256, 1, 1 }, 0, &ph);
+        }
         try x.gpu.launch(x.f, .{ @intCast(n), x.nkv, 1 }, .{ 32 * (x.nh / x.nkv), 1, 1 }, 0, &p);
+    }
+
+    fn attnHOn() bool {
+        return if (libc.getenv("ZINC_PF_ATTN_H")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     }
 
     /// Whether attend may take the tensor cores (ZINC_PF_TC=0 or ZINC_NO_TC=1: F32 dots).

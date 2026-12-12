@@ -174,10 +174,8 @@ pub fn trunk(b: *BatchDev, m: *const Model, p: Part, li: usize, swap: []?GdnDev,
         .linear_attention => {
             const g = &layer.gdn.?;
             const gp = b.gproj[li].?;
-            try gpu.mmDev(g.qkv, n, v.x, off(gp.raw, p.r0 * cd));
-            try gpu.mmDev(g.z, n, v.x, off(gp.z, p.r0 * vd));
-            try gpu.mmDev(g.a, n, v.x, off(gp.a, p.r0 * nv));
-            try gpu.mmDev(g.b, n, v.x, off(gp.b, p.r0 * nv));
+            // one input: its int8 copy made once (mmDevEach)
+            try gpu.mmDevEach(&.{ g.qkv, g.z, g.a, g.b }, n, v.x, &.{ off(gp.raw, p.r0 * cd), off(gp.z, p.r0 * vd), off(gp.a, p.r0 * nv), off(gp.b, p.r0 * nv) });
             for (p.items, p.ss) |it, s| { // each stream on its own state
                 const raw = off(gp.raw, s.o * cd);
                 const z = off(gp.z, s.o * vd);
@@ -353,6 +351,12 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
         if (host == null and !devstep.serial_shared) try shared(d, &bf, c, mo, n, true);
         if (xcache.rowsBatched()) {
             try xc.?.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
+            // every row at once (as round_x: rotated experts quantize their x themselves)
+            const bp = mo.bp.?;
+            if (n > 1 and xc.?.rowsReady() and k <= xcache.max_hits and bp.rot != null and batchRowsOn()) {
+                try xc.?.runRoutedRows(li, n, k, bf.x, 0, 0, .{ bp.rot.?.gu_seed, bp.rot.?.dn_seed }, bf.y);
+                return;
+            }
             for (0..n) |r| {
                 const q = try rowX(b, xc.?, mo, H, p.r0 + r);
                 try xc.?.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
@@ -445,4 +449,13 @@ fn rowX(b: *BatchDev, x: *xcache.XCache, mo: anytype, H: usize, r: usize) ![2]Pt
         return .{ x.rot.?.xq, x.rot.?.xs };
     }
     return x.quantIn(b.xrow);
+}
+
+/// ZINC_BATCH_ROWS=0: a batched round's routed experts a row at a time.
+fn batchRowsOn() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) S.v = if (std.c.getenv("ZINC_BATCH_ROWS")) |e| !std.mem.eql(u8, std.mem.span(e), "0") else true;
+    return S.v.?;
 }

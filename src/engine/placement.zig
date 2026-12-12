@@ -110,6 +110,7 @@ pub const Want = struct {
     experts_ram: ?bool = null, // ZINC_EXPERTS_RAM
     ple: u64 = 0, // what the PLE cache would hold (0: none)
     need: ?usize = null, // the context this run can reach (gen): the mirror past it goes to experts
+    attn_ctx: ?usize = null, // ZINC_ATTN_CTX: the context the mirror is planned for in place of `working`
     long_reserve: bool = false, // --long-reserve / ZINC_LONG_RESERVE=1: keys and gather at startup
     kv: enum { bf16, nvfp4, int8 } = .bf16, // the KV codec the mirror is sized for (--kv)
     borrow: bool = false, // the cache may hold the mirror's unbuilt room (xadapt.borrow)
@@ -122,6 +123,7 @@ pub const Want = struct {
         if (env("ZINC_XRES_LAYERS")) |v| o.xres_layers = std.fmt.parseInt(usize, v, 10) catch 0;
         if (env("ZINC_EXPERTS_RAM")) |v| o.experts_ram = !std.mem.eql(u8, v, "0");
         if (env("ZINC_GPU_ATTN")) |v| o.gpu_attn = !std.mem.eql(u8, v, "0");
+        if (env("ZINC_ATTN_CTX")) |v| o.attn_ctx = std.fmt.parseInt(usize, v, 10) catch null;
         if (env("ZINC_LONG_RESERVE")) |v| o.long_reserve = !std.mem.eql(u8, v, "0");
         if (env("ZINC_MIRROR_BORROW")) |v| o.borrow = !std.mem.eql(u8, v, "0");
         if (env("ZINC_KV")) |s| {
@@ -181,7 +183,7 @@ fn vram(p: *Plan, z: Sizes, v: u64, w: Want) void {
     // The mirror is sized in the session's KV codec (--kv int8: fewer bytes a token).
     const mtok: u64 = if (w.kv == .int8 and z.mirror_tok_i8 > 0) z.mirror_tok_i8 else z.mirror_tok;
     const mirror = w.gpu_attn and mtok > 0;
-    const ctx = @min(w.ctx, working);
+    const ctx = @min(w.ctx, w.attn_ctx orelse working);
     const first: u64 = if (mirror) mirrorCap(@min(ctx, mirror_first), z.mirror_align) * mtok else 0;
     const fits = struct {
         fn f(trunk: u64, more: u64, free: u64) bool {

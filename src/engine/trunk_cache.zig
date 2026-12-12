@@ -17,7 +17,7 @@ const Header = extern struct { magic: [4]u8 = "ZNTC".*, version: u32 = version, 
 const Entry = extern struct { key: u64, off: u64, len: u64 };
 
 /// What upload stores for a matrix.
-pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4', bp4 = 'b', q6 = '6' }; // bp4: mtp_x.zig; q6: gpu.quantRowQ6G rows
+pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4', bp4 = 'b', q6 = '6', q4g = 'g' }; // bp4: mtp_x.zig; q6: gpu.quantRowQ6G rows
 
 /// The checkpoint the next gpu_opt.setup uploads from (load.model and serve set it).
 pub var source: ?*const @import("checkpoint.zig").Checkpoint = null;
@@ -332,6 +332,60 @@ pub fn q6Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize
         if (keyed) cache.?.put(keys[i], dst);
     }
     return buf;
+}
+
+/// q6Rows for the q4g layout (Gpu.q4gRowBytes, quantRowQ4G), cached under Kind.q4g.
+pub fn q4gRows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8) ![]const u8 {
+    var keys: [8]u64 = undefined;
+    var lens: [8]usize = undefined;
+    var rows: usize = 0;
+    for (ms) |m| rows += m.rows;
+    const keyed = if (cache) |c| keysOf(c, ms, .q4g, 5, rb, &keys, &lens) else false;
+    if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
+    const buf = try gpa.alloc(u8, rows * rb);
+    hold.* = buf;
+    @memset(buf, 0);
+    var at: usize = 0;
+    for (ms, 0..) |m, i| {
+        const dst = buf[at * rb ..][0 .. m.rows * rb];
+        at += m.rows;
+        if (keyed) if (cache.?.get(keys[i], dst.len)) |b| {
+            @memcpy(dst, b);
+            continue;
+        };
+        try convertQ4(gpa, m, dst, rb);
+        if (keyed) cache.?.put(keys[i], dst);
+    }
+    return buf;
+}
+
+/// m's rows as q4g into dst (rows of rb bytes), on up to 16 threads.
+fn convertQ4(gpa: std.mem.Allocator, m: Mat, dst: []u8, rb: usize) !void {
+    const Job = struct {
+        fn run(mm: Mat, d: []u8, r: usize, lo: usize, hi: usize, tmp: []f32) void {
+            for (lo..hi) |i| {
+                mm.row(i, tmp);
+                @import("gpu.zig").quantRowQ4G(tmp, d[i * r ..][0..r]);
+            }
+        }
+    };
+    const nt: usize = if (m.rows * m.cols >= 1 << 20) @min(16, std.Thread.getCpuCount() catch 1) else 1;
+    const tmp = try gpa.alloc(f32, m.cols * nt);
+    defer gpa.free(tmp);
+    var ts: [16]?std.Thread = @splat(null);
+    const per = (m.rows + nt - 1) / nt;
+    for (0..nt) |t| {
+        const lo = @min(m.rows, t * per);
+        const hi = @min(m.rows, lo + per);
+        if (lo == hi) continue;
+        const tb = tmp[t * m.cols ..][0..m.cols];
+        if (t + 1 < nt) {
+            ts[t] = std.Thread.spawn(.{}, Job.run, .{ m, dst, rb, lo, hi, tb }) catch null;
+            if (ts[t] != null) continue;
+        }
+        Job.run(m, dst, rb, lo, hi, tb);
+    }
+    for (ts) |th| if (th) |x| x.join();
 }
 
 /// The stored bytes of `ms` back to back (float uploads), from the cache where it has them.

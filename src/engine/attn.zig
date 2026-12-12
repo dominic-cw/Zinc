@@ -318,6 +318,8 @@ pub fn chunkSelect(c: *const Config, st: *State, a: *const Attn, as: *AttnState,
 /// tab the queries are the GPU's (pf_attn qprep): tab gets each token's cos then sin
 /// ([n][rotary_dim]), qg and q go untouched.
 pub fn chunkPrep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, p0: usize, n: usize, qg: []f32, kk: []f32, vv: []const f32, iq: []f32, q: []f32, tab: ?[]f32) !void {
+    if (tab) |tb| if (st.pool != null and !st.kv_f32 and st.kv_codec == .bf16 and n >= 64 and c.rotary_dim / 2 == st.inv_freq.len and parOn())
+        return chunkPrepPar(c, st, a, as, p0, n, kk, vv, iq, tb);
     const q_dim = c.num_heads * c.head_dim;
     const kv_dim = c.num_kv_heads * c.head_dim;
     const id = (c.idx_heads + 1) * c.idx_head_dim;
@@ -333,6 +335,92 @@ pub fn chunkPrep(c: *const Config, st: *State, a: *const Attn, as: *AttnState, p
         const gt = if (tab == null) q[(n + t) * q_dim ..][0..q_dim] else q[0..0];
         try prep(c, st, a, as, qg[t * 2 * q_dim ..][0 .. 2 * q_dim], kk[t * kv_dim ..][0..kv_dim], vv[t * kv_dim ..][0..kv_dim], iq[t * id ..][0..id], qt, gt);
     }
+}
+
+fn parOn() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) S.v = if (std.c.getenv("ZINC_PREP_PAR")) |e| !std.mem.eql(u8, std.mem.span(e), "0") else true;
+    return S.v.?;
+}
+
+/// chunkPrep for the GPU's queries (tab), a BF16 KV: the rope table, K's and the index
+/// queries' norms and rotations and the BF16 rows on the pool (a task 32 tokens, the rows
+/// reserved first: pages, they do not move); the index key groups (a running tail) after.
+fn chunkPrepPar(c: *const Config, st: *State, a: *const Attn, as: *AttnState, p0: usize, n: usize, kk: []f32, vv: []const f32, iq: []f32, tab: []f32) !void {
+    const kv_dim = c.num_kv_heads * c.head_dim;
+    const id = (c.idx_heads + 1) * c.idx_head_dim;
+    const r2 = c.rotary_dim / 2;
+    const alloc = st.allocator;
+    const rows = try alloc.alloc([2][]u16, n);
+    defer alloc.free(rows);
+    for (rows) |*r| r.* = .{ try rowOf(u16, &as.k, alloc), try rowOf(u16, &as.v, alloc) };
+    const per = 32;
+    const Ctx = struct {
+        c: *const Config,
+        st: *const State,
+        a: *const Attn,
+        p0: usize,
+        n: usize,
+        kk: []f32,
+        vv: []const f32,
+        iq: []f32,
+        tab: []f32,
+        rows: [][2][]u16,
+        kv_dim: usize,
+        id: usize,
+        r2: usize,
+        fn work(x: *anyopaque, k: usize) void {
+            const j: *@This() = @ptrCast(@alignCast(x));
+            const cc = j.c;
+            const hd = cc.head_dim;
+            const rot = cc.rotary_dim;
+            const D = cc.idx_head_dim;
+            for (k * per..@min(j.n, (k + 1) * per)) |t| {
+                const cs = j.tab[t * 2 * j.r2 ..][0..j.r2];
+                const sn = j.tab[t * 2 * j.r2 + j.r2 ..][0..j.r2];
+                j.st.ropeAt(j.st.pos3(j.p0 + t), cs, sn);
+                const kt = j.kk[t * j.kv_dim ..][0..j.kv_dim];
+                for (0..cc.num_kv_heads) |h| {
+                    const kh = kt[h * hd ..][0..hd];
+                    rmsNorm(kh, j.a.k_norm1p, cc.rms_norm_eps);
+                    rotate(kh[0..rot], cs, sn);
+                }
+                for (j.rows[t][0], kt) |*d, v| d.* = f32ToBf16(v);
+                for (j.rows[t][1], j.vv[t * j.kv_dim ..][0..j.kv_dim]) |*d, v| d.* = f32ToBf16(v);
+                const qt = j.iq[t * j.id ..][0..j.id];
+                for (0..cc.idx_heads) |h| {
+                    const qh = qt[h * D ..][0..D];
+                    rmsNorm(qh, j.a.idx_q1p, cc.rms_norm_eps);
+                    rotate(qh[0..rot], cs, sn);
+                }
+            }
+        }
+    };
+    var ctx: Ctx = .{ .c = c, .st = st, .a = a, .p0 = p0, .n = n, .kk = kk, .vv = vv, .iq = iq, .tab = tab, .rows = rows, .kv_dim = kv_dim, .id = id, .r2 = r2 };
+    st.pool.?.run((n + per - 1) / per, &ctx, Ctx.work);
+    // the index keys' groups in order (prep's tail)
+    const D = c.idx_head_dim;
+    const ih = c.idx_heads;
+    const gsz = c.idx_group;
+    for (0..n) |t| {
+        if (as.tail_n == 0) as.tail_pos3 = st.pos3(p0 + t);
+        for (as.tail, iq[t * id + ih * D ..][0..D]) |*tl, kv| tl.* += kv;
+        as.tail_n += 1;
+        if (as.tail_n == gsz) {
+            const inv_g = 1.0 / @as(f32, @floatFromInt(gsz));
+            for (as.tail) |*tl| tl.* *= inv_g;
+            rmsNorm(as.tail, a.idx_k1p, c.rms_norm_eps);
+            st.ropeAt(as.tail_pos3, st.cos2, st.sin2);
+            rotate(as.tail[0..c.rotary_dim], st.cos2, st.sin2);
+            @memcpy(try rowOf(f32, &as.groups, alloc), as.tail);
+            @memset(as.tail, 0.0);
+            as.tail_n = 0;
+        }
+    }
+    st.pos = p0 + n - 1;
+    st.ropeAt(st.pos3(st.pos), st.cos, st.sin); // (as the loop left them)
 }
 
 /// The groups of tokens [from, from + cnt) of a prepared chunk of n (chunkPrep).

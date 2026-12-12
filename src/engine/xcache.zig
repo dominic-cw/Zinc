@@ -84,6 +84,15 @@ pub const XCache = struct {
     xq: Ptr, // [H] i8: x quantized as the CPU does it (quantIn)
     xs: Ptr, // [H/64] f32
     mix: Ptr, // [n | codes] u32, [w] f32 (max_hits each), [max_hits][H] f32 CPU rows: sumMixed
+    // runRoutedRows (Vulkan): a round's rows at once, route_rows of them
+    rgu: Ptr = 0, // [rows max_hits][2I] f32
+    raq: Ptr = 0, // [rows max_hits][I] i8
+    ras: Ptr = 0, // [rows max_hits][I/64] f32
+    ryk: Ptr = 0, // [rows max_hits][H] f32
+    rxq: Ptr = 0, // [rows][H] i8
+    rxs: Ptr = 0, // [rows][H/64] f32
+    rall: Ptr = 0, // a u32 count no hit index reaches
+    kr: [4]hal.Func = .{ null, null, null, null }, // k_xe_mvr, k_xe_rot_xn, k_xe_sum_n, k_xe_act_rot
     mixbuf: []f32 = &.{}, // its host copy
     rowbuf: []u8, // [fills a token][slot_bytes], page-locked if it can be (async uploads)
     pin: hal.HostRing = .{},
@@ -189,7 +198,19 @@ pub const XCache = struct {
             x.pin = r;
             break :blk @as([*]u8, @ptrCast(r.host_ptr.?))[0..nb];
         } else |_| try gpa.alloc(u8, nb);
-        x.k = .{ try gpu.func("k_xe_mv"), try gpu.func("k_xe_act"), try gpu.func("k_xe_sum"), try gpu.func("k_route"), try gpu.func("k_xe_quant"), try gpu.func("k_xe_sum_rows"), if (hal.metal or hal.vulkan() or hal.hip) null else try gpu.func("k_route_rows") };
+        x.k = .{ try gpu.func("k_xe_mv"), try gpu.func("k_xe_act"), try gpu.func("k_xe_sum"), try gpu.func("k_route"), try gpu.func("k_xe_quant"), try gpu.func("k_xe_sum_rows"), if (hal.metal or hal.hip) null else try gpu.func("k_route_rows") };
+        if (hal.vulkan() and rowsBatched()) {
+            const R = max_route_rows * max_hits;
+            x.rgu = try gpu.allocF32(R * 2 * inter);
+            x.raq = try gpu.allocF32(R * inter / 4);
+            x.ras = try gpu.allocF32(R * inter / 64);
+            x.ryk = try gpu.allocF32(R * hidden);
+            x.rxq = try gpu.allocF32(max_route_rows * hidden / 4);
+            x.rxs = try gpu.allocF32(max_route_rows * hidden / 64);
+            x.rall = try gpu.allocF32(1);
+            try gpu.put(x.rall, &.{@bitCast(@as(u32, 0xffffffff))});
+            x.kr = .{ try gpu.func("k_xe_mvr"), try gpu.func("k_xe_rot_xn"), try gpu.func("k_xe_sum_n"), try gpu.func("k_xe_act_rot") };
+        }
         return x;
     }
 
@@ -202,6 +223,7 @@ pub const XCache = struct {
         for (x.res) |p| if (p != 0) hal.Backend.free(p);
         x.gpa.free(x.res);
         for ([_]Ptr{ x.table, x.wts, x.gu, x.aq, x.as, x.yk, x.yg, x.xq, x.xs, x.mix }) |p| x.gpu.freeDev(p);
+        for ([_]Ptr{ x.rgu, x.raq, x.ras, x.ryk, x.rxq, x.rxs, x.rall }) |p| if (p != 0) x.gpu.freeDev(p);
         x.s.deinit(x.gpa);
         x.gpa.free(x.lbp);
         if (x.sent != null) hal.Backend.destroyEvent(x.sent);
@@ -501,6 +523,79 @@ pub const XCache = struct {
         return x.runRowStride(x.res[li], x.slot_bytes, x.table + r * (1 + k) * 4, x.wts + r * k * 4, xq, xs, y);
     }
 
+    /// Whether runRoutedRows runs here (Vulkan, its buffers made).
+    pub fn rowsReady(x: *const XCache) bool {
+        return x.kr[0] != null;
+    }
+
+    /// The routeRows rows' experts of resident layer li, every row at once (each hit's
+    /// arithmetic is runRoutedRow's, so the same bits): x [n][H] floats, rotated and quantized
+    /// here when `rot` (seeds gate_up, down), else xq/xs already int8 per 64; y [n][H].
+    pub fn runRoutedRows(x: *XCache, li: usize, n: usize, k: usize, xf: Ptr, xq_: Ptr, xs_: Ptr, rot: ?[2]u32, y: Ptr) !void {
+        const I = x.inter;
+        const H = x.hidden;
+        const hits: u32 = @intCast(n * k);
+        var pxq = xq_;
+        var pxs = xs_;
+        if (rot) |sd| {
+            var px = xf;
+            var q = x.rxq;
+            var s_ = x.rxs;
+            var hn: u32 = @intCast(H);
+            var seed = sd[0];
+            var p0 = [_]?*anyopaque{ &px, &q, &s_, &hn, &seed };
+            try x.gpu.launch(x.kr[1], .{ @intCast(n), 1, 1 }, .{ 1024, 1, 1 }, 0, &p0);
+            pxq = x.rxq;
+            pxs = x.rxs;
+        }
+        var pool = x.res[li];
+        var sl = x.table + 4;
+        var cnt = x.table;
+        var sb: u64 = x.slot_bytes;
+        var moff: u64 = x.off[0];
+        var soff: u64 = x.off[1];
+        var xstride: u64 = 0;
+        var gu = x.rgu;
+        var nrow: u32 = @intCast(2 * I);
+        var cols: u32 = @intCast(H);
+        var zp: f32 = x.layer_zp[0];
+        var L1 = lanes(H);
+        var f1: u32 = x.kinds[0].bits();
+        var rk: u32 = @intCast(k);
+        var xrow: u64 = H;
+        var p1 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff, &soff, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp, &L1, &f1, &rk, &xrow };
+        try x.gpu.launch(x.kr[0], .{ blocks(2 * I), hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        var all = x.rall;
+        var aq = x.raq;
+        var as = x.ras;
+        var Iu: u32 = @intCast(I);
+        if (rot) |sd| {
+            var seed = sd[1];
+            var p2 = [_]?*anyopaque{ &gu, &all, &aq, &as, &Iu, &seed };
+            try x.gpu.launch(x.kr[3], .{ hits, 1, 1 }, .{ @intCast(@min(1024, I / 2)), 1, 1 }, 0, &p2);
+        } else {
+            var p2 = [_]?*anyopaque{ &gu, &all, &aq, &as, &Iu };
+            try x.gpu.launch(x.k[1], .{ @intCast((I / 64 + 7) / 8), hits, 1 }, .{ 256, 1, 1 }, 0, &p2);
+        }
+        var moff2: u64 = x.off[2];
+        var soff2: u64 = x.off[3];
+        var xstride2: u64 = I;
+        var yk = x.ryk;
+        var rows2: u32 = @intCast(H);
+        var cols2: u32 = @intCast(I);
+        var zp2: f32 = x.layer_zp[1];
+        var L2 = lanes(I);
+        var f2: u32 = x.kinds[1].bits();
+        var xrow2: u64 = 0;
+        var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &soff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2, &L2, &f2, &rk, &xrow2 };
+        try x.gpu.launch(x.kr[0], .{ blocks(H), hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        var pw = x.wts;
+        var py = y;
+        var Hu: u32 = @intCast(H);
+        var p4 = [_]?*anyopaque{ &yk, &pw, &py, &Hu, &rk };
+        try x.gpu.launch(x.kr[2], .{ @intCast((H + 255) / 256), @intCast(n), 1 }, .{ 256, 1, 1 }, 0, &p4);
+    }
+
     /// moe.route on the GPU: the choice into table, the weights into wts.
     pub fn route(x: *XCache, logits: Ptr, experts: usize, k: usize, norm: bool) !void {
         return x.routeAt(logits, experts, k, norm, x.table, x.wts);
@@ -518,7 +613,7 @@ pub const XCache = struct {
     }
 
     /// n rows of moe.route in one launch: row r's choice into table [r (1 + k)], its
-    /// weights at wts + r k. Without k_route_rows (Vulkan, HIP, Metal) or for one row, n
+    /// weights at wts + r k. Without k_route_rows (HIP, Metal) or for one row, n
     /// k_route launches, each at its row's place: the same bytes.
     pub fn routeRows(x: *XCache, logits: Ptr, experts: usize, k: usize, norm: bool, n: usize) !void {
         if (n == 0) return;

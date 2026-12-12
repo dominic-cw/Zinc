@@ -207,30 +207,33 @@ void main() { nv4Row(p.src + uint64_t(BID.x) * p.n * 4, p.n, p.dst + uint64_t(BI
 #endif
 
 // indexer score of each closed group; nothing under budget. A workgroup takes 64 groups, a
-// thread one (group, head). Shared: 64(D+1) + ih(D+64) floats. F8: FP8 keys of D+4 bytes.
+// thread one (group, head). Keys are read straight from memory rather than staged (the staged
+// 64(D+1) floats overrun the 32 KB that AMD Vulkan drivers allow). Shared: ih(D+64) floats.
+// Sums run in the same order as the staged CUDA kernel. F8: FP8 keys of D+4 bytes.
 #if defined(K_k_attn_score) || defined(K_k_attn_score8)
 PC { ptr groups, iq, meta, scores; uint ih, D, gsz, kb; float inv_sqrt_d; } p;
 shared float sh[SMEM];
 void main() {
-    uint D = p.D, ih = p.ih, sq = 64 * (D + 1), sd = sq + ih * D;
+    uint D = p.D, ih = p.ih, sd = ih * D;
     uint ng = U32(p.meta).v[0] / p.gsz, g0 = BID.x * 64;
     if (ng <= p.kb || g0 >= ng) return;
     uint rows = min(64u, ng - g0);
-    for (uint j = TID.x; j < ih * D; j += BDIM.x) sh[sq + j] = F32(p.iq).v[j];
-    for (uint j = TID.x; j < rows * D; j += BDIM.x) {
-#ifdef K_k_attn_score8
-        uint64_t r = p.groups + uint64_t(g0 + j / D) * (D + 4);
-        precise float v = ad_e4m3f(uint(U8(r).v[j % D])) * get32(r + D);
-#else
-        float v = F32(p.groups).v[g0 * D + j];
-#endif
-        sh[j / D * (D + 1) + j % D] = v;
-    }
+    for (uint j = TID.x; j < ih * D; j += BDIM.x) sh[j] = F32(p.iq).v[j];
     barrier();
     uint gl = TID.x & 63, h = TID.x >> 6;
     if (gl < rows) {
         precise float d = 0.f;
-        for (uint i = 0; i < D; i++) d = d + sh[sq + h * D + i] * sh[gl * (D + 1) + i];
+#ifdef K_k_attn_score8
+        uint64_t r = p.groups + uint64_t(g0 + gl) * (D + 4);
+        float sc8 = get32(r + D);
+        for (uint i = 0; i < D; i++) {
+            precise float v = ad_e4m3f(uint(U8(r).v[i])) * sc8;
+            d = d + sh[h * D + i] * v;
+        }
+#else
+        uint r = (g0 + gl) * D;
+        for (uint i = 0; i < D; i++) d = d + sh[h * D + i] * F32(p.groups).v[r + i];
+#endif
         sh[sd + h * 64 + gl] = max(d, 0.f);
     }
     barrier();
@@ -326,11 +329,12 @@ void main() {
 #endif
 
 // workgroup (token t, KV head g), warp w = query head g * rep + w; a lane holds hd / 32 dims.
-// Tiles of 32 visible K and V rows go through shared memory once for the workgroup's heads;
+// Tiles of 32 visible K rows go through shared memory once for the workgroup's heads (V rows are
+// read from memory: K and V tiles together overrun the 32 KB that AMD Vulkan drivers allow);
 // a warp's 32 partial dots are reduce-scattered so lane j ends with key j's score.
 #ifdef K_k_pf_attend
 PC { ptr q, gate, K, V, sel, out_; uint p0, nh, nkv, hd, gsz, kb; float scale; uint toff; } p;
-shared uvec4 sk[32 * 33], sv[32 * 33];
+shared uvec4 sk[32 * 33];
 shared uint rows[32];
 float p_[32];
 // lane i ends with the sum over lanes of p_[i]
@@ -341,9 +345,13 @@ void rsStep(uint O, uint ln) {
         p_[i] = keep + subgroupShuffleXor(send, O);
     }
 }
-float row16(bool v, uint k, uint i) { // element i (bf16) of tile row k
-    uvec4 q = v ? sv[k * 33 + (i >> 3)] : sk[k * 33 + (i >> 3)];
+float row16(uint k, uint i) { // element i (bf16) of K tile row k
+    uvec4 q = sk[k * 33 + (i >> 3)];
     uint wd = q[(i >> 1) & 3];
+    return (i & 1) != 0 ? uintBitsToFloat(wd & 0xffff0000u) : bf(wd & 0xffffu);
+}
+float vrow16(uint64_t vr, uint i) { // element i (bf16) of the V row at vr
+    uint wd = U32(vr).v[i >> 1];
     return (i & 1) != 0 ? uintBitsToFloat(wd & 0xffff0000u) : bf(wd & 0xffffu);
 }
 void main() {
@@ -369,7 +377,6 @@ void main() {
             uint r = i / u, c = i % u;
             uint64_t o = (uint64_t(rows[r]) * kvd + g * hd) * 2;
             sk[r * 33 + c] = U32x4(p.K + o).v[c];
-            sv[r * 33 + c] = U32x4(p.V + o).v[c];
         }
         barrier();
         for (uint k = 0; k < 32; k++) {
@@ -384,7 +391,7 @@ void main() {
                     }
                 } else {
                     for (uint e = 0; e < 8; e++)
-                        if (e < E) d += qr[e] * row16(false, k, ln * E + e);
+                        if (e < E) d += qr[e] * row16(k, ln * E + e);
                 }
             }
             p_[k] = d;
@@ -403,8 +410,9 @@ void main() {
         for (uint e = 0; e < 8; e++) acc[e] *= c;
         for (uint k = 0; k < cnt; k++) {
             float pk = subgroupShuffle(pr, sub0 | k);
+            uint64_t vr = p.V + (uint64_t(rows[k]) * kvd + g * hd) * 2;
             if (E == 8) {
-                uvec4 b = sv[k * 33 + ln];
+                uvec4 b = U32x4(vr).v[ln];
                 uint va[4] = uint[4](b.x, b.y, b.z, b.w);
                 for (int e = 0; e < 4; e++) {
                     acc[2 * e] += pk * bf(va[e] & 0xffffu);
@@ -412,7 +420,7 @@ void main() {
                 }
             } else {
                 for (uint e = 0; e < 8; e++)
-                    if (e < E) acc[e] += pk * row16(true, k, ln * E + e);
+                    if (e < E) acc[e] += pk * vrow16(vr, ln * E + e);
             }
         }
         m = mn;
@@ -560,6 +568,152 @@ void main() {
     if (i < hd / 2) {
         uint ln = i & 31, base = i / 32 * 64;
         put64q(p.out_, p.xq, p.xs, h * hd + base, ln, merged[base + ln], merged[base + 32 + ln]);
+    }
+}
+#endif
+
+// k_pf_attend for 8 query heads a K/V head of 256 dims, on f16 cooperative matrices (Vulkan):
+// a workgroup per (token, K/V head), 8 subgroups, in two launches. k_pf_attend_h: each 32-key
+// tile's scores (the heads padded to 16 rows), a subgroup per 32 dims, the partials added in
+// subgroup order; each row's max and sum online (warp r keeps row r's); the scaled scores and
+// (max, sum) to scr. k_pf_attend_h2: P = e^(s - max) / sum as f16, O += P V (a subgroup per
+// 32 dims of O). No accumulator is rescaled, so nothing depends on a matrix's lane layout.
+// Not k_pf_attend's floats bit for bit (f16 Q, K, V, P; F32 sums).
+#if defined(K_k_pf_attend_h) || defined(K_k_pf_attend_h2)
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+PC { ptr q, gate, K, V, sel, out_, scr; uint p0, nh, nkv, hd, gsz, kb; float scale; uint toff, nvmax; } p;
+#define KW 132 // words a key row in shared memory: 256 f16 and 8 of padding
+shared uint sK[32 * KW]; // a tile's keys or values as f16 pairs; also the partials / outputs
+shared uint rows[32];
+uint t, g, nvis, nsg, ts;
+
+void tileRows(uint base) {
+    if (TID.x < 32) {
+        uint j = base + TID.x;
+        uint gi = j < nsg ? U32(p.sel + (uint64_t(t) * p.kb + j / p.gsz) * 4).v[0] : 0u;
+        rows[TID.x] = j >= nvis ? 0u : j < nsg ? gi * p.gsz + j % p.gsz : ts + j - nsg + p.toff;
+    }
+}
+// 32 rows of 256 bf16 (K or V of head g) into sK as f16
+void stage(ptr src) {
+    uint kvd = p.nkv * 256;
+    for (uint i = TID.x; i < 32 * 32; i += 256) {
+        uint r = i / 32, c = i % 32; // 8 bf16 at a time
+        uvec4 v = U32x4(src + (uint64_t(rows[r]) * kvd + g * 256) * 2).v[c];
+        uint w[4] = uint[4](v.x, v.y, v.z, v.w);
+        for (uint k = 0; k < 4; k++) {
+            float lo = bf(w[k] & 0xffffu), hi = uintBitsToFloat(w[k] & 0xffff0000u);
+            sK[r * KW + c * 4 + k] = packHalf2x16(vec2(lo, hi));
+        }
+    }
+}
+// (max, sum) of row r of this workgroup: after every workgroup's scores
+uint64_t mlAt(uint r) { return p.scr + (uint64_t(GDIM.x) * GDIM.y * 8 * p.nvmax + ((uint64_t(t) * p.nkv + g) * 8 + r) * 2) * 4; }
+
+void setup() {
+    t = BID.x, g = BID.y;
+    uint n_tok = p.p0 + t + 1, ng = n_tok / p.gsz, ns = min(ng, p.kb);
+    ts = ng * p.gsz, nsg = ns * p.gsz, nvis = nsg + n_tok - ts;
+}
+#endif
+
+#ifdef K_k_pf_attend_h
+shared uint sQ[16 * KW]; // the queries as f16 (rows 8.. zero)
+void main() {
+    setup();
+    uint tid = TID.x, sg = tid >> 5, ln = tid & 31, hd = 256;
+    uint64_t qo = uint64_t(t) * p.nh * hd + uint64_t(g) * 8 * hd;
+    uint64_t sb = p.scr + (uint64_t(t) * p.nkv + g) * 8 * p.nvmax * 4;
+    for (uint i = tid; i < 16 * 128; i += 256) {
+        uint r = i / 128, c = i % 128;
+        vec2 v = r < 8 ? vec2(F32(p.q + (qo + r * hd + 2 * c) * 4).v[0], F32(p.q + (qo + r * hd + 2 * c + 1) * 4).v[0]) : vec2(0.f);
+        sQ[r * KW + c] = packHalf2x16(v);
+    }
+    barrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa[2];
+    for (uint k = 0; k < 2; k++) coopMatLoad(qa[k], sQ, (32 * sg + 16 * k) / 2, KW, gl_CooperativeMatrixLayoutRowMajor);
+    float m = uintBitsToFloat(0xff800000u), l = 0.f; // row sg's (warp sg is row sg)
+    uint ntile = (nvis + 31) / 32;
+    for (uint it = 0; it < ntile; it++) {
+        uint base = it * 32;
+        tileRows(base);
+        barrier();
+        stage(p.K);
+        barrier();
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[2];
+        for (uint nt = 0; nt < 2; nt++) {
+            c[nt] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
+            for (uint k = 0; k < 2; k++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb_;
+                coopMatLoad(kb_, sK, (16 * nt) * KW + (32 * sg + 16 * k) / 2, KW, gl_CooperativeMatrixLayoutColumnMajor);
+                c[nt] = coopMatMulAdd(qa[k], kb_, c[nt]);
+            }
+        }
+        barrier(); // every subgroup done with the keys: the partials go there
+        for (uint nt = 0; nt < 2; nt++) coopMatStore(c[nt], sK, sg * 512 + nt * 16, 32, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        float s = 0.f; // row sg, key ln: the partials in subgroup order
+        for (uint q = 0; q < 8; q++) s += uintBitsToFloat(sK[q * 512 + sg * 32 + ln]);
+        bool live = base + ln < nvis;
+        s = live ? s * p.scale : uintBitsToFloat(0xff800000u);
+        F32(sb + (uint64_t(sg) * p.nvmax + base + ln) * 4).v[0] = s;
+        float mt = warpMax(s), mn = max(m, mt);
+        float e = live ? exp(s - mn) : 0.f;
+        l = (isinf(m) ? 0.f : l * exp(m - mn)) + warpSum(e);
+        m = mn;
+        barrier();
+    }
+    if (ln == 0) {
+        F32(mlAt(sg)).v[0] = m;
+        F32(mlAt(sg) + 4).v[0] = l;
+    }
+}
+#endif
+
+#ifdef K_k_pf_attend_h2
+shared uint sP[16 * 20]; // a tile's P as f16 pairs (rows 8.. zero)
+void main() {
+    setup();
+    uint tid = TID.x, sg = tid >> 5, ln = tid & 31, hd = 256;
+    uint64_t qo = uint64_t(t) * p.nh * hd + uint64_t(g) * 8 * hd;
+    uint64_t sb = p.scr + (uint64_t(t) * p.nkv + g) * 8 * p.nvmax * 4;
+    for (uint i = tid; i < 16 * 20; i += 256) sP[i] = 0u;
+    float m = F32(mlAt(sg)).v[0], l = F32(mlAt(sg) + 4).v[0];
+    float il = l > 0.f ? 1.f / l : 0.f;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o[2];
+    for (uint nt = 0; nt < 2; nt++) o[nt] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
+    uint ntile = (nvis + 31) / 32;
+    for (uint it = 0; it < ntile; it++) {
+        uint base = it * 32;
+        tileRows(base);
+        if (ln < 16) { // row sg, keys 2 ln and 2 ln + 1
+            uint k0 = base + 2 * ln;
+            float s0 = F32(sb + (uint64_t(sg) * p.nvmax + k0) * 4).v[0], s1 = F32(sb + (uint64_t(sg) * p.nvmax + k0 + 1) * 4).v[0];
+            float p0 = k0 < nvis ? exp(s0 - m) * il : 0.f, p1 = k0 + 1 < nvis ? exp(s1 - m) * il : 0.f;
+            sP[sg * 20 + ln] = packHalf2x16(vec2(p0, p1));
+        }
+        barrier();
+        stage(p.V);
+        barrier();
+        for (uint k = 0; k < 2; k++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
+            coopMatLoad(pa, sP, 8 * k, 20, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint nt = 0; nt < 2; nt++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
+                coopMatLoad(vb, sK, (16 * k) * KW + (32 * sg + 16 * nt) / 2, KW, gl_CooperativeMatrixLayoutRowMajor);
+                o[nt] = coopMatMulAdd(pa, vb, o[nt]);
+            }
+        }
+        barrier();
+    }
+    for (uint nt = 0; nt < 2; nt++) coopMatStore(o[nt], sK, sg * 512 + nt * 16, 32, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = tid; i < 8 * 256; i += 256) {
+        uint r = i / 256, d = i % 256;
+        float v = uintBitsToFloat(sK[(d / 32) * 512 + r * 32 + d % 32]);
+        uint64_t oo = qo + r * hd + d;
+        F32(p.out_ + oo * 4).v[0] = v * (1.f / (1.f + exp(-F32(p.gate + oo * 4).v[0])));
     }
 }
 #endif
