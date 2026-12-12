@@ -2557,16 +2557,56 @@ test "ZINC_PTX=61 loads the sm_61 kernels" {
     try std.testing.expectError(error.PtxFuncNotFound, B.getFunc(g.mod, "vg_mma_bf16"));
 }
 
+/// Vulkan kernels with no CUDA twin (the Strix Halo / RDNA paths: resident-expert prefill,
+/// the q4g trunk, f16 cooperative-matrix GEMMs and attention). Exact names.
+const vulkan_only = [_][]const u8{
+    "k_hc_up_mix_q4", "k_pf_attend_h",  "k_pf_attend_h2", "k_xe_mvr",     "k_xe_rot_xn",
+    "k_xe_sum_n",     "k_xpf_dn_h",     "k_xpf_dn_h2",    "k_xpf_dn_r",   "k_xpf_dn_r_tc",
+    "k_xpf_gu4_r",    "k_xpf_gu4_r_tc", "k_xpf_gu_h",     "k_xpf_gu_h2",  "k_xpf_gu_r",
+    "k_xpf_gu_r_tc",  "mm_bf16_h",      "mm_q4_h",        "mm_q8q8_h",    "mvn_q4q8",
+    // prefill on the GPU: the PLE core, the fused inject + norm, the multi-head conv
+    "k_ple_gather",   "k_ple_norm_n",   "k_ple_conv_n",   "k_ple_ring_n", "k_add_rms_qn",
+    "k_add_bc",       "k_gdn_conv_nh",
+};
+
+test "the Vulkan-only list names real Vulkan kernels with no PTX twin" {
+    const V = @import("../gpu/vulkan.zig");
+    for (vulkan_only) |v| {
+        const in_vk = for (V.table) |e| {
+            if (std.mem.eql(u8, std.mem.span(e.name), v)) break true;
+        } else false;
+        if (!in_vk) std.debug.print("{s}: listed Vulkan-only but not a Vulkan kernel\n", .{v});
+        try std.testing.expect(in_vk);
+        if (ptxParams(ptx, v) != null) std.debug.print("{s}: listed Vulkan-only but has a PTX twin\n", .{v});
+        try std.testing.expect(ptxParams(ptx, v) == null);
+    }
+}
+
 test "every Vulkan kernel has its PTX twin's parameter sizes" {
     if (hal.metal) return error.SkipZigTest;
     const V = @import("../gpu/vulkan.zig");
     if (!@import("../testkit.zig").gpuAllowed() or !V.Backend.init(0)) return error.SkipZigTest;
     const m = try V.Backend.loadModule();
     defer V.Backend.unloadModule(m);
+    // every missing twin named at once, then the sizes
+    var missing: usize = 0;
     for (V.table) |e| {
         const name = std.mem.span(e.name);
         if (std.mem.endsWith(u8, name, ".dot")) continue;
-        const want = ptxParams(ptx, name) orelse return error.NoPtxTwin;
+        const listed = for (vulkan_only) |v| {
+            if (std.mem.eql(u8, v, name)) break true;
+        } else false;
+        if (!listed and ptxParams(ptx, name) == null) {
+            std.debug.print("{s}: no PTX twin (add it to vulkan_only if it is Vulkan-only)\n", .{name});
+            missing += 1;
+        }
+    }
+    if (missing > 0) return error.NoPtxTwin;
+    next: for (V.table) |e| {
+        const name = std.mem.span(e.name);
+        if (std.mem.endsWith(u8, name, ".dot")) continue;
+        for (vulkan_only) |v| if (std.mem.eql(u8, v, name)) continue :next;
+        const want = ptxParams(ptx, name).?;
         var sz: [24]u8 = undefined;
         const f = V.Backend.getFunc(m, e.name) catch |err| {
             // (cooperative-matrix kernels load only where the device has them)

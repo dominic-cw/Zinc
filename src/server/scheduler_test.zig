@@ -963,6 +963,10 @@ pub const Oracle = struct {
 
 test "scheduler: drafts kept and cut per request in the batch, two branches alone, as plain greedy" {
     const gpa = testing.allocator;
+    // the drafters' 3 a stream in a batch too (ZINC_BATCH_DRAFTS' default 1 cuts nothing)
+    const decode = @import("decode.zig");
+    decode.batch_drafts_override = 3;
+    defer decode.batch_drafts_override = null;
     for ([_]bool{ false, true }) |on_gpu| {
         var rig: Rig = undefined;
         rig.init(gpa, on_gpu) catch |e| {

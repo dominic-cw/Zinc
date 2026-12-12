@@ -129,7 +129,12 @@ pub fn tick(s: *Scheduler) void {
     s.steps += 1;
 }
 
+/// Tests: drafts a stream in a batch, in place of ZINC_BATCH_DRAFTS (whose default of 1 is
+/// a speed choice and leaves nothing for a round to cut).
+pub var batch_drafts_override: ?usize = null;
+
 fn batchDrafts() usize {
+    if (batch_drafts_override) |v| return v;
     const S = struct {
         var v: ?usize = null;
     };
