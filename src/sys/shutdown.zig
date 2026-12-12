@@ -343,6 +343,7 @@ test "overdue only after a signal stop, near the watchdog (never after a quiet r
 }
 
 test "a bare wake and a quiet request do not force the watchdog exit" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork()
     // Forked child with a real watchdog (install() spawns none under is_test).
     const pid = c.fork();
     if (pid == 0) {

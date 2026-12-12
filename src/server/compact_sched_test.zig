@@ -86,6 +86,7 @@ const Block = struct {
 };
 
 test "the next message is served while idle work runs, and the idle work gives way" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no AF_UNIX socketpair
     const gpa = std.testing.allocator;
     var r: ct.Rig = undefined;
     try r.init(8192, .{ .tail = 150, .keep_turns = 2 });
@@ -185,6 +186,7 @@ test "a summary written ahead puts the live prompt back: the next turn still hit
 }
 
 test "read-ahead: a running draft forbids the swap, nothing is stored, the send still works" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no AF_UNIX socketpair
     const gpa = std.testing.allocator;
     var r: ct.Rig = undefined;
     try r.init(8192, .{ .tail = 150, .keep_turns = 2 });

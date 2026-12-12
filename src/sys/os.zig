@@ -206,6 +206,7 @@ test "our executable and argv, as a restart re-execs them" {
     const exe = selfExe(&b).?;
     try std.testing.expect(std.fs.path.isAbsolute(exe));
     var c: [64 << 10]u8 = undefined;
+    if (windows) return std.testing.expect(cmdline(&c) == null); // no /proc/self/cmdline
     const cmd = cmdline(&c).?;
     try std.testing.expect(cmd.len > 0 and cmd[cmd.len - 1] == 0);
 }

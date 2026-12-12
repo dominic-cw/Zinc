@@ -197,6 +197,7 @@ fn avx2Table() ?*const kern.Table {
 }
 
 test "audit-bp3: AVX2 BP2/BP3 gemv at the last tile reads no past-end byte" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no mmap guard page
     if (@import("builtin").cpu.arch != .x86_64) return;
     const k = avx2Table() orelse return;
     // 2 row tiles x 2 groups, planes exactly tile-sized (no slack), guard page after

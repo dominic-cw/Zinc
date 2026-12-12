@@ -12,9 +12,7 @@ fn gpuOrSkip() !*Gpu {
 }
 
 fn nowNs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return @intCast(std.Io.Timestamp.now(testing.io, .awake).nanoseconds);
 }
 
 /// One row of logits by kind: 0 normal, 1 exact ties, 2 large, 3 tiny, 4 some -inf, 5 all -inf,

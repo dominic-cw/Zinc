@@ -347,8 +347,8 @@ test "audit1: escaping imports and a symlinked AGENTS.md are refused; no git sto
     const abs = try std.fmt.allocPrint(a, "{s}/outside.md", .{root});
     try w(tmp.dir, "repo/AGENTS.md", try std.fmt.allocPrint(a, "repo rules\n@../outside.md\n@link.md\n@inside.md\n@{s}", .{abs}));
     try w(tmp.dir, "repo/inside.md", "inside import");
-    try tmp.dir.symLink(io, "../outside.md", "repo/link.md", .{});
-    try tmp.dir.symLink(io, "../outside.md", "repo2/AGENTS.md", .{});
+    tmp.dir.symLink(io, "../outside.md", "repo/link.md", .{}) catch |e| return if (@import("builtin").os.tag == .windows and e == error.PermissionDenied) error.SkipZigTest else e; // Windows: symlinks need Developer Mode or admin
+    tmp.dir.symLink(io, "../outside.md", "repo2/AGENTS.md", .{}) catch |e| return if (@import("builtin").os.tag == .windows and e == error.PermissionDenied) error.SkipZigTest else e; // Windows: symlinks need Developer Mode or admin
     try w(tmp.dir, "plain/AGENTS.md", "at the git root");
     try w(tmp.dir, "plain/sub/AGENTS.md", "sub only");
     try w(tmp.dir, "AGENTS.md", "above the git root leak");
@@ -423,7 +423,7 @@ test "audit1-fix: a project import into home is refused (home is the parent of t
     // a home file replaced by a symlink to the key is refused (exact path):
     // the opened file's real path is the key, not ~/.claude/CLAUDE.md.
     try tmp.dir.deleteFile(io, "home/.claude/CLAUDE.md");
-    try tmp.dir.symLink(io, "../repo/.ssh/id_ed25519", "home/.claude/CLAUDE.md", .{});
+    tmp.dir.symLink(io, "../repo/.ssh/id_ed25519", "home/.claude/CLAUDE.md", .{}) catch |e| return if (@import("builtin").os.tag == .windows and e == error.PermissionDenied) error.SkipZigTest else e; // Windows: symlinks need Developer Mode or admin
     // the literal @~/.ssh_key line above: '~' is a relative name under the
     // repo, so it never resolved; the absolute form is exercised below.
     const abs_key = try std.fmt.allocPrint(a, "{s}/home/.ssh_key", .{root});

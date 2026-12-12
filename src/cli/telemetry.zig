@@ -1542,8 +1542,7 @@ const Mock = struct {
     }
     fn stop(m: *Mock) void {
         m.quit.store(true, .release);
-        if (m.sock >= 0) _ = libc.shutdown(m.sock, libc.SHUT.RDWR);
-        if (m.sock >= 0) _ = libc.close(m.sock);
+        if (m.sock >= 0) @import("../sys/pc.zig").closeListener(m.sock, m.port);
         m.sock = -1;
         if (m.thread) |t| t.join();
         m.thread = null;

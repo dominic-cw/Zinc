@@ -36,3 +36,17 @@ pub fn initConsole() void {
     _ = con.enableVt(1);
     _ = con.enableVt(2);
 }
+
+/// Close a 127.0.0.1 listener on `port` that another thread may be blocked in accept() on.
+/// Windows: shutdown() on that socket blocks until the accept returns, so a connection wakes it.
+pub fn closeListener(sock: c.fd_t, port: u16) void {
+    if (windows) {
+        const w = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        if (w >= 0) {
+            const addr: c.sockaddr.in = .{ .family = c.AF.INET, .port = @import("std").mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+            _ = c.connect(w, @ptrCast(&addr), @sizeOf(c.sockaddr.in));
+            _ = c.close(w);
+        }
+    } else _ = c.shutdown(sock, c.SHUT.RDWR);
+    _ = c.close(sock);
+}

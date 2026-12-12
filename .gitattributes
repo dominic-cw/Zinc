@@ -1,0 +1,2 @@
+# LF everywhere, also on Windows checkouts (core.autocrlf): tests compare files byte for byte
+* text=auto eol=lf

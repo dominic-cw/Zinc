@@ -19,8 +19,10 @@ const Status = enum { pass, fail, skip };
 
 var tier: tiers.Tier = .all;
 var require_gpu = false;
-var report: c_int = -1; // O_APPEND: a crashed runner's successor adds to it
+var report: ?Io.File = null; // written at its end: a crashed runner's successor adds to it
 var last_leaks: usize = 0;
+/// The leak checks (env, cwd, umask, rlimit, signals) are POSIX-only; Windows runs without them.
+const posix = builtin.os.tag != .windows;
 
 // set by the tests through testkit.zig (weak imports there)
 var cur_reason: [256]u8 = undefined;
@@ -48,6 +50,28 @@ export fn zinc_test_gpu_allowed() bool {
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
+/// The CRT has no setenv/unsetenv: the tests' `extern "c" fn setenv` link to these
+/// (the CRT's copy, which getenv reads, and the process block, which children inherit).
+const win_env = struct {
+    extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;
+    extern "kernel32" fn SetEnvironmentVariableA(name: [*:0]const u8, value: ?[*:0]const u8) callconv(.winapi) c_int;
+    fn set(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) callconv(.c) c_int {
+        if (overwrite == 0 and std.c.getenv(name) != null) return 0;
+        _ = SetEnvironmentVariableA(name, value);
+        return _putenv_s(name, value);
+    }
+    fn unset(name: [*:0]const u8) callconv(.c) c_int {
+        _ = SetEnvironmentVariableA(name, null);
+        return _putenv_s(name, ""); // an empty value removes it
+    }
+};
+comptime {
+    if (!posix) {
+        @export(&win_env.set, .{ .name = "setenv" });
+        @export(&win_env.unset, .{ .name = "unsetenv" });
+    }
+}
+
 const GlobalFn = fn (i: usize, name_out: *[*:0]const u8, hash_out: *u64) callconv(.c) bool;
 fn globalsFn() ?*const GlobalFn {
     return @extern(?*const GlobalFn, .{ .name = "zinc_test_global", .linkage = .weak });
@@ -61,12 +85,12 @@ const Snap = struct {
     env_n: usize = 0,
     cwd_buf: [4096]u8 = undefined,
     cwd_len: usize = 0,
-    umask_v: std.c.mode_t = 0,
+    umask_v: if (posix) std.c.mode_t else u32 = 0,
     have_umask: bool = false,
     rl_cur: u64 = 0,
     rl_max: u64 = 0,
     have_rl: bool = false,
-    sigs: [4]std.c.Sigaction = undefined,
+    sigs: [4]if (posix) std.c.Sigaction else void = undefined,
     have_sig: [4]bool = .{ false, false, false, false },
     tasks_before: usize = 0,
     leaked: bool = false,
@@ -113,6 +137,7 @@ fn taskCount() usize {
     return n;
 }
 fn snapshot(s: *Snap) void {
+    if (!posix) return;
     envSnapshot(s);
     if (std.c.getcwd(&s.cwd_buf, s.cwd_buf.len)) |p| s.cwd_len = std.mem.span(@as([*:0]u8, @ptrCast(p))).len else s.cwd_len = 0;
     s.umask_v = std.c.umask(0);
@@ -159,6 +184,7 @@ fn restoreEnv(s: *Snap) void {
     }
 }
 fn checkLeaks(s: *Snap, test_name: []const u8) void {
+    if (!posix) return;
     var cur = Snap{};
     envSnapshot(&cur);
     var i: usize = 0;
@@ -249,9 +275,9 @@ pub fn main(init: std.process.Init.Minimal) void {
     tier = std.meta.stringToEnum(tiers.Tier, env("ZINC_TEST_TIER")) orelse .all;
     require_gpu = std.mem.eql(u8, env("ZINC_REQUIRE_GPU"), "1");
     if (std.c.getenv("ZINC_TEST_REPORT")) |p|
-        report = std.c.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+        report = Io.Dir.cwd().createFile(rio, std.mem.span(p), .{ .truncate = false }) catch null;
     var listen = false;
-    var args = init.args.iterate();
+    var args = init.args.iterateAllocator(gpa) catch @panic("oom");
     _ = args.skip();
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--listen=-")) listen = true else if (std.mem.startsWith(u8, a, "--seed="))
@@ -285,6 +311,8 @@ fn runOne(init: std.process.Init.Minimal, idx: u32) Status {
     cur_refused = false;
     var snap = Snap{};
     snapshot(&snap);
+    // ZINC_TEST_VERBOSE=1: each name before it runs, so a hang names its test
+    if (env("ZINC_TEST_VERBOSE").len > 0) std.debug.print("start {s}\n", .{builtin.test_functions[idx].name});
     var g_hashes: [64]u64 = undefined;
     var g_names: [64][*:0]const u8 = undefined;
     var g_n: usize = 0;
@@ -344,18 +372,16 @@ fn runOne(init: std.process.Init.Minimal, idx: u32) Status {
     last_leaks = testing.allocator_instance.deinit();
     if (snap.leaked) status = .fail;
     if (last_leaks != 0 or log_err_count != 0) status = .fail;
-    if (report >= 0) {
+    if (report) |f| {
         var b: [1024]u8 = undefined;
         const line = std.fmt.bufPrint(&b, "{t}\t{d}\t{d}\t{s}\t{s}\n", .{ status, ms, @intFromBool(cur_gpu), t.name, reason }) catch "";
-        _ = std.c.write(report, line.ptr, line.len);
+        f.writePositionalAll(rio, line, f.length(rio) catch 0) catch {};
     }
     return status;
 }
 
 fn now() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    return @intCast(Io.Timestamp.now(rio, .awake).nanoseconds);
 }
 
 fn mainServer(init: std.process.Init.Minimal) !void {
@@ -369,7 +395,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
         switch (hdr.tag) {
             .exit => return std.process.exit(0),
             .query_test_metadata => {
-                if (report >= 0) _ = std.c.ftruncate(report, 0);
+                if (report) |f| f.setLength(rio, 0) catch {};
                 var bytes: std.ArrayList(u8) = .empty;
                 try bytes.append(gpa, 0);
                 const names = try gpa.alloc(u32, sel.len);
@@ -403,12 +429,45 @@ fn mainServer(init: std.process.Init.Minimal) !void {
     }
 }
 
+// terminal-mode debugging aids (docs/TESTING.md): ZINC_TEST_BAIL=1 stops at the first
+// failure, ZINC_TEST_HANG_S=N exits naming a test that runs past N s, ZINC_TEST_FROM=text
+// starts at the first test whose name contains it
+var running = std.atomic.Value(u32).init(std.math.maxInt(u32));
+var running_since = std.atomic.Value(u64).init(0);
+
+fn hangWatch(limit_s: u64) void {
+    while (true) {
+        rio.sleep(.fromSeconds(1), .awake) catch {};
+        const i = running.load(.acquire);
+        if (i == std.math.maxInt(u32)) continue;
+        if (now() -| running_since.load(.acquire) > limit_s * std.time.ns_per_s) {
+            std.debug.print("HANG (> {d} s) {s}\n", .{ limit_s, builtin.test_functions[i].name });
+            std.process.exit(4);
+        }
+    }
+}
+
 fn mainTerminal(init: std.process.Init.Minimal) void {
+    const bail = env("ZINC_TEST_BAIL").len > 0;
+    const from = env("ZINC_TEST_FROM");
+    if (std.fmt.parseUnsigned(u64, env("ZINC_TEST_HANG_S"), 10)) |s| {
+        if (std.Thread.spawn(.{}, hangWatch, .{s})) |t| t.detach() else |_| {}
+    } else |_| {}
+    var started = from.len == 0;
     var fails: usize = 0;
-    for (selected()) |i| if (runOne(init, i) == .fail) {
+    for (selected()) |i| {
+        const name = builtin.test_functions[i].name;
+        if (!started and std.mem.indexOf(u8, name, from) == null) continue;
+        started = true;
+        running_since.store(now(), .release);
+        running.store(i, .release);
+        const st = runOne(init, i);
+        running.store(std.math.maxInt(u32), .release);
+        if (st != .fail) continue;
         fails += 1;
-        std.debug.print("FAIL {s}\n", .{builtin.test_functions[i].name});
-    };
+        std.debug.print("FAIL {s}\n", .{name});
+        if (bail) break;
+    }
     if (fails != 0) std.process.exit(1);
 }
 

@@ -41,22 +41,40 @@ pub fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![
     var reply: std.ArrayList(u8) = .empty;
     errdefer reply.deinit(std.testing.allocator);
     // a socket pair holds 8 KiB on macOS (~200 on Linux): make room, or the write blocks
-    var have: c_int = 0;
-    var sz: std.c.socklen_t = @sizeOf(c_int);
-    _ = std.c.getsockopt(fds[1], std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&have), &sz);
-    const want: c_int = @intCast(@min(in.len + 65536, 8 << 20));
-    if (want > have) for ([2]u32{ std.c.SO.SNDBUF, std.c.SO.RCVBUF }, [2]std.c.fd_t{ fds[1], fds[0] }) |o, fd| {
-        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, o, std.mem.asBytes(&want), @sizeOf(c_int));
-    };
-    const t = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &reply });
-    var off: usize = 0;
-    while (off < in.len) { // the socket buffer holds any fuzz input whole
-        const n = libc.write(fds[1], in[off..].ptr, in.len - off);
-        if (n <= 0) break;
-        off += @intCast(n);
+    // (Windows: the pair is loopback TCP with autotuned buffers)
+    if (@import("builtin").os.tag != .windows) {
+        var have: c_int = 0;
+        var sz: std.c.socklen_t = @sizeOf(c_int);
+        _ = std.c.getsockopt(fds[1], std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&have), &sz);
+        const want: c_int = @intCast(@min(in.len + 65536, 8 << 20));
+        if (want > have) for ([2]u32{ std.c.SO.SNDBUF, std.c.SO.RCVBUF }, [2]std.c.fd_t{ fds[1], fds[0] }) |o, fd| {
+            _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, o, std.mem.asBytes(&want), @sizeOf(c_int));
+        };
     }
-    _ = libc.shutdown(fds[1], libc.SHUT.WR);
+    // Written (and half-closed) before connection() runs, as a client that sent it all; but
+    // from a thread, since the buffer can be short of the input (setsockopt is capped by
+    // net.core.wmem_max): a write still blocked after 2 s lets connection() start reading.
+    // The reader starts after that: on Windows a shutdown() waits out a recv() in progress.
+    const Writer = struct {
+        fn run(fd: libc.fd_t, bytes: []const u8, done: *std.atomic.Value(bool)) void {
+            defer done.store(true, .release);
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const n = libc.write(fd, bytes[off..].ptr, bytes.len - off);
+                if (n <= 0) break;
+                off += @intCast(n);
+            }
+            _ = libc.shutdown(fd, libc.SHUT.WR);
+        }
+    };
+    var written: std.atomic.Value(bool) = .init(false);
+    const w = try std.Thread.spawn(.{}, Writer.run, .{ fds[1], in, &written });
+    const t0 = std.Io.Clock.awake.now(std.testing.io);
+    while (!written.load(.acquire) and t0.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds() < 2000)
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    const t = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &reply });
     http.connection(a, cfg, fds[0]); // closes fds[0]
+    w.join();
     t.join();
     return reply.toOwnedSlice(std.testing.allocator);
 }

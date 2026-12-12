@@ -823,6 +823,8 @@ test "the default UI directory follows the data directory" {
     defer arena.deinit();
     const a = arena.allocator();
     const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    // Windows: always %LOCALAPPDATA%/zinc (config.dataDirName), no dot and no legacy .q4z
+    if (@import("builtin").os.tag == .windows) return std.testing.expect(std.mem.endsWith(u8, try defaultUiDir(io, a, home), "/zinc/ui"));
     try std.testing.expect(std.mem.endsWith(u8, try defaultUiDir(io, a, home), "/.zinc/ui"));
     try tmp.dir.createDirPath(io, ".q4z");
     try std.testing.expect(std.mem.endsWith(u8, try defaultUiDir(io, a, home), "/.q4z/ui"));

@@ -1,11 +1,12 @@
 //! A loopback HTTP server for pull tests: files under a directory, HTTP Range, and faults
 //! (a body cut short, a flipped byte). No internet needed.
 const std = @import("std");
+const win = @import("builtin").os.tag == .windows;
 
 pub const Server = struct {
     root: []const u8,
     gpa: std.mem.Allocator,
-    sock: std.c.fd_t = -1,
+    sock: if (win) c_int else std.c.fd_t = -1,
     port: u16 = 0,
     thread: ?std.Thread = null,
     quit: std.atomic.Value(bool) = .init(false),
@@ -32,6 +33,7 @@ pub const Server = struct {
     accepted: std.atomic.Value(u32) = .init(0),
 
     pub fn start(s: *Server) !void {
+        if (win) return error.SkipZigTest; // POSIX sockets
         s.sock = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
         var addr: std.c.sockaddr.in = .{ .family = std.c.AF.INET, .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
         if (std.c.bind(s.sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) < 0) return error.BindFailed;
@@ -43,6 +45,7 @@ pub const Server = struct {
     }
 
     pub fn stop(s: *Server) void {
+        if (win) return;
         s.quit.store(true, .release);
         _ = std.c.shutdown(s.sock, std.c.SHUT.RDWR);
         _ = std.c.close(s.sock);

@@ -327,6 +327,7 @@ test "a lone Esc stops a reply; arrows and bracketed paste are queued, never sto
 }
 
 test "approval line: bytes are echoed, Esc/Ctrl+C cancel to deny" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no AF_UNIX socketpair
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     defer _ = std.c.close(fds[0]);

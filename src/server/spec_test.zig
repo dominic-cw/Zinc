@@ -163,6 +163,7 @@ test "request checks: previous_response_id, parameters on every API, and a requi
 }
 
 test "a failure after the SSE headers is an SSE error, not a second status line" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no AF_UNIX socketpair
     var fds: [2]std.c.fd_t = undefined;
     try testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
     defer _ = std.c.close(fds[1]);
