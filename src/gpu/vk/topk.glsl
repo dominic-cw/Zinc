@@ -53,14 +53,30 @@ void topk(uint64_t scores, uint n, uint64_t sel, uint kb) {
             if ((k & mask) == pre) atomicAdd(hist[(k >> sh) & 255], 1u);
         }
         barrier();
-        if (tid == 0) {
-            uint cum = 0, d = 255;
-            for (; d > 0; d--) {
-                if (cum + hist[d] >= need) break;
-                cum += hist[d];
+        // the bucket where the count from the top reaches need: lane l sums buckets
+        // 255 - 8l .. 248 - 8l, a scan finds the lane, which walks its eight (the bucket and
+        // count of the serial walk down from 255)
+        if (tid < 32) {
+            uint top = 255 - 8 * tid, loc = 0;
+            for (uint j = 0; j < 8; j++) loc += hist[top - j];
+            uint x = loc;
+            for (uint o = 1; o < 32; o <<= 1) {
+                uint t = subgroupShuffleUp(x, o);
+                if (tid >= o) x += t;
             }
-            s_need = need - cum;
-            s_pre = pre | (d << sh);
+            uint before = x - loc;
+            if (before < need && need <= before + loc) {
+                uint cum = before, d = top - 7;
+                for (uint j = 0; j < 8; j++) {
+                    if (cum + hist[top - j] >= need) {
+                        d = top - j;
+                        break;
+                    }
+                    cum += hist[top - j];
+                }
+                s_need = need - cum;
+                s_pre = pre | (d << sh);
+            }
         }
         barrier();
         need = s_need;
