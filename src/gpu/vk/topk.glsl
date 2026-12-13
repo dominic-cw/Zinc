@@ -36,6 +36,32 @@ uint scan(bool flag, out uint total) {
     return r;
 }
 
+// exclusive sum of c over the workgroup before this thread; total: the whole sum
+uint scanc(uint c, out uint total) {
+    uint ln = TID.x & 31, w = TID.x >> 5;
+    uint x = c;
+    for (uint o = 1; o < 32; o <<= 1) {
+        uint t = subgroupShuffleUp(x, o);
+        if (ln >= o) x += t;
+    }
+    if (ln == 31) ws[w] = x;
+    barrier();
+    if (w == 0) {
+        uint v = ln < (BDIM.x >> 5) ? ws[ln] : 0, y = v;
+        for (uint o = 1; o < 32; o <<= 1) {
+            uint t = subgroupShuffleUp(y, o);
+            if (ln >= o) y += t;
+        }
+        ws[ln] = y - v;
+        if (ln == 31) ws[32] = y;
+    }
+    barrier();
+    uint r = ws[w] + x - c;
+    total = ws[32];
+    barrier();
+    return r;
+}
+
 void topk(uint64_t scores, uint n, uint64_t sel, uint kb) {
     uint tid = TID.x;
     F32 sc = F32(scores);
@@ -84,14 +110,26 @@ void topk(uint64_t scores, uint n, uint64_t sel, uint kb) {
         mask |= 255u << sh;
         barrier();
     }
+    // in index order, four consecutive scores a thread a round (the same picks and order)
     uint outn = 0, eq_seen = 0;
-    for (uint base = 0; base < n; base += BDIM.x) {
-        uint i = base + tid, k = i < n ? ad_ord(sc.v[i]) : 0, eq_tot, tk_tot;
-        bool gt = i < n && k > pre, eq = i < n && k == pre;
-        uint er = scan(eq, eq_tot);
-        bool take = gt || (eq && eq_seen + er < need);
-        uint tr = scan(take, tk_tot);
-        if (take) so.v[outn + tr] = i;
+    for (uint base = 0; base < n; base += 4 * BDIM.x) {
+        uint i0 = base + 4 * tid, ne = 0, nt = 0, eq_tot, tk_tot;
+        bool gt[4], eq[4], take[4];
+        for (uint j = 0; j < 4; j++) {
+            uint i = i0 + j, k = i < n ? ad_ord(sc.v[i]) : 0;
+            gt[j] = i < n && k > pre;
+            eq[j] = i < n && k == pre;
+            ne += eq[j] ? 1u : 0u;
+        }
+        uint er = scanc(ne, eq_tot);
+        for (uint j = 0; j < 4; j++) {
+            take[j] = gt[j] || (eq[j] && eq_seen + er < need);
+            if (eq[j]) er++;
+            nt += take[j] ? 1u : 0u;
+        }
+        uint tr = scanc(nt, tk_tot);
+        for (uint j = 0; j < 4; j++)
+            if (take[j]) so.v[outn + tr++] = i0 + j;
         outn += tk_tot;
         eq_seen += eq_tot;
     }
