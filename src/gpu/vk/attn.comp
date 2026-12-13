@@ -226,9 +226,13 @@ void main() {
 #ifdef K_k_attn_score8
         uint64_t r = p.groups + uint64_t(g0 + gl) * (D + 4);
         float sc8 = get32(r + D);
-        for (uint i = 0; i < D; i++) {
-            precise float v = ad_e4m3f(uint(U8(r).v[i])) * sc8;
-            d = d + sh[h * D + i] * v;
+        // four codes a 32-bit load (rows are D + 4 bytes, D % 4 == 0), summed in order as before
+        for (uint w = 0; w < D / 4; w++) {
+            uint u = U32(r + 4 * w).v[0];
+            for (uint b = 0; b < 4; b++) {
+                precise float v = ad_e4m3f((u >> (8 * b)) & 255u) * sc8;
+                d = d + sh[h * D + 4 * w + b] * v;
+            }
         }
 #else
         uint r = (g0 + gl) * D;
