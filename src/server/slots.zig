@@ -285,6 +285,18 @@ pub const Slots = struct {
         st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .used_ns = nowNs(), .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
     }
 
+    /// Evict every idle conversation but `keep` (each saved first, so its next turn reads it
+    /// back): a request refused for RAM gets what the idle ones held. Returns how many went.
+    pub fn evictIdle(self: *Slots, keep: usize) usize {
+        var n: usize = 0;
+        for (self.sessions, 0..) |s, i| {
+            if (s == null or i == keep or self.busy[i]) continue;
+            self.evict(i);
+            n += 1;
+        }
+        return n;
+    }
+
     fn evict(self: *Slots, i: usize) void {
         self.sessions[i].?.saveConv();
         self.sessions[i].?.deinit();
@@ -500,8 +512,12 @@ pub fn knownRam(io: std.Io) ?u64 {
     return if (r == std.math.maxInt(usize)) null else r;
 }
 
-/// MemAvailable from /proc/meminfo in bytes (unknown: the most there could be).
+/// MemAvailable from /proc/meminfo in bytes (unknown: the most there could be); on
+/// Windows and macOS the OS's own count (os.macMem), as kv_room reads it: without it the
+/// budget was "unknown", sessions and the prefix cache were never trimmed for RAM, and
+/// kv_room refused the live conversation for the RAM they held.
 pub fn availableRam(io: std.Io) usize {
+    if (@import("../sys/os.zig").macMem()) |m| return @intCast(m.avail -| @import("../engine/warm.zig").pendingBytes());
     var buf: [4096]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return std.math.maxInt(usize);
     var lines = std.mem.splitScalar(u8, raw, '\n');

@@ -1269,6 +1269,70 @@ test "scheduler: a side request does not evict a long conversation under a tight
     try testing.expect(a_live);
 }
 
+/// Free RAM on a fake machine of `machine_ram` bytes: what the slots and the shared
+/// prefixes hold is in use (as the OS counts it), nothing else is.
+var machine_ram: u64 = 0;
+var machine_slots: ?*Slots = null;
+var machine_sched: ?*Scheduler = null;
+fn machineAvail() ?u64 {
+    const used = (if (machine_slots) |sl| sl.usedBytes() else 0) + (if (machine_sched) |s| s.cache.held else 0);
+    return machine_ram -| used;
+}
+
+fn ampleRam() ?u64 {
+    return std.math.maxInt(u64) - 1;
+}
+
+test "scheduler: a conversation refused for RAM gets what idle conversations held" {
+    const gpa = testing.allocator;
+    const kv_room = engine.kv_room;
+    const saved = .{ kv_room.avail, kv_room.margin, kv_room.nvfp4_after };
+    defer kv_room.avail, kv_room.margin, kv_room.nvfp4_after = saved;
+    defer machine_slots, machine_sched = .{ null, null };
+    kv_room.margin = 0;
+    kv_room.nvfp4_after = std.math.maxInt(usize); // BF16 or refuse: no 4-bit rescue
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const n_long = 512;
+    var long_a: [n_long]u32 = undefined;
+    var long_b: [n_long]u32 = undefined;
+    for (&long_a, &long_b, 0..) |*a, *b, i| {
+        a.* = @intCast((i * 37 + 5) % 250);
+        b.* = @intCast((i * 53 + 11) % 250);
+    }
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .prefix_every = 0 });
+    defer s.destroy();
+    try s.start();
+    kv_room.avail = ampleRam;
+    var a = [_]Client{.{ .prompt = &long_a, .max = 6 }};
+    defer a[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &a);
+    try testing.expectEqual(@as(?anyerror, null), a[0].err);
+    // A stays idle in its slot. The machine has room for B's KV only once A's is gone.
+    const sl_mod = @import("slots.zig");
+    const per = sl_mod.perConversation(&rig.model, 1) - sl_mod.perConversation(&rig.model, 0);
+    const held_a = slots.usedBytes() + s.cache.held;
+    try testing.expect(held_a > 400 * per);
+    machine_ram = held_a + 300 * per;
+    machine_slots = &slots;
+    machine_sched = s;
+    kv_room.avail = machineAvail;
+    var b = [_]Client{.{ .prompt = &long_b, .max = 6 }};
+    defer b[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &b);
+    try testing.expectEqual(@as(?anyerror, null), b[0].err);
+    try testing.expect(b[0].got.items.len > 0);
+    try testing.expect(slots.evictions >= 1); // A went (saved first when a store is set)
+    // the reply is the one B gets alone
+    kv_room.avail = ampleRam;
+    const want = try alone(gpa, &rig, &b[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, b[0].got.items);
+}
+
 test "scheduler: a stop ends decoding and prefilling streams at the next tick, refuses new ones" {
     const shutdown = @import("../sys/shutdown.zig");
     const gpa = testing.allocator;

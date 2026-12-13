@@ -31,6 +31,7 @@ const k = struct {
     extern "kernel32" fn VirtualFree(p: *anyopaque, n: usize, ty: u32) callconv(.winapi) c_int;
     extern "kernel32" fn VirtualQuery(p: ?*const anyopaque, out: *MBI, n: usize) callconv(.winapi) usize;
     extern "kernel32" fn VirtualLock(p: *anyopaque, n: usize) callconv(.winapi) c_int;
+    extern "kernel32" fn VirtualUnlock(p: *anyopaque, n: usize) callconv(.winapi) c_int;
     extern "kernel32" fn CreateFileMappingW(h: *anyopaque, sa: ?*anyopaque, prot: u32, hi: u32, lo: u32, name: ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn MapViewOfFile(m: *anyopaque, access: u32, hi: u32, lo: u32, n: usize) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn UnmapViewOfFile(p: *const anyopaque) callconv(.winapi) c_int;
@@ -82,7 +83,47 @@ pub fn view(h: *anyopaque, len: usize, off: u64, write: bool, cow: bool) ?[]alig
     defer _ = k.CloseHandle(m);
     const acc: u32 = if (write) FILE_MAP_WRITE | FILE_MAP_READ else if (cow) FILE_MAP_COPY else FILE_MAP_READ;
     const p = k.MapViewOfFile(m, acc, @truncate(off >> 32), @truncate(off), len) orelse return null;
-    return @as([*]align(page) u8, @ptrCast(@alignCast(p)))[0..len];
+    const v = @as([*]align(page) u8, @ptrCast(@alignCast(p)))[0..len];
+    if (!write and !cow) note(v.ptr, len);
+    return v;
+}
+
+/// Read-only file views (weights, the PLE table): their pages can always be read back
+/// from the file, so trimViews may drop them from the working set.
+var ro_views: [1024]?[]const u8 = @splat(null);
+var ro_lock: std.atomic.Mutex = .unlocked;
+
+fn note(p: [*]const u8, len: usize) void {
+    while (!ro_lock.tryLock()) std.atomic.spinLoopHint();
+    defer ro_lock.unlock();
+    for (&ro_views) |*s| if (s.* == null) {
+        s.* = p[0..len];
+        return;
+    };
+}
+
+fn forget(p: *const anyopaque) void {
+    while (!ro_lock.tryLock()) std.atomic.spinLoopHint();
+    defer ro_lock.unlock();
+    for (&ro_views) |*s| if (s.*) |v| if (@as(*const anyopaque, v.ptr) == p) {
+        s.* = null;
+    };
+}
+
+/// Drop the read-only file views' pages from this process's working set (VirtualUnlock on
+/// unlocked pages does that): weights already copied to VRAM stay resident in a mapped
+/// file's pages on Windows and do not count as available memory; on the standby list they
+/// do, and a later read takes them back from the file cache. Private memory (the KV) is
+/// left alone, unlike trimWorkingSet. Returns the views trimmed.
+pub fn trimViews() usize {
+    while (!ro_lock.tryLock()) std.atomic.spinLoopHint();
+    defer ro_lock.unlock();
+    var n: usize = 0;
+    for (ro_views) |s| if (s) |v| {
+        _ = k.VirtualUnlock(@constCast(v.ptr), v.len); // ERROR_NOT_LOCKED is the expected result
+        n += 1;
+    };
+    return n;
 }
 
 /// munmap: a whole view, a whole allocation, or (a head or tail trim) decommitted pages.
@@ -90,7 +131,10 @@ pub fn unmap(m: []align(page) const u8) void {
     var q: MBI = undefined;
     if (k.VirtualQuery(m.ptr, &q, @sizeOf(MBI)) == 0) return;
     if (q.Type == MEM_MAPPED) {
-        if (q.AllocationBase == @as(*const anyopaque, m.ptr)) _ = k.UnmapViewOfFile(m.ptr);
+        if (q.AllocationBase == @as(*const anyopaque, m.ptr)) {
+            forget(m.ptr);
+            _ = k.UnmapViewOfFile(m.ptr);
+        }
         return;
     }
     var e: MBI = undefined;

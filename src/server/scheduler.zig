@@ -330,6 +330,30 @@ pub const Scheduler = struct {
         return false;
     }
 
+    /// Windows: drop the read-only file views (weights already in VRAM, the PLE table) from
+    /// the working set, so free RAM counts them; false elsewhere (nothing to take back).
+    fn trimMapped() bool {
+        if (@import("builtin").os.tag != .windows) return false;
+        return @import("../sys/win_mem.zig").trimViews() > 0;
+    }
+
+    /// A request on `slot` refused for RAM: free what idle work holds before refusing it —
+    /// drafts end, the shared prefixes spill to disk (the pinned one stays), idle
+    /// conversations are saved and evicted. Free RAM counts all of it as used, so without
+    /// this a long conversation was refused while its own server's caches held the room.
+    /// True when anything was freed (the caller checks again).
+    fn reclaim(s: *Scheduler, slot: usize) bool {
+        var specs: usize = 0;
+        for (s.active.items) |x| specs += @intFromBool(x.spec);
+        s.cancelSpecs();
+        const held = s.cache.held;
+        const b = s.cache.budget;
+        s.cache.shrinkTo(0);
+        s.cache.budget = b;
+        const evicted = s.slots.evictIdle(slot);
+        return specs > 0 or evicted > 0 or s.cache.held < held;
+    }
+
     /// End every draft now (its state stays consistent, what it prefilled kept).
     fn cancelSpecs(s: *Scheduler) void {
         var i: usize = 0;
@@ -426,7 +450,15 @@ pub const Scheduler = struct {
             if (dec != .keep and !ss.startNvfp4()) return error.NoRoom;
             t.preempt = &s.preempt;
             if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
-        } else grant = try ss.room(t.prompt.len, t.max_tokens);
+        } else grant = ss.room(t.prompt.len, t.max_tokens) catch |e| blk: {
+            if (e != error.ContextTooLargeForMemory) return e;
+            // first what the OS can take back without losing anything: mapped weights
+            if (trimMapped()) {
+                if (ss.room(t.prompt.len, t.max_tokens)) |g| break :blk g else |e2| if (e2 != error.ContextTooLargeForMemory) return e2;
+            }
+            if (!s.reclaim(slot)) return e;
+            break :blk try ss.room(t.prompt.len, t.max_tokens); // with what the idle ones held
+        };
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);
