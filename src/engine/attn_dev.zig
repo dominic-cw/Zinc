@@ -4,7 +4,7 @@
 //! before the step's last download and land in the host pages after it. The device mirror
 //! is rebuilt from the host when it may be stale (push, another state, a rewind, growth).
 //! NVFP4 host KV is mirrored as its codes (prep encodes, attend decodes in registers);
-//! ZINC_IDX_FP8=1 keeps the mirror's index keys in FP8 (the host's stay f32). What does
+//! FP8 index keys in the mirror by default on Vulkan (ZINC_IDX_FP8=0: f32; the host's stay f32). What does
 //! not fit in VRAM: index keys alone for every layer first (the GPU picks the groups, the
 //! CPU attends; FP8 keys if f32 do not fit), whole layers in what is left (attn_fit.zig).
 const std = @import("std");
@@ -186,7 +186,8 @@ pub var long_from: usize = @import("placement.zig").working;
 pub var long_keys: usize = 0;
 /// VRAM the mirror leaves free (scratch allocated later).
 pub var vram_keep: usize = 256 << 20;
-/// FP8 index keys in the mirror (ZINC_IDX_FP8=1 at init).
+/// FP8 index keys in the mirror (ZINC_IDX_FP8=1 or 0 at init overrides; plan.startup sets it
+/// on Vulkan: at 118K the f32 scan was 3 ms of a 17 ms token, FP8 0.7 ms, same KL).
 pub var idx_fp8 = false;
 /// Keys-only layers when whole ones do not fit (ZINC_IDX_KEYS=0 at use: off, those on the CPU).
 pub var keys_mode = true;
@@ -254,7 +255,7 @@ pub const AttnDev = struct {
         errdefer gpa.destroy(a);
         const vis = m.kb * m.gsz + m.gsz; // most tokens a query sees
         const splits = @min(32, (vis + 63) / 64);
-        const f8 = (idx_fp8 or libc.getenv("ZINC_IDX_FP8") != null) and m.D % 4 == 0;
+        const f8 = (if (libc.getenv("ZINC_IDX_FP8")) |v| v[0] != '0' else idx_fp8) and m.D % 4 == 0;
         a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined, .combine_q = undefined, .f8 = f8, .f8_cfg = f8 };
         errdefer a.free();
         a.layers = try gpa.alloc(?Layer, n_layers);

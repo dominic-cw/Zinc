@@ -70,6 +70,8 @@ pub fn startup(model: *const engine.Model, free_vram: ?u64, out: *std.Io.Writer)
         const lk = std.c.getenv("ZINC_LONG_KEYS");
         attn_dev.long_on = lk != null and !std.mem.eql(u8, std.mem.span(lk.?), "0");
         attn_dev.long_keys = @intCast(placement.keysGrant(sizesOf(model, placement.experts_file), p.ctx));
+        // FP8 index keys by default on Vulkan (decode's indexer scan; ZINC_IDX_FP8=0: f32)
+        attn_dev.idx_fp8 = @import("../gpu/hal.zig").vulkan();
         @import("../engine/pf_attn.zig").PfAttn.gather_vram = if (p.gather_bytes > 0) p.gather_bytes else null;
     }
     try placement.format(p, out);
