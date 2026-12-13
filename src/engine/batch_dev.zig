@@ -386,6 +386,16 @@ pub const BatchDev = struct {
         return a;
     }
 
+    /// Whether st's next `len` rows can attend on its mirror in a batch round (as
+    /// batch_round.run decides; builds it when stale). ZINC_KV_VRAM_ONLY's gate: the
+    /// stream that cannot ends alone instead of failing the whole round.
+    pub fn vramReady(b: *BatchDev, m: *const Model, st: *const State, len: usize) bool {
+        const s = b.find(st) orelse return true; // not batched: its own step checks
+        const a = b.mirror(m, s) orelse return !devstep.gpu_attn;
+        if (!a.stale and a.pos != st.pos) a.sync(st) catch return false;
+        return a.readyFor(st, len) and (len == 1 or a.full());
+    }
+
     /// One step of st alone: Dev.step (graphs, its mirror) on Dev's buffers.
     pub fn single(b: *BatchDev, m: *const Model, st: *State, token: u32, want_streams: bool) ![]const f32 {
         const s = try b.makeResident(st);

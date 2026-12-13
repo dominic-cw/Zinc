@@ -69,6 +69,8 @@ pub fn run(b: *BatchDev, m: *const Model, items: []const Item, logits: []f32, st
         if (!a.stale and a.pos != it.st.pos) try a.sync(it.st);
         if (a.readyFor(it.st, s.len) and (s.len == 1 or a.full())) s.ga = a;
     }
+    // ZINC_KV_VRAM_ONLY: never the CPU core (decode.onDevice drops such streams first)
+    for (ss) |s| try @import("attn_dev.zig").require(s.ga, devstep.gpu_attn);
     errdefer for (ss) |s| if (s.ga) |a| {
         a.stale = true;
     };

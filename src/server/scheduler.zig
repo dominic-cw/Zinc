@@ -21,6 +21,7 @@ const Drafts = @import("drafts.zig").Drafts;
 const Ticket = lane.Ticket;
 const Session = engine.Session;
 const shutdown = @import("../sys/shutdown.zig");
+const attn_dev = @import("../engine/attn_dev.zig");
 
 pub const Options = struct {
     chunk: usize = 256, // prefill tokens a tick
@@ -330,6 +331,30 @@ pub const Scheduler = struct {
         return false;
     }
 
+    /// ZINC_KV_VRAM_ONLY: the reply tokens granted once ss's attention mirror, every layer
+    /// whole, holds the prompt and the reply in VRAM: `grant` as asked; cut (finish
+    /// "length") to what fits once the expert cache gave back what it could, while a
+    /// short reply (kv_room.replyFloor) still fits; else error.ContextTooLargeForVram,
+    /// attn_dev.last_vram_fit the tokens that fit. Never the CPU attention core instead.
+    fn vramRoom(s: *Scheduler, ss: *Session, prompt_len: usize, grant: usize) !usize {
+        const b = if (s.bd) |*x| x else return grant; // no device trunk: nothing to mirror
+        var layers: usize = 0;
+        for (s.model.layers) |l| layers += @intFromBool(l.kind == .indexed_attention);
+        const nv4 = ss.st.kv_codec == .nvfp4;
+        const held = if (b.find(&ss.st)) |sl| (if (sl.ad) |a| a.bytes() else 0) else 0;
+        const total = prompt_len +| grant;
+        var short = attn_dev.vramShort(&s.model.cfg, layers, nv4, total, b.d.gpu.freeVram(), held);
+        if (short > 0) if (@import("../gpu/hal.zig").oom_hook) |h| {
+            _ = h(short); // the expert cache and idle mirrors give VRAM back
+            short = attn_dev.vramShort(&s.model.cfg, layers, nv4, total, b.d.gpu.freeVram(), held);
+        };
+        if (short == 0) return grant;
+        const fit = attn_dev.last_vram_fit orelse 0;
+        const floor = @min(grant, engine.kv_room.replyFloor());
+        if (fit >= prompt_len +| floor and grant > 0) return fit - prompt_len;
+        return error.ContextTooLargeForVram;
+    }
+
     /// Windows: drop the read-only file views (weights already in VRAM, the PLE table) from
     /// the working set, so free RAM counts them; false elsewhere (nothing to take back).
     fn trimMapped() bool {
@@ -459,6 +484,7 @@ pub const Scheduler = struct {
             if (!s.reclaim(slot)) return e;
             break :blk try ss.room(t.prompt.len, t.max_tokens); // with what the idle ones held
         };
+        if (attn_dev.vram_only) grant = s.vramRoom(ss, t.prompt.len, if (t.spec) 0 else grant) catch |e| return if (t.spec) error.NoRoom else e;
         const opts = s.drafts.options(slot, ss);
         const stream_fed = if (opts) |o| o.drafter.accept != null else false;
         t.rd = try decode.Round.init(s.gpa, s.model, opts, stream_fed);

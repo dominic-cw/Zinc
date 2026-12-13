@@ -536,6 +536,7 @@ pub fn failMode(fd: libc.fd_t, headers_sent: bool, e: anyerror, mode: @import("t
             var buf: [512]u8 = undefined;
             break :blk fe.kvRefusedText(http.frontFit(), mode, &buf);
         },
+        error.ContextTooLargeForVram, error.AttentionNotInVram => fe.vramRefusedText(e, mode),
         error.ContextTooLong => fe.tooLongText(mode),
         error.ShuttingDown => "the server is shutting down (Ctrl+C): retry in a moment, or start it again with `zn serve`",
         else => "chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix",
