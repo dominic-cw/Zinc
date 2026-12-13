@@ -62,6 +62,13 @@ fn plan(d: *Dev, c: *const Config, st: *const State, mo: anytype, li: usize) Pla
     return if (x.quota > 0) .cached else .cpu;
 }
 
+/// Whether end runs layer li's n rows' routed experts at once on the GPU (runRoutedRows).
+pub fn rowsAtOnce(d: *Dev, c: *const Config, st: *const State, mo: anytype, li: usize, n: usize) bool {
+    if (plan(d, c, st, mo, li) != .routed or !xcache.rowsBatched()) return false;
+    const x = d.xc orelse return false;
+    return n > 1 and x.rowsReady() and c.top_k <= xcache.max_hits;
+}
+
 /// Before the GPU's work: the router logits and x down (one wait), unless layer li routes
 /// on the GPU. Then the caller queues the shared expert (batch_round.sharedBeside), and end
 /// runs the routed ones.

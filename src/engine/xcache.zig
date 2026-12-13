@@ -56,6 +56,30 @@ pub fn envOpts() xslots.Opts {
     return o;
 }
 
+/// A chain of launches to run beside runRoutedRows' (Vulkan overlap): step i goes in right
+/// after its launch i, without a barrier, so it may run alongside it. Step i may read only
+/// what steps < i wrote, and nothing routed launch i touches. The caller runs what is left
+/// (finish) after the routed experts.
+pub const Side = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, i: usize) anyerror!void,
+    n: usize,
+    done: usize = 0,
+
+    fn after(sd: *Side, gpu: *Gpu) !void {
+        if (sd.done >= sd.n) return;
+        gpu.noBarrier();
+        try sd.f(sd.ctx, sd.done);
+        sd.done += 1;
+    }
+
+    /// The steps not yet run, in order (each after a barrier).
+    pub fn finish(sd: *Side) !void {
+        while (sd.done < sd.n) : (sd.done += 1) try sd.f(sd.ctx, sd.done);
+    }
+};
+pub var side: ?*Side = null; // set around one runRoutedRows by its caller
+
 pub const XCache = struct {
     gpa: std.mem.Allocator,
     gpu: *Gpu,
@@ -545,6 +569,7 @@ pub const XCache = struct {
             var seed = sd[0];
             var p0 = [_]?*anyopaque{ &px, &q, &s_, &hn, &seed };
             try x.gpu.launch(x.kr[1], .{ @intCast(n), 1, 1 }, .{ 1024, 1, 1 }, 0, &p0);
+            if (side) |sc| try sc.after(x.gpu);
             pxq = x.rxq;
             pxs = x.rxs;
         }
@@ -565,6 +590,7 @@ pub const XCache = struct {
         var xrow: u64 = H;
         var p1 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff, &soff, &pxq, &pxs, &xstride, &gu, &nrow, &cols, &zp, &L1, &f1, &rk, &xrow };
         try x.gpu.launch(x.kr[0], .{ blocks(2 * I), hits, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        if (side) |sc| try sc.after(x.gpu);
         var all = x.rall;
         var aq = x.raq;
         var as = x.ras;
@@ -573,9 +599,11 @@ pub const XCache = struct {
             var seed = sd[1];
             var p2 = [_]?*anyopaque{ &gu, &all, &aq, &as, &Iu, &seed };
             try x.gpu.launch(x.kr[3], .{ hits, 1, 1 }, .{ @intCast(@min(1024, I / 2)), 1, 1 }, 0, &p2);
+            if (side) |sc| try sc.after(x.gpu);
         } else {
             var p2 = [_]?*anyopaque{ &gu, &all, &aq, &as, &Iu };
             try x.gpu.launch(x.k[1], .{ @intCast((I / 64 + 7) / 8), hits, 1 }, .{ 256, 1, 1 }, 0, &p2);
+            if (side) |sc| try sc.after(x.gpu);
         }
         var moff2: u64 = x.off[2];
         var soff2: u64 = x.off[3];
@@ -589,11 +617,13 @@ pub const XCache = struct {
         var xrow2: u64 = 0;
         var p3 = [_]?*anyopaque{ &pool, &sl, &cnt, &sb, &moff2, &soff2, &aq, &as, &xstride2, &yk, &rows2, &cols2, &zp2, &L2, &f2, &rk, &xrow2 };
         try x.gpu.launch(x.kr[0], .{ blocks(H), hits, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        if (side) |sc| try sc.after(x.gpu);
         var pw = x.wts;
         var py = y;
         var Hu: u32 = @intCast(H);
         var p4 = [_]?*anyopaque{ &yk, &pw, &py, &Hu, &rk };
         try x.gpu.launch(x.kr[2], .{ @intCast((H + 255) / 256), @intCast(n), 1 }, .{ 256, 1, 1 }, 0, &p4);
+        if (side) |sc| try sc.after(x.gpu);
     }
 
     /// moe.route on the GPU: the choice into table, the weights into wts.

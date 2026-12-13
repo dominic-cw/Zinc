@@ -350,13 +350,23 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     var xs = ch.xs[p.r0 * H ..][0 .. n * H];
     const ys = ch.ys[p.r0 * H ..][0 .. n * H];
     if (l.groute) { // nothing comes back
-        if (host == null and !devstep.serial_shared) try shared(d, &bf, c, mo, n, true);
+        const bp = mo.bp.?;
+        // every row at once: the shared expert beside the routed experts' launches (overlap)
+        const at_once = xcache.rowsBatched() and n > 1 and xc.?.rowsReady() and k <= xcache.max_hits and bp.rot != null and batchRowsOn();
+        if (host == null and !devstep.serial_shared and !at_once) try shared(d, &bf, c, mo, n, true);
         if (xcache.rowsBatched()) {
             try xc.?.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
             // every row at once (as round_x: rotated experts quantize their x themselves)
-            const bp = mo.bp.?;
-            if (n > 1 and xc.?.rowsReady() and k <= xcache.max_hits and bp.rot != null and batchRowsOn()) {
+            if (at_once) {
+                const lap = host == null and !devstep.serial_shared;
+                const SS = SharedSide(@TypeOf(c), @TypeOf(mo));
+                var ss: SS = .{ .d = d, .bf = &bf, .c = c, .mo = mo, .n = n, .scale = true };
+                var sd: xcache.Side = .{ .ctx = &ss, .f = SS.step, .n = 3 };
+                if (lap) xcache.side = &sd;
+                defer xcache.side = null;
                 try xc.?.runRoutedRows(li, n, k, bf.x, 0, 0, .{ bp.rot.?.gu_seed, bp.rot.?.dn_seed }, bf.y);
+                xcache.side = null;
+                if (lap) try sd.finish();
                 return;
             }
             for (0..n) |r| {
@@ -414,10 +424,19 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
 /// The gated shared expert's parts for n rows (add_sig adds them); scale: its gate's input
 /// too (not when it ran with the router, as they went up together).
 pub fn shared(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize, scale: bool) !void {
+    for (0..3) |i| try sharedStep(d, bf, c, mo, n, scale, i);
+}
+
+/// shared in three steps: 0 gate | up (| scale), 1 silu (and down's int8 x), 2 down.
+pub fn sharedStep(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize, scale: bool, i: usize) !void {
     const gpu = d.gpu;
-    if (scale) {
-        try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up, mo.sh_scale }, n, bf.x, &.{ bf.sg, bf.su, bf.scale });
-    } else try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up }, n, bf.x, &.{ bf.sg, bf.su });
+    if (i == 0) {
+        if (scale) {
+            try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up, mo.sh_scale }, n, bf.x, &.{ bf.sg, bf.su, bf.scale });
+        } else try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up }, n, bf.x, &.{ bf.sg, bf.su });
+        return;
+    }
+    if (i == 2) return gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
     var sg = bf.sg;
     var su = bf.su;
     var S: u32 = @intCast(c.shared_inter * n);
@@ -430,7 +449,25 @@ pub fn shared(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: 
         var ps = [_]?*anyopaque{ &sg, &su, &S };
         try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
     }
-    try gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
+}
+
+/// The shared expert as an xcache.Side beside runRoutedRows: step 0 (gate | up) beside its
+/// first launch, silu beside the second, down beside the third (they read only bf.x and
+/// their own buffers).
+pub fn SharedSide(comptime C: type, comptime Mo: type) type {
+    return struct {
+        d: *Dev,
+        bf: *const prefill_dev.Bufs,
+        c: C,
+        mo: Mo,
+        n: usize,
+        scale: bool,
+        const Self = @This();
+        pub fn step(ctx: *anyopaque, i: usize) anyerror!void {
+            const s: *Self = @ptrCast(@alignCast(ctx));
+            try sharedStep(s.d, s.bf, s.c, s.mo, s.n, s.scale, i);
+        }
+    };
 }
 
 /// Once the CPU has the router logits and x: the shared expert sent now, so it runs

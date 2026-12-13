@@ -6,6 +6,7 @@ const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
+const xcache = @import("xcache.zig");
 const devstep = @import("devstep.zig");
 const Dev = devstep.Dev;
 const prefill = @import("prefill.zig");
@@ -190,10 +191,24 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
         const mo = &layer.moe;
         try gpu.mmDevEach(&.{ mo.router, mo.sh_scale }, n, b.x, &.{ b.logits, b.scale }); // (uploaded together)
         if (devstep.serial_shared) try batch_round.shared(d, b, c, mo, n, false);
-        try round_x.begin(d, c, st, mo, li, n, ch); // the wait, then x (idle stream)
-        try batch_round.sharedBeside(d, b, c, mo, n, false); // runs while the CPU runs the routed ones
+        // GPU-routed rows: the shared expert beside the routed experts' launches (overlap)
+        const lap = !devstep.serial_shared and round_x.rowsAtOnce(d, c, st, mo, li, n);
+        const SS = batch_round.SharedSide(@TypeOf(c), @TypeOf(mo));
+        var ss: SS = .{ .d = d, .bf = b, .c = c, .mo = mo, .n = n, .scale = false };
+        var side: xcache.Side = .{ .ctx = &ss, .f = SS.step, .n = 3 };
+        if (lap) xcache.side = &side else {
+            try round_x.begin(d, c, st, mo, li, n, ch); // the wait, then x (idle stream)
+            try batch_round.sharedBeside(d, b, c, mo, n, false); // runs while the CPU runs the routed ones
+        }
         const t0 = now();
-        const xn = try round_x.end(d, m, st, li, n, ch, &v.rx);
+        const xn = round_x.end(d, m, st, li, n, ch, &v.rx) catch |e| {
+            xcache.side = null;
+            return e;
+        };
+        if (lap) {
+            xcache.side = null;
+            try side.finish(); // (whatever ran no launch beside)
+        }
         st.step_prof.moe += now() - t0;
         v.prof.expert_ns += now() - t0;
         v.prof.slots += xn.slots;
