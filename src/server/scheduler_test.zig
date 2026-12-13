@@ -1393,6 +1393,48 @@ test "scheduler: an injected GPU fault mid-decode recovers on the host, later re
     try expectAlone(s, &rig, .{ .prompt = &.{ 9, 8, 7, 6 }, .max = 20 });
 }
 
+test "scheduler: ZINC_KV_VRAM_ONLY refuses a mirror VRAM cannot hold, never the CPU core" {
+    const gpa = testing.allocator;
+    const hal = @import("../gpu/hal.zig");
+    const attn_dev = @import("../engine/attn_dev.zig");
+    var rig: Rig = undefined;
+    try rig.init(gpa, true);
+    defer rig.deinit();
+    if (!attn_dev.Dims.of(&rig.model.cfg).ok()) return error.SkipZigTest;
+    const saved = .{ devstep.gpu_attn, attn_dev.vram_only, hal.fake_free, hal.oom_hook };
+    defer devstep.gpu_attn, attn_dev.vram_only, hal.fake_free, hal.oom_hook = saved;
+    devstep.gpu_attn = true;
+    attn_dev.vram_only = true;
+    hal.oom_hook = null;
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+    defer s.destroy();
+    if (s.bd) |*b| b.margin = 0;
+    try s.start();
+    defer s.stop();
+    // VRAM short of the mirror: refused up front with the fit, not run on the CPU
+    hal.fake_free = attn_dev.vram_keep + 1024;
+    var refused = [_]Client{.{ .prompt = long[0..40], .max = 8 }};
+    defer refused[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &refused);
+    try testing.expectEqual(@as(?anyerror, error.ContextTooLargeForVram), refused[0].err);
+    try testing.expectEqual(@as(usize, 0), refused[0].got.items.len);
+    try testing.expect(attn_dev.last_vram_fit.? < 40);
+    try testing.expectEqual(@as(u64, 0), s.bd.?.cpu_rows);
+    // room again: answered on the mirror, as alone
+    hal.fake_free = null;
+    var ok = [_]Client{.{ .prompt = long[0..40], .max = 8 }};
+    defer ok[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &ok);
+    try testing.expectEqual(@as(?anyerror, null), ok[0].err);
+    try testing.expectEqual(@as(u64, 0), s.bd.?.cpu_rows);
+    attn_dev.vram_only = false;
+    const want = try alone(gpa, &rig, &ok[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, ok[0].got.items);
+}
+
 test "scheduler: VRAM pressure at admission runs 4 streams on the host path, no NotAttached" {
     const gpa = testing.allocator;
     const hal = @import("../gpu/hal.zig");

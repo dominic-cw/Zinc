@@ -24,6 +24,18 @@ pub fn kvRefused(out: *std.Io.Writer, fits: ?usize, mode: turn_mode.Mode) !void 
     try out.print("; {s}, free some RAM, or restart the server with --kv-nvfp4-after to allow 4-bit KV sooner\n", .{fix});
 }
 
+/// ZINC_KV_VRAM_ONLY refusals: the attention mirror would not fit in VRAM (at admission),
+/// or was lost mid-reply; never the CPU attention core instead.
+threadlocal var vram_buf: [512]u8 = undefined;
+pub fn vramRefusedText(e: anyerror, mode: turn_mode.Mode) []const u8 {
+    const fix = if (mode == .harness) "/undo or /clear" else "shorten the prompt (a new conversation) or lower max_tokens";
+    if (e == error.AttentionNotInVram)
+        return std.fmt.bufPrint(&vram_buf, "this conversation's attention no longer fits in GPU memory and ZINC_KV_VRAM_ONLY is set, so it was stopped rather than run on the CPU; {s}, or free VRAM", .{fix}) catch "attention does not fit in GPU memory (ZINC_KV_VRAM_ONLY)";
+    const fit = @import("../engine/attn_dev.zig").last_vram_fit;
+    if (fit) |n| return std.fmt.bufPrint(&vram_buf, "the KV cache for this conversation does not fit in GPU memory (ZINC_KV_VRAM_ONLY is set, so it will not run on the CPU): about {d} tokens fit; {s}, or free VRAM", .{ n, fix }) catch "context too large for GPU memory (ZINC_KV_VRAM_ONLY)";
+    return std.fmt.bufPrint(&vram_buf, "the KV cache for this conversation does not fit in GPU memory (ZINC_KV_VRAM_ONLY is set, so it will not run on the CPU); {s}, or free VRAM", .{fix}) catch "context too large for GPU memory (ZINC_KV_VRAM_ONLY)";
+}
+
 /// serve set the context to what its RAM budget holds (kv_room.budgetFit): past it, a
 /// larger --ctx only trades this error for a memory refusal, so the fix is RAM.
 pub var ctx_from_ram: bool = false;

@@ -123,8 +123,8 @@ pub fn tick(s: *Scheduler) void {
             }
         }
         if (nd > 0) onDevice(s, b, dev_ts[0..nd]);
-        if (nh > 0) onHost(s, host_ts[0..nh]);
-    } else onHost(s, ts);
+        if (nh > 0) hostOr(s, host_ts[0..nh]);
+    } else hostOr(s, ts);
     s.steps += 1;
 }
 
@@ -300,6 +300,11 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
         const r = t.rd.?;
         if (r.len > 1 and !b.canDraft(m, st, r.len)) undraft(s, r);
         r.alt_n = 0;
+        // ZINC_KV_VRAM_ONLY: a stream whose mirror is gone ends here, not the whole round
+        if (@import("../engine/attn_dev.zig").vram_only and !b.vramReady(m, st, r.len)) {
+            s.fail(t, error.AttentionNotInVram);
+            continue;
+        }
         items[k] = .{ .st = st, .tokens = r.toks[0..r.len] };
         group[k] = t;
         k += 1;
@@ -373,6 +378,18 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
 
 /// The host: one request alone as Session runs it; several in one batch.round (drafts
 /// included, cut back by snapshot and replay).
+/// onHost, unless ZINC_KV_VRAM_ONLY forbids the CPU attention core (a stream that got no
+/// VRAM slot, or a device retired after a GPU fault): those streams end with
+/// error.AttentionNotInVram instead of decoding many times slower on the CPU.
+fn hostOr(s: *Scheduler, ts: []*Ticket) void {
+    const attn_dev = @import("../engine/attn_dev.zig");
+    if (attn_dev.vram_only and @import("../engine/devstep.zig").gpu_attn) {
+        for (ts) |t| s.fail(t, error.AttentionNotInVram);
+        return;
+    }
+    onHost(s, ts);
+}
+
 fn onHost(s: *Scheduler, ts: []*Ticket) void {
     const m = s.model;
     const V = m.cfg.vocab_size;

@@ -109,6 +109,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     for (segs) |l| longest = @max(longest, l);
     // rounds take the mirror whole: a part on the CPU would land rows before keep
     const ga = if (devstep.gpu_attn) if (d.attnFor(m, st, longest)) |a| (if (a.full()) a else null) else null else null;
+    try @import("attn_dev.zig").require(ga, devstep.gpu_attn); // ZINC_KV_VRAM_ONLY: never the CPU core
     if (segs.len > 1 and (ga == null or segs.len > 2 or longest > max_branch)) return error.TreeUnsupported;
     errdefer if (ga) |a| {
         a.stale = true;
