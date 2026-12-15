@@ -384,6 +384,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     engine.xcache.keep_empty = adapt_on;
     @import("../engine/xfreq.zig").variant = variant; // the last session's counts seed the cache
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
+    // Windows keeps what the load touched (the mapped files' pages read for the VRAM copies,
+    // the load's own buffers) in this process's working set, where it does not count as
+    // available memory: ~16-20 GB with Qwen4-35B-A3B's experts all resident, so kv_room cut
+    // replies to one token on a 32 GB machine. Give it back once, now.
+    if (@import("builtin").os.tag == .windows) @import("../sys/win_mem.zig").trimWorkingSet();
     defer if (dev) |d| d.deinit();
     settings.dev = dev;
     // name big other VRAM users when the BUILT cache starts at 0 slots (not the plan's

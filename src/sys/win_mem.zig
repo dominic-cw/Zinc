@@ -136,6 +136,15 @@ fn overlapsLocked(a: usize, b: usize) bool {
     return false;
 }
 
+/// Give this process's working set back once, after load: the mapped files' pages read for
+/// the VRAM copies go to the standby list (available memory) and the load's private buffers,
+/// cold from here on, to the modified list. Locked ranges stay. Windows otherwise keeps it all
+/// in the working set, where it does not count as available memory.
+pub fn trimWorkingSet() void {
+    const max = std.math.maxInt(usize);
+    _ = k.SetProcessWorkingSetSizeEx(k.GetCurrentProcess(), max, max, 0);
+}
+
 /// Drop unlocked read-only file views from the working set (never touches private KV or locked ranges).
 pub fn trimViews() void {
     var addr: usize = 0;
