@@ -2997,6 +2997,8 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
             "mmb_q8q8"
         else if (std.mem.eql(u8, name, "mm_q4q8_tc") or std.mem.eql(u8, name, "mm_q4q8_tc64") or std.mem.eql(u8, name, "mm_q6q8_tc") or std.mem.eql(u8, name, "mm_q6q8_tc64"))
             "mm_q8q8"
+        else if (std.mem.startsWith(u8, name, "k_xpf_gu4_res"))
+            "k_xpf_gu_res"
         else
             name;
         const want = ptxParams(ptx, twin_name) orelse ptxParams(ptx80, twin_name) orelse

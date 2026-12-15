@@ -204,6 +204,7 @@ void main() {
 // ---- prefill's routed experts streamed through VRAM (xpf.zig) ----
 // A work item (expert in the piece, first slot, slot count) is up to 32 of one expert's
 // slots; a workgroup does 64 rows of one item. Codes go in as 2c - (L-1) with half the scale.
+// RES: experts resident in VRAM, slot_stride apart; GU4: Q4 gate_up (else BP3).
 #if defined(K_k_xpf_gu) || defined(K_k_xpf_dn)
 #ifdef K_k_xpf_gu
 #ifdef RES
@@ -211,8 +212,13 @@ PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; uint64_t
 #else
 PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; } p;
 #endif
+#ifdef GU4
+#define BP3 false
+#define TB 512u
+#else
 #define BP3 true
 #define TB 384u
+#endif
 #else
 #ifdef RES
 PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; uint64_t slot_stride; } p;

@@ -75,6 +75,7 @@ pub const list = [_]Kernel{
     .{ .name = "k_xpf_gu", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_dn", .src = "prefill", .dot = true },
     .{ .name = "k_xpf_gu_res", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES" }, .dot = true },
+    .{ .name = "k_xpf_gu4_res", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES", "-DGU4" }, .dot = true },
     .{ .name = "k_xpf_dn_res", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DRES" }, .dot = true },
     .{ .name = "k_xe_mv", .src = "moe", .dot = true },
     .{ .name = "k_xe_mv_grp", .src = "moe", .dot = true },
@@ -97,6 +98,7 @@ pub const list = [_]Kernel{
     .{ .name = "k_xpf_gu_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DCOOP" } },
     .{ .name = "k_xpf_dn_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DCOOP" } },
     .{ .name = "k_xpf_gu_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES", "-DCOOP" } },
+    .{ .name = "k_xpf_gu4_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_gu", "-DRES", "-DGU4", "-DCOOP" } },
     .{ .name = "k_xpf_dn_res_tc", .src = "prefill", .defs = &.{ "-DK_k_xpf_dn", "-DRES", "-DCOOP" } },
 };
 

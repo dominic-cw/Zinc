@@ -1118,7 +1118,7 @@ fn resCount(m: *const Model, d: *const Dev) usize {
     const c = &m.cfg;
     var n: usize = 0;
     for (m.layers, 0..) |*l, li| {
-        if (xc_.resident(li) and xpf.layerEligible(l.moe.bp, c.num_experts, c.hidden_size, c.moe_inter)) n += 1;
+        if (xc_.resident(li) and xpf.resEligible(l.moe.bp, c.num_experts, c.hidden_size, c.moe_inter)) n += 1;
     }
     return n;
 }
