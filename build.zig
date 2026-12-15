@@ -307,6 +307,8 @@ pub fn build(b: *std.Build) void {
     // tiers (tools/test_runner/tiers.zig, docs/TESTING.md): one binary, the runner picks the tests
     const runner: std.Build.Step.Compile.TestRunner = .{ .path = b.path("tools/test_runner/runner.zig"), .mode = .server };
     const tests = b.addTest(.{ .root_module = lib, .filters = filters, .test_runner = runner });
+    // some tests keep MiBs on the stack (as Linux's main thread allows); Windows reserves 1 MiB
+    if (target.result.os.tag == .windows) tests.stack_size = 64 << 20;
     // the CLI against a spawned `zn serve` of the tiny model (needs the binary's path)
     const exe_path = b.addOptions();
     exe_path.addOptionPath("zn_exe", exe.getEmittedBin());

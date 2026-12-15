@@ -138,6 +138,7 @@ test "mcp manager: namespacing, lazy restart after a crash, bad and disabled ser
 }
 
 test "mcp http: session, SSE with pagination, server ping, expiry re-init, timeout, DELETE" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: fake server uses POSIX sockets
     var srv: FakeHttp = .{ .fd = -1, .port = 0 };
     try srv.start();
     defer srv.stop();

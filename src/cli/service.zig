@@ -156,6 +156,7 @@ fn lingerHint(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !void {
 }
 
 test "service install --port x names the flag and returns 1 before writing" {
+    if (!supported(@import("builtin").os.tag)) return error.SkipZigTest; // systemd only: elsewhere install stops before the flags
     const testing = std.testing;
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();

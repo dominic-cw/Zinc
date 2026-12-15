@@ -121,6 +121,7 @@ pub fn coldest(gpa: std.mem.Allocator, last: []const u64, now: u64, keep: u64, n
 }
 
 test "spilled pages read back bit for bit, in parallel; slots reused; coldest first" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: spill uses POSIX file calls
     const t = std.testing;
     const gpa = t.allocator;
     const s = Spill.create(gpa, ".zig-cache", 9000) catch return error.SkipZigTest;

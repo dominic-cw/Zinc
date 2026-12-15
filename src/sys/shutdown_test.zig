@@ -110,6 +110,7 @@ pub const Pty = struct {
     m: c.fd_t,
     s: c.fd_t,
     pub fn open() ?Pty {
+        if (@import("builtin").os.tag == .windows) return null; // no pty
         const m = posix_openpt(@bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }));
         if (m < 0) return null;
         if (grantpt(m) != 0 or unlockpt(m) != 0) return close1(m);

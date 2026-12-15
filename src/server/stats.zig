@@ -340,6 +340,7 @@ fn num(v: std.json.Value) f64 {
 }
 
 test "stats JSON: cpu on the second call, last timings, nulls left out" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: cpu and memory come from /proc (not probed yet)
     const a = std.testing.allocator;
     record(100, 20, 50, 10, 200, 61.5);
     const first = try json(a, .{ .model = "m", .loaded = true, .context_used = 5, .context_limit = 64, .experts = "locked" });

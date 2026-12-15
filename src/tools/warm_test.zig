@@ -246,6 +246,7 @@ test "warm: a shell spawned from a thread that then exits survives (audit #1)" {
 }
 
 test "warm: a dead shell is retried once, never a bare 127 (audit #1)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no kill
     var w: Ws = undefined;
     try w.init();
     defer w.tmp.cleanup();
@@ -511,6 +512,7 @@ test "warm: per-shell scopes are individually stopped (audit #2/#3)" {
 }
 
 test "warm: every shell starts inside its scope cgroup (no fail-open join)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // Windows: no cgroups
     var w: Ws = undefined;
     try w.init();
     defer w.tmp.cleanup();

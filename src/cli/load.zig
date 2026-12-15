@@ -546,6 +546,7 @@ fn plePlanned(out: *std.Io.Writer) !usize {
 }
 
 test "--ram: trunk on GPU re-splits (experts up by the freed trunk, line follows)" {
+    if (!builtinLinux()) return error.SkipZigTest; // trunkReleased: dontNeed frees pages on Linux only
     const rb = engine.ram_budget;
     const saved = .{ rb.request, rb.current, experts_mode };
     defer rb.request, rb.current, experts_mode = saved;

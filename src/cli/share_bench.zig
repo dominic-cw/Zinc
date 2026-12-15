@@ -567,6 +567,7 @@ test "share table golden output" {
 }
 
 test "system probe fills its fields on this machine" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: CPU name and RAM come from /proc (not probed yet)
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

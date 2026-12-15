@@ -88,6 +88,7 @@ const fake_serve_py =
     "HTTPServer(('127.0.0.1',port),H).serve_forever()\n";
 
 test "auto-start with a fake server: ephemeral port, own PID reaped, skip without python3" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork/kill
     const io = std.testing.io;
     std.Io.Dir.cwd().access(io, "/usr/bin/python3", .{}) catch return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});

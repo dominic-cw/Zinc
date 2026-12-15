@@ -33,6 +33,7 @@ const Env = struct {
 
 /// Build the package, sign it, serve it. `e` must not move after this (the server thread).
 fn setup(e: *Env) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: the test server uses POSIX sockets
     const io = testing.io;
     const a = e.f.arena.allocator();
     _ = try zb.build(io, testing.allocator, &e.f.opts, null);
@@ -587,7 +588,8 @@ test "zir CLI: keygen, sign, verify against the built-in keys, publish dry run" 
     try testing.expect(try zcli.run(io, gpa, &.{ "publish", "--repo", "o/n", dir }, w) != 0);
     const key = f.path("k.key");
     try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "keygen", key }, w));
-    try testing.expectEqual(@as(std.posix.mode_t, 0o600), (try std.Io.Dir.cwd().statFile(io, key, .{})).permissions.toMode() & 0o777);
+    if (@import("builtin").os.tag != .windows) // Windows: no mode bits
+        try testing.expectEqual(@as(std.posix.mode_t, 0o600), (try std.Io.Dir.cwd().statFile(io, key, .{})).permissions.toMode() & 0o777);
     try testing.expect(try zcli.run(io, gpa, &.{ "keygen", key }, w) != 0); // never overwrites
     try testing.expectEqual(0, try zcli.run(io, gpa, &.{ "sign", "--key", key, dir }, w));
     // signed, but not by a key this build trusts (its list is empty): refused, even allowed

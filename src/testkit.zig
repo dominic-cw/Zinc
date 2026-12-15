@@ -17,6 +17,15 @@ pub fn skip(comptime fmt: []const u8, args: anytype) error{SkipZigTest} {
     return error.SkipZigTest;
 }
 
+/// dir.symLink, or a skip where the OS refuses (Windows without Developer Mode or admin).
+pub fn symLink(dir: std.Io.Dir, target: []const u8, path: []const u8) !void {
+    dir.symLink(std.testing.io, target, path, .{}) catch |e| {
+        if (@import("builtin").os.tag == .windows and e == error.PermissionDenied)
+            return skip("windows: symlinks need Developer Mode or admin", .{});
+        return e;
+    };
+}
+
 pub fn requireGpu() bool {
     const v = std.c.getenv("ZINC_REQUIRE_GPU") orelse return false;
     return std.mem.eql(u8, std.mem.span(v), "1");

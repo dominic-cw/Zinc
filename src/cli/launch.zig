@@ -664,6 +664,7 @@ test "the opencode config is valid JSON with a zinc provider as the model" {
 }
 
 test "spawnDetached: child stderr lands in a readable log from byte one; bad exe says why" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no /bin/sh
     if (os_mod.darwin) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
