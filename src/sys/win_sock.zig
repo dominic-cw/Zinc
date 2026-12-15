@@ -177,13 +177,20 @@ pub fn poll(fds: [*]pollfd, n: usize, timeout: c_int) c_int {
     }
     const r = api.WSAPoll(&buf, @intCast(ns), if (other > 0) 0 else timeout);
     if (r < 0) return fail();
+    var ready: c_int = other; // counted here: a cleared HUP leaves an entry not ready
     for (buf[0..ns], map[0..ns]) |q, idx| {
         var rev = q.revents;
-        // WSAPoll signals POLLHUP without POLLIN on a peer FIN; report readable EOF as POSIX does
-        if ((rev & POLL.HUP) != 0 and (fds[idx].events & POLL.IN) != 0) rev |= POLL.IN;
+        // WSAPoll says POLLHUP on the peer's FIN, half-close included; POSIX keeps that a
+        // readable EOF (read returns 0) and HUP for a dead connection, so do the same: a
+        // client that half-closes after its request is not one that left
+        if ((rev & POLL.HUP) != 0 and (rev & POLL.ERR) == 0) {
+            rev &= ~@as(i16, POLL.HUP);
+            if ((fds[idx].events & POLL.IN) != 0) rev |= POLL.IN;
+        }
         fds[idx].revents = rev;
+        if (rev != 0) ready += 1;
     }
-    return r + other;
+    return ready;
 }
 
 /// A connected loopback TCP pair (Windows has no socketpair).
