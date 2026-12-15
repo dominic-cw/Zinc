@@ -405,42 +405,36 @@ void main() {
 #endif
 
 // indexer score of each closed group; nothing under budget. A workgroup takes 64 groups, a
-// thread one (group, head). Shared: 64(D+1) + ih(D+64) floats. F8: FP8 keys of D+4 bytes.
+// thread one (group, head). Keys are read straight from memory, not staged: the staged 64(D+1)
+// floats overrun the 32 KB of shared memory AMD's Vulkan drivers allow (Qwen4: ~45 KB).
+// Shared: ih(D+64) floats. Sums run in the same order as before. F8: FP8 keys of D+4 bytes.
 #if defined(K_k_attn_score) || defined(K_k_attn_score8) || defined(K_k_attn_score_n)
 shared float sh[SMEM];
 void adScore(uint64_t groups, uint64_t iq, uint64_t meta, uint64_t scores, uint ih, uint D, uint gsz, uint kb, float inv_sqrt_d, bool f8) {
-    uint sq = 64 * (D + 1), sd = sq + ih * D;
+    uint sd = ih * D;
     uint ng = U32(meta).v[0] / gsz, g0 = BID.x * 64;
     if (ng <= kb || g0 >= ng) return;
     uint rows = min(64u, ng - g0);
-    for (uint j = TID.x; j < ih * D; j += BDIM.x) sh[sq + j] = F32(iq).v[j];
-    if (f8) {
-        uint dw = D >> 2;
-        for (uint j = TID.x; j < rows * dw; j += BDIM.x) {
-            uint ri = j / dw, wi = j % dw;
-            uint64_t r = groups + uint64_t(g0 + ri) * uint64_t(D + 4u);
-            uint packed = U32(r).v[wi];
-            float sc = get32(r + D);
-            uint dst = ri * (D + 1u) + (wi << 2);
-            precise float v0 = ad_e4m3f(packed & 0xffu) * sc;
-            precise float v1 = ad_e4m3f((packed >> 8u) & 0xffu) * sc;
-            precise float v2 = ad_e4m3f((packed >> 16u) & 0xffu) * sc;
-            precise float v3 = ad_e4m3f((packed >> 24u) & 0xffu) * sc;
-            sh[dst] = v0;
-            sh[dst + 1u] = v1;
-            sh[dst + 2u] = v2;
-            sh[dst + 3u] = v3;
-        }
-    } else {
-        for (uint j = TID.x; j < rows * D; j += BDIM.x) {
-            sh[j / D * (D + 1) + j % D] = F32(groups).v[g0 * D + j];
-        }
-    }
+    for (uint j = TID.x; j < ih * D; j += BDIM.x) sh[j] = F32(iq).v[j];
     barrier();
     uint gl = TID.x & 63, h = TID.x >> 6;
     if (gl < rows) {
         precise float d = 0.f;
-        for (uint i = 0; i < D; i++) d = d + sh[sq + h * D + i] * sh[gl * (D + 1) + i];
+        if (f8) {
+            uint64_t r = groups + uint64_t(g0 + gl) * uint64_t(D + 4u);
+            float sc = get32(r + D);
+            // four codes a 32-bit load (rows are D + 4 bytes, D % 4 == 0), summed in order
+            for (uint wi = 0; wi < (D >> 2); wi++) {
+                uint packed = U32(r).v[wi];
+                for (uint b = 0; b < 4u; b++) {
+                    precise float v = ad_e4m3f((packed >> (8u * b)) & 0xffu) * sc;
+                    d = d + sh[h * D + (wi << 2) + b] * v;
+                }
+            }
+        } else {
+            F32 kr = F32(groups + uint64_t(g0 + gl) * D * 4ul);
+            for (uint i = 0; i < D; i++) d = d + sh[h * D + i] * kr.v[i];
+        }
         sh[sd + h * 64 + gl] = max(d, 0.f);
     }
     barrier();
@@ -566,11 +560,12 @@ void main() {
 #endif
 
 // workgroup (token t, KV head g), warp w = query head g * rep + w; a lane holds hd / 32 dims.
-// Tiles of 32 visible K and V rows go through shared memory once for the workgroup's heads;
+// Tiles of 32 visible K rows go through shared memory once for the workgroup's heads (V rows are
+// read from memory: K and V tiles together overrun the 32 KB AMD's Vulkan drivers allow);
 // a warp's 32 partial dots are reduce-scattered so lane j ends with key j's score.
 #ifdef K_k_pf_attend
 PC { ptr q, gate, K, V, sel, out_; uint p0, nh, nkv, hd, gsz, kb; float scale; uint toff; } p;
-shared uvec4 sk[32 * 33], sv[32 * 33];
+shared uvec4 sk[32 * 33];
 shared uint rows[32];
 float p_[32];
 // lane i ends with the sum over lanes of p_[i]
@@ -581,9 +576,13 @@ void rsStep(uint O, uint ln) {
         p_[i] = keep + subgroupShuffleXor(send, O);
     }
 }
-float row16(bool v, uint k, uint i) { // element i (bf16) of tile row k
-    uvec4 q = v ? sv[k * 33 + (i >> 3)] : sk[k * 33 + (i >> 3)];
+float row16(uint k, uint i) { // element i (bf16) of K tile row k
+    uvec4 q = sk[k * 33 + (i >> 3)];
     uint wd = q[(i >> 1) & 3];
+    return (i & 1) != 0 ? uintBitsToFloat(wd & 0xffff0000u) : bf(wd & 0xffffu);
+}
+float vrow16(uint64_t vr, uint i) { // element i (bf16) of the V row at vr
+    uint wd = U32(vr).v[i >> 1];
     return (i & 1) != 0 ? uintBitsToFloat(wd & 0xffff0000u) : bf(wd & 0xffffu);
 }
 void main() {
@@ -609,7 +608,6 @@ void main() {
             uint r = i / u, c = i % u;
             uint64_t o = (uint64_t(rows[r]) * kvd + g * hd) * 2;
             sk[r * 33 + c] = U32x4(p.K + o).v[c];
-            sv[r * 33 + c] = U32x4(p.V + o).v[c];
         }
         barrier();
         for (uint k = 0; k < 32; k++) {
@@ -624,7 +622,7 @@ void main() {
                     }
                 } else {
                     for (uint e = 0; e < 8; e++)
-                        if (e < E) d += qr[e] * row16(false, k, ln * E + e);
+                        if (e < E) d += qr[e] * row16(k, ln * E + e);
                 }
             }
             p_[k] = d;
@@ -643,8 +641,9 @@ void main() {
         for (uint e = 0; e < 8; e++) acc[e] *= c;
         for (uint k = 0; k < cnt; k++) {
             float pk = subgroupShuffle(pr, sub0 | k);
+            uint64_t vr = p.V + (uint64_t(rows[k]) * kvd + g * hd) * 2;
             if (E == 8) {
-                uvec4 b = sv[k * 33 + ln];
+                uvec4 b = U32x4(vr).v[ln];
                 uint va[4] = uint[4](b.x, b.y, b.z, b.w);
                 for (int e = 0; e < 4; e++) {
                     acc[2 * e] += pk * bf(va[e] & 0xffffu);
@@ -652,7 +651,7 @@ void main() {
                 }
             } else {
                 for (uint e = 0; e < 8; e++)
-                    if (e < E) acc[e] += pk * row16(true, k, ln * E + e);
+                    if (e < E) acc[e] += pk * vrow16(vr, ln * E + e);
             }
         }
         m = mn;
