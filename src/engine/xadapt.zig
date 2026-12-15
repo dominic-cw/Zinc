@@ -5,8 +5,11 @@
 //! gate). Shrinking happens at once: cache slabs unmapped, layers freed. Growing is spread:
 //! a few slabs a step, a new resident layer filled a few experts a step and published whole.
 //! A refused allocation of ours (hal.oom_hook) shrinks on the step thread and retries.
+//! Pressure is what the ledger (mem.zig) does not account for: zn's own allocations move
+//! the cache byte for byte, never the grant (gov/vram.zig cacheBudget).
 const std = @import("std");
 const hal = @import("../gpu/hal.zig");
+const mem = @import("../mem/mem.zig");
 const B = hal.Backend;
 const XCache = @import("xcache.zig").XCache;
 const Gpu = @import("gpu.zig").Gpu;
@@ -25,6 +28,8 @@ pub var grow_step: usize = 256 << 20;
 pub var policy: *const fn (placement.Sizes, u64, placement.Want) placement.Split = placement.split;
 const nbuf = 8; // pinned staging slots
 pub const none = std.math.maxInt(u64);
+/// Free and total VRAM, as hal.Backend.memInfo reads them.
+pub const Vram = struct { free: u64, total: u64 };
 const MiB = 1 << 20;
 
 /// The adapter the OOM hook shrinks (serve has one).
@@ -35,7 +40,7 @@ pub var borrow = false;
 /// What the cache leaves free of the unbuilt mirror while borrowing (its next growth).
 pub const borrow_keep: u64 = 64 << 20;
 
-pub const Report = struct { budget_mb: ?u64, held_mb: u64, free_mb: u64, reserve_mb: u64, cache_mb: u64, slab_mb: u64, slots_a_layer: usize, resident_layers: usize, filling_layer: ?usize, grows: u64, shrinks: u64, oom_retries: u64, layers_published: u64, layers_dropped: u64, last_shrink_ms: f64, max_shrink_ms: f64, last_freed_mb: u64, last_grow_mb: u64, decided: struct { grows: u64, shrinks: u64 } };
+pub const Report = struct { budget_mb: ?u64, held_mb: u64, free_mb: u64, outside_mb: u64, others_mb: u64, plans_mb: u64, grant_mb: u64, keep_mb: u64, keep_set: bool, cache_max_mb: ?u64, cache_mb: u64, slab_mb: u64, slots_a_layer: usize, resident_layers: usize, filling_layer: ?usize, grows: u64, shrinks: u64, oom_retries: u64, layers_published: u64, layers_dropped: u64, last_shrink_ms: f64, max_shrink_ms: f64, last_freed_mb: u64, last_grow_mb: u64, decided: struct { grows: u64, shrinks: u64 } };
 
 pub const Stats = struct { grows: u64 = 0, shrinks: u64 = 0, oom: u64 = 0, last_shrink_us: u64 = 0, max_shrink_us: u64 = 0, last_freed: u64 = 0, last_grow: u64 = 0, published: u64 = 0, dropped: u64 = 0, last_quota: usize = 0, last_res: usize = 0 };
 
@@ -62,18 +67,20 @@ pub const Adapt = struct {
     sbuf: []u8,
     pin: hal.HostRing = .{},
     ev: hal.Event = null,
-    dev: ?*const @import("devstep.zig").Dev = null, // its attention mirror (reserve)
     st: Stats = .{},
-    /// Prefill ring bytes we granted (xpfGrant): our own allocation, not pressure - the
-    /// controller adds it back to free (see decide) while the ring is held.
-    xpf_held: std.atomic.Value(u64) = .init(0),
+    outside: std.atomic.Value(u64) = .init(0), // the last poll's ledger, for the report
+    other: std.atomic.Value(u64) = .init(0),
+    plans: std.atomic.Value(u64) = .init(0),
+    seeded: bool = false, // the grant (ctl.want) is set from the ledger at the first poll
+    cache_max: u64 = none, // the operator's cap on the experts' VRAM (placement.cacheMax)
+    mtp_failed: u64 = none, // held when mtpGrant's shrink last fell short (not asked again)
 
     pub fn create(gpa: std.mem.Allocator, x: *XCache, model: *const Model, nres: usize, cfg: vram.Config) !*Adapt {
         const a = try gpa.create(Adapt);
         errdefer gpa.destroy(a);
         var ml: usize = 0;
         while (ml < model.layers.len and bpx.cacheable(model.layers[ml].moe.bp.?)) ml += 1;
-        a.* = .{ .gpa = gpa, .x = x, .model = model, .nres = nres, .max_layers = ml, .ctl = vram.Ctl.init(cfg, gov.nowMs()), .sbuf = &.{}, .w = placement.want.fromEnv(), .z = .{ .trunk = .{ 0, 0, 0 }, .mirror_tok = 0, .mtp_dense = 0, .mtp_tok = 0, .slot = x.slot_bytes, .layers = x.layers, .experts = x.experts, .experts_file = 0, .conv_tok = 0, .conv_fixed = 0 } };
+        a.* = .{ .gpa = gpa, .x = x, .model = model, .nres = nres, .max_layers = ml, .ctl = vram.Ctl.init(cfg, gov.nowMs()), .sbuf = &.{}, .cache_max = placement.cacheMax() orelse none, .w = placement.want.fromEnv(), .z = .{ .trunk = .{ 0, 0, 0 }, .mirror_tok = 0, .mtp_dense = 0, .mtp_tok = 0, .slot = x.slot_bytes, .layers = x.layers, .experts = x.experts, .experts_file = 0, .conv_tok = 0, .conv_fixed = 0 } };
         const n = nbuf * x.slot_bytes;
         a.sbuf = if (B.allocHostRing(n)) |r| blk: {
             a.pin = r;
@@ -83,10 +90,8 @@ pub const Adapt = struct {
         a.held.store(x.heldBytes(), .monotonic);
         a.st.last_quota = x.quota;
         a.st.last_res = nres;
-        // No VRAM-dependent seed: the controller grows from what is held on the first
-        // calm poll (serve's setCap has run by then, so ceiling/reserve/busy all apply).
-        // calm_since in the past: that first poll may grow at once, through Ctl.step.
-        a.ctl.want = x.heldBytes();
+        // No VRAM-dependent seed: the first poll sets the grant to what zn holds and plans,
+        // then may grow at once (calm_since in the past), through Ctl.step.
         a.ctl.calm_since = gov.nowMs() -| cfg.calm_ms;
         x.after_step = .{ .ctx = a, .f = afterStep };
         return a;
@@ -107,9 +112,9 @@ pub const Adapt = struct {
         return .{ .ctx = a, .decide = decideHook, .apply = applyHook, .json = jsonHook };
     }
 
-    /// The admin `vram` cap (bytes of VRAM for all of zn, 0: none) bounds what this holds.
+    /// The admin `vram` cap (bytes of VRAM for all of zn, 0: none) bounds the grant.
     pub fn setCap(a: *Adapt, cap: u64) void {
-        const room = if (cap == 0) none else if (placement.current) |p| placement.adaptRoom(p, cap) else cap;
+        const room = if (cap == 0) none else cap;
         a.cap.store(room, .monotonic);
         if (!a.released.load(.acquire)) a.ceiling.store(room, .monotonic);
     }
@@ -131,36 +136,71 @@ pub const Adapt = struct {
         a.budget.store(b, .release);
     }
 
-    /// The governor thread, every poll: free VRAM in, a budget out. (free = the caller's
-    /// free-VRAM source; tests feed a mocked one.) Our own prefill ring (xpf_held) is added
-    /// back: it is already-granted VRAM, not another process's pressure, so it must not
-    /// shrink the cache it was granted beside.
-    pub fn decide(a: *Adapt, now: u64, free: u64) void {
-        const eff = free +| a.xpf_held.load(.monotonic);
-        a.free.store(eff, .monotonic);
-        if (a.refused.swap(false, .acq_rel)) a.ctl.refused(now, a.held.load(.monotonic));
-        const b = a.ctl.step(.{ .now_ms = now, .free = eff, .held = a.held.load(.monotonic), .reserve = a.reserve(), .ceiling = a.ceiling.load(.monotonic), .busy = a.busy.load(.monotonic) }) orelse return;
-        a.budget.store(b, .release);
+    /// The governor thread, every poll (tests feed a mocked `v`). Outside = what the
+    /// ledger does not hold; Ctl keeps zn's grant under total - outside - keep (shrink at
+    /// once, grow after a calm); the cache gets the grant less zn's other VRAM.
+    pub fn decide(a: *Adapt, now: u64, v: Vram) void {
+        if (!a.mu.tryLock()) return; // mid-resize: the ledger and `held` disagree for now
+        defer a.mu.unlock();
+        const h = a.held.load(.monotonic);
+        const out = v.total -| v.free -| (mem.vramHeld() + mem.kernels.load(.monotonic));
+        const o = others(h);
+        a.free.store(v.free, .monotonic);
+        a.outside.store(out, .monotonic);
+        a.other.store(o.held, .monotonic);
+        a.plans.store(o.plans, .monotonic);
+        if (!a.seeded) a.ctl.want = o.held + o.plans + h;
+        a.seeded = true;
+        if (a.refused.swap(false, .acq_rel)) a.ctl.refused(now, o.held + o.plans + h);
+        // under the cap zn holds at most its other VRAM, plans and the cap: a grant past
+        // that would read a program arriving in the room the cap leaves as pressure (at
+        // the top no growth is asked; one past it comes back down)
+        const top = if (a.cache_max == none) none else o.held +| o.plans +| a.cache_max;
+        a.ctl.want = @min(a.ctl.want, top);
+        const n = a.ctl.shrinks;
+        _ = a.ctl.step(.{ .now_ms = now, .free = v.total -| out -| a.ctl.want, .held = a.ctl.want, .ceiling = a.ceiling.load(.monotonic), .busy = a.busy.load(.monotonic) or a.ctl.want >= top });
+        a.ctl.want = @min(a.ctl.want, top);
+        const p: vram.Pool = .{ .total = v.total, .outside = out, .other = o.held, .plans = o.plans, .held = h, .keep = a.ctl.cfg.headroom, .cap = a.cache_max };
+        if (vram.cacheBudget(p, a.ctl.want, a.ctl.shrinks != n)) |b| a.budget.store(b, .release);
     }
 
-    /// VRAM of ours still to come: the MTP head, and the attention mirror's planned room
-    /// (it sizes itself from free VRAM, so growth must not take it).
-    pub fn reserve(a: *const Adapt) u64 {
-        const long = @import("attn_dev.zig").AttnDev.long_total.load(.monotonic); // taken on demand, every mirror
-        const planned = @max(long, if (placement.current) |p| p.attn_bytes else 0) + (if (placement.current) |p| p.gather_bytes else 0);
-        const made = if (a.dev) |d| (if (d.ad) |ad| ad.bytes() else 0) else 0;
-        const room = if (borrow) @min(planned -| made, borrow_keep) else planned -| made;
-        return placement.mtp_pending + placement.mtp_want.load(.monotonic) + room;
+    /// zn's VRAM besides this cache (`h`): every other account and the kernels (untagged
+    /// ones too: they are ours); and what is still to come: the mirror's planned room (or
+    /// the long grants) past what the mirrors hold, the prefill gather's, the MTP head's.
+    pub fn others(h: u64) struct { held: u64, plans: u64 } {
+        const V = struct {
+            fn of(x: mem.Vram) u64 {
+                return mem.vram.getPtrConst(x).get();
+            }
+        };
+        const p = placement.current;
+        const plan = @max(@import("attn_dev.zig").AttnDev.long_total.load(.monotonic), if (p) |q| q.attn_bytes else 0);
+        const room = if (borrow) @min(plan -| V.of(.mirror), borrow_keep) else plan -| V.of(.mirror);
+        const gather = (if (p) |q| q.gather_bytes else 0) -| V.of(.prefill);
+        var n = mem.kernels.load(.monotonic) + (V.of(.experts) -| h);
+        for (std.enums.values(mem.Vram)) |x| if (x != .experts) {
+            n += V.of(x); // every account: a new one is zn's too
+        };
+        return .{ .held = n, .plans = room + gather + placement.mtp_pending + placement.mtp_want.load(.monotonic) };
     }
 
     const Target = struct { layers: usize, slots: usize };
 
-    fn target(a: *const Adapt, b: u64) Target {
+    fn target(a: *const Adapt, b0: u64) Target {
+        const b = @min(b0, a.cache_max); // a budget set directly (setBudget) too
         var w = a.w;
         w.adaptive = true; // runtime budgets only: 1-7 slots in 64 MB grains (placement.Want)
         const s = policy(a.z, b, w);
         const layers = if (a.w.xres_layers != null) a.nres else @min(s.layers, a.max_layers);
-        const slots = if (a.w.xcache_mb != null or a.x.region.fixed) a.x.quota else s.slots;
+        var slots = if (a.w.xcache_mb != null or a.x.region.fixed) a.x.quota else s.slots;
+        // under a cap, a layer being filled sits beside the slots of every layer not yet
+        // resident (its own until it is published): fewer slots meanwhile, whole slabs
+        if (a.cache_max != none and layers > a.nres and a.nres < a.max_layers and !a.x.region.fixed) {
+            const x = a.x;
+            const left = a.cache_max -| (a.nres + 1) * x.experts * x.slot_bytes;
+            const sb = @max(1, x.region.slab);
+            slots = @min(slots, left / sb * sb / @max(1, (x.layers - a.nres) * x.stride));
+        }
         return .{ .layers = layers, .slots = slots };
     }
 
@@ -218,7 +258,9 @@ pub const Adapt = struct {
             a.st.last_quota = x.quota;
             a.st.last_res = a.nres;
         }
-        const left = (t.slots != x.quota or (t.layers > a.nres and a.nres < a.max_layers)) and !a.refused.load(.monotonic);
+        // against the target now: a layer just published changes it under a cap (target)
+        const tn = if (a.cache_max == none) t else a.target(b);
+        const left = (tn.slots != x.quota or (tn.layers > a.nres and a.nres < a.max_layers)) and !a.refused.load(.monotonic);
         a.busy.store(left, .monotonic);
         return left;
     }
@@ -227,6 +269,15 @@ pub const Adapt = struct {
     fn refuse(a: *Adapt) void {
         a.refused.store(true, .release);
         a.budget.store(none, .release);
+    }
+
+    /// What a shrink could give back: the slots unless pinned (ZINC_XCACHE_MB, a fixed
+    /// region), the resident layers unless pinned (ZINC_XRES_LAYERS), a layer being filled.
+    fn movable(a: *const Adapt) u64 {
+        const x = a.x;
+        const slots = x.region.bytes();
+        const res = x.heldBytes() -| slots;
+        return (if (a.w.xcache_mb != null or x.region.fixed) 0 else slots) + (if (a.w.xres_layers != null) 0 else res) + a.stageBytes();
     }
 
     fn stageBytes(a: *const Adapt) u64 {
@@ -294,7 +345,7 @@ pub const Adapt = struct {
     fn decideHook(ctx: *anyopaque, now: u64) void {
         const a: *Adapt = @ptrCast(@alignCast(ctx));
         const m = B.memInfo() orelse return;
-        a.decide(now, m.free);
+        a.decide(now, .{ .free = m.free, .total = m.total });
     }
 
     fn applyHook(ctx: *anyopaque) bool {
@@ -313,7 +364,13 @@ pub const Adapt = struct {
             .budget_mb = if (b == none) null else b / MiB,
             .held_mb = a.held.load(.monotonic) / MiB,
             .free_mb = a.free.load(.monotonic) / MiB,
-            .reserve_mb = a.reserve() / MiB,
+            .outside_mb = a.outside.load(.monotonic) / MiB,
+            .others_mb = a.other.load(.monotonic) / MiB,
+            .plans_mb = a.plans.load(.monotonic) / MiB,
+            .grant_mb = if (a.seeded) a.ctl.want / MiB else 0,
+            .keep_mb = a.ctl.cfg.headroom / MiB,
+            .keep_set = placement.keepSet() != null,
+            .cache_max_mb = if (a.cache_max == none) null else a.cache_max / MiB,
             .cache_mb = x.region.bytes() / MiB,
             .slab_mb = x.region.slab / MiB,
             .slots_a_layer = x.quota,
@@ -359,7 +416,7 @@ pub fn oomHook(bytes: usize) bool {
     const h = a.x.heldBytes() + a.stageBytes();
     if (h == 0) return false;
     a.st.oom += 1;
-    a.budget.store(h -| (bytes + 64 * MiB), .release);
+    a.budget.store(h -| (bytes +| 64 * MiB), .release);
     a.refused.store(true, .release);
     B.syncStream(a.x.gpu.stream) catch return false;
     _ = a.work(false);
@@ -372,29 +429,69 @@ pub fn mirrorGrant(bytes: u64, keep: u64) void {
     if (avail < bytes) _ = oomHook(bytes - avail);
 }
 
-/// xpf.planner: prefill's expert ring gets free VRAM less 300 MB; if that is short of its
-/// least, the cache gives the rest back first. The granted ring is recorded in xpf_held so
-/// the governor's next poll adds it back to free (our own grant is not pressure); the
-/// caller clears it when the ring is released (xpfSyncHeld after release/deinit, and on
-/// a grant that shrinks). The governor regrows the cache after the calm.
+/// xpf.planner: prefill's expert ring gets free VRAM less `keep` (the controller's: the
+/// ring borrows the band, the cache stays); if that is short of its least, the cache gives
+/// the rest back first. The governor regrows the cache after the calm.
 pub fn xpfGrant(min: u64, want: u64) u64 {
-    const a = active;
-    const avail = (if (B.memInfo()) |m| m.free else 0) -| (300 * MiB);
-    var got: u64 = undefined;
-    if (avail >= min) {
-        got = @min(want, avail);
-    } else if (oomHook(min - avail)) {
-        got = (if (B.memInfo()) |m| m.free else 0) -| (300 * MiB);
-    } else got = avail;
-    if (a) |ad| ad.xpf_held.store(got, .release);
-    return got;
+    const keep = if (active) |a| a.ctl.cfg.headroom else 512 * MiB;
+    const avail = (if (B.memInfo()) |m| m.free else 0) -| keep;
+    if (avail >= min) return @min(want, avail);
+    if (oomHook(min - avail)) return (if (B.memInfo()) |m| m.free else 0) -| keep;
+    return avail;
 }
 
-/// Clear the prefill ring's held-bytes credit (xpf.release calls it; tests call it too).
-pub fn xpfRelease() void {
-    if (active) |a| a.xpf_held.store(0, .release);
+/// mtp_x.room: the MTP head's experts want `bytes` free past keep; the cache gives back the
+/// rest at once when it could (all or none: part of the room loads nothing), not again
+/// while it holds what it held when that failed. On the step thread (oomHook; Mtp.roundDone
+/// runs there, after the round: scheduler.zig loop, decode.zig accept). True: room now.
+pub fn mtpGrant(bytes: u64) bool {
+    const a = active orelse return false;
+    const keep = a.ctl.cfg.headroom;
+    const avail = (if (B.memInfo()) |m| m.free else 0) -| keep;
+    if (avail >= bytes) return true;
+    const h = a.held.load(.monotonic);
+    if (a.movable() < bytes - avail or h == a.mtp_failed) return false;
+    const oom = a.st.oom;
+    if (oomHook(bytes - avail) and (if (B.memInfo()) |m| m.free else 0) -| keep >= bytes) return true;
+    // (only a shrink that ran and fell short: a hook that could not run, the governor's
+    // poll holding the lock, asks again next round)
+    if (a.st.oom != oom) a.mtp_failed = a.held.load(.monotonic);
+    return false;
+}
+
+/// VRAM left free for the desktop and other programs (the owner's one margin a pool):
+/// the operator's (placement.keepSet: --vram-keep, ZINC_VRAM_KEEP_MB, config), else
+/// 0.25 GiB on a card with no display, 0.5 GiB with one or when it cannot be told.
+pub fn keepFor() u64 {
+    if (placement.keepSet()) |k| return k;
+    return if (hal.displayOn() == false) 256 * MiB else 512 * MiB;
 }
 
 test {
     _ = @import("xadapt_test.zig");
+    _ = @import("vram_share_test.zig");
+}
+
+test "keepFor: the operator's keep when set" {
+    const saved = placement.want.keep;
+    defer placement.want.keep = saved;
+    placement.want.keep = 3 << 30;
+    try std.testing.expectEqual(@as(u64, 3 << 30), keepFor());
+}
+
+test "ledger tags: zn's other VRAM is the same sum whichever account holds the bytes" {
+    const saved = mem.vram;
+    defer mem.vram = saved;
+    const At = struct {
+        fn others(untagged: u64, vision: u64, experts: u64, mtp: u64, h: u64) u64 {
+            mem.vram = .initFill(.{});
+            for ([_]struct { mem.Vram, u64 }{ .{ .untagged, untagged }, .{ .vision, vision }, .{ .experts, experts }, .{ .mtp, mtp }, .{ .trunk, 7 << 20 } }) |x| mem.vram.getPtr(x[0]).take(x[1]);
+            return Adapt.others(h).held;
+        }
+    };
+    const h = 96 << 20; // the cache's own: slots and resident layers
+    // the vision tower untagged, then in its own account
+    try std.testing.expectEqual(At.others(5 << 20, 0, h, 0, h), At.others(0, 5 << 20, h, 0, h));
+    // the MTP head's experts (one resident layer) in experts beside the cache, then in mtp
+    try std.testing.expectEqual(At.others(0, 0, h + (24 << 20), 0, h), At.others(0, 0, h, 24 << 20, h));
 }

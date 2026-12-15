@@ -26,3 +26,7 @@ compile_commands.json
 .venv/
 __pycache__/
 zig-pkg/
+
+# Local-only notes and build outputs kept beside the checkout (not part of the project)
+agents-setup.md
+zig-out-*/

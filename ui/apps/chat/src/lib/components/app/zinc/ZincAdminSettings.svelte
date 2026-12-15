@@ -20,7 +20,7 @@
 		vram: ['VRAM cap', 'MiB; 0 uses what is free']
 	};
 	// read-only fields zn reports beside the settings
-	const READ_ONLY = ['status', 'tailscale_address'];
+	const READ_ONLY = ['status', 'tailscale_address', 'vram_running'];
 
 	let cfg = $state<Record<string, Value> | null>(null);
 	let status = $state<unknown>(null);

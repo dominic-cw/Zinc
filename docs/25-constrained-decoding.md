@@ -15,7 +15,7 @@ Status 2026-12-07: built and unit-tested on the tiny model (`src/tok/grammar*.zi
 | all | `tool_choice: {type: function, function: {name}}` (Responses `{type: function, name}`, Anthropic `{type: tool, name}`) | calls to that tool only |
 | all | `tool_choice: none` | no constraint |
 
-Thinking (`<think>` ... `</think>`) is never constrained; the grammar starts after it. With both `tools` (auto) and a JSON format the answer is either that JSON or tool calls. An unknown tool name or unsupported format is a 400. `zn serve --no-grammar` turns all of it off. Tool calls under `tool_choice` auto are not constrained by default: on 2026-12-09 the auto grammar steered Claude Code and pi into the wrong tool and filled every optional argument (0 of 3 real tasks passed with it, 3 of 3 without); `--tool-grammar` turns it back on until that is fixed.
+Thinking (`<think>` ... `</think>`) is never constrained; the grammar starts after it. Its phase switches and the call tags it requires are the control tokens, never the same characters as ordinary tokens (the stream decoder reads calls the same way), so where only a tag can come its control token is forced. With both `tools` (auto) and a JSON format the answer is either that JSON or tool calls. An unknown tool name or unsupported format is a 400. `zn serve --no-grammar` turns all of it off. Tool calls under `tool_choice` auto are not constrained by default: on 2026-12-09 the auto grammar steered Claude Code and pi into the wrong tool and filled every optional argument (0 of 3 real tasks passed with it, 3 of 3 without); `--tool-grammar` turns it back on until that is fixed.
 
 ## Schemas
 

@@ -189,6 +189,69 @@ test "slots: a request never continues another conversation's state" {
     try testing.expectEqual(@as(usize, 0), try a.turn(&sl, .{}));
 }
 
+test "slots: with no free slot a diverged prompt picks the slot it shares the longest prefix with" {
+    // A client that rewrites an early turn (compaction, edited system prompt) matches
+    // no slot exactly, yet one slot still holds the longest common prefix: with a
+    // periodic prefix cache the reuse then cuts the re-prefill to after the edit.
+    // Evicting the least recently used slot instead loses that whole shared prefix.
+    // (With a free slot the free slot still wins, as before.)
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 2, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    _ = try a.turn(&sl, .{});
+    _ = try a.turn(&sl, .{}); // slot 0: history past token 3, then diverges below
+    const a_slot = a.slot.?;
+    _ = try b.turn(&sl, .{}); // slot 1: every slot taken now
+    _ = try a.turn(&sl, .{}); // a is the most recently used again
+    var c = try conv(&.{ 11, 22, 33, 77 });
+    defer c.deinit();
+    try testing.expectEqual(@as(usize, 0), try c.turn(&sl, .{}));
+    try testing.expect(c.slot.? == a_slot); // the shared prefix's slot, not an eviction
+    try testing.expectEqual(@as(u64, 0), sl.evictions);
+}
+
+test "slots: a diverged prompt under a tight budget evicts the LRU slot, not the LCP one" {
+    // The LCP pick must not break the kv-budget invariant: room for one conversation,
+    // the LCP slot is the most recently used, a different slot is least recently used.
+    // A diverged prompt that needs a whole new prefill still evicts the LRU slot (as
+    // before); taking the LCP slot and then evicting the MRU-adjacent one in enforce
+    // would evict the wrong conversation and break the budget for one extra turn.
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    _ = try a.turn(&sl, .{});
+    const a_slot = a.slot.?;
+    _ = try b.turn(&sl, .{});
+    var d = try conv(&.{ 200, 201, 202, 203 });
+    defer d.deinit();
+    _ = try d.turn(&sl, .{}); // all three slots live
+    try testing.expectEqual(@as(usize, 3), live(&sl));
+    _ = try b.turn(&sl, .{}); // b: middle
+    _ = try a.turn(&sl, .{}); // a (the LCP slot for c): most recently used
+    sl.budget = sl.usedBytes() - 1; // just under three conversations: two fit
+    var c = try conv(&.{ 11, 22, 33, 77 }); // shares a's first tokens, then diverges
+    defer c.deinit();
+    try testing.expectEqual(@as(usize, 0), try c.turn(&sl, .{}));
+    // pre-fix: c took a's (MRU, LCP) slot and enforce then evicted d, the LRU:
+    // a's live conversation is gone. The invariant wants the LRU slot taken
+    // (d), a kept, and exactly one eviction for c's turn.
+    try testing.expect(c.slot.? != a_slot); // the LRU slot (d) went, not a (MRU)
+    try testing.expect(sl.usedBytes() <= sl.budget);
+    try testing.expect(try a.turn(&sl, .{}) > 0); // a survived c's turn
+}
+
 test "slots: the same tokens with another image get their own slot" {
     var t: Tiny = undefined;
     try t.init();

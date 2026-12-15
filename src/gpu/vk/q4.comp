@@ -1,249 +1,273 @@
 #version 460
-// The q4g trunk (Gpu.uploadQ4Many, quantRowQ4G): a row is cols / 2 bytes of codes, then an
-// f16 scale per 32 weights, padded to 16 bytes. Each word holds 8 weights: byte k's low
-// nibble is weight k, its high nibble weight k + 4, both biased by 8 (codes -8..7), so a
-// word's low and high nibbles meet one int8 activation word each in dp4a; the bias comes
-// off with the activations' own sum.
+// Packed 4-bit (q4g64) and 6-bit (q6g64) trunk kernels: 2-row decode matvecs, fused shared-expert
+// SiLU+down, fused q6 hyper-connection up+mix, unpackers, and row scatter.
 #include "common.glsl"
-
-uint q4RowBytes(uint cols) { return (cols / 2 + cols / 16 + 15) & ~15u; }
-
-// y[t][row] = row . x[t] for n <= 16 tokens of int8 activations (per 64, k_quant_x's): tpr
-// threads a row (a power of two up to 256: a few for short rows, warps for long ones), its
-// weights read once for every token.
-#ifdef K_mvn_q4q8
-PC { ptr w, xq, xs, y; uint rows, cols, n, tpr; } p;
-shared float red[16][8];
-void main() {
-    uint T = p.tpr, rpb = 256 / T, tid = TID.x, row = BID.x * rpb + tid / T, ln = tid % T;
-    uint cols = p.cols, n = p.n, ng = cols / 32;
-    bool live = row < p.rows;
-    uint64_t r = p.w + uint64_t(live ? row : 0) * q4RowBytes(cols);
-    F16 sc = F16(r + cols / 2);
-    float acc[16];
-    for (uint t = 0; t < 16; t++) acc[t] = 0.f;
-    for (uint j = ln; live && j < ng; j += T) {
-        uvec4 v = U32x4(r + uint64_t(j) * 16).v[0];
-        float ws = float(sc.v[j]);
-        uint lo[4] = uint[4](v.x & 0x0F0F0F0Fu, v.y & 0x0F0F0F0Fu, v.z & 0x0F0F0F0Fu, v.w & 0x0F0F0F0Fu);
-        uint hi[4] = uint[4](v.x >> 4 & 0x0F0F0F0Fu, v.y >> 4 & 0x0F0F0F0Fu, v.z >> 4 & 0x0F0F0F0Fu, v.w >> 4 & 0x0F0F0F0Fu);
-        for (uint t = 0; t < 16; t++) {
-            if (t >= n) break;
-            uint64_t xa = p.xq + uint64_t(t) * cols + uint64_t(j) * 32;
-            ivec4 a0 = I32x4(xa).v[0], a1 = I32x4(xa + 16).v[0];
-            int d = dp4a(int(lo[0]), a0.x, 0);
-            d = dp4a(int(hi[0]), a0.y, d);
-            d = dp4a(int(lo[1]), a0.z, d);
-            d = dp4a(int(hi[1]), a0.w, d);
-            d = dp4a(int(lo[2]), a1.x, d);
-            d = dp4a(int(hi[2]), a1.y, d);
-            d = dp4a(int(lo[3]), a1.z, d);
-            d = dp4a(int(hi[3]), a1.w, d);
-            int sa = dp4a(0x01010101, a0.x, 0);
-            sa = dp4a(0x01010101, a0.y, sa);
-            sa = dp4a(0x01010101, a0.z, sa);
-            sa = dp4a(0x01010101, a0.w, sa);
-            sa = dp4a(0x01010101, a1.x, sa);
-            sa = dp4a(0x01010101, a1.y, sa);
-            sa = dp4a(0x01010101, a1.z, sa);
-            sa = dp4a(0x01010101, a1.w, sa);
-            acc[t] += ws * F32(p.xs + (uint64_t(t) * (cols / 64) + j / 2) * 4).v[0] * float(d - 8 * sa);
-        }
-    }
-    uint tw = min(T, 32u);
-    for (uint t = 0; t < 16; t++) {
-        if (t >= n) break;
-        float s = acc[t];
-        for (uint o = tw / 2; o > 0; o >>= 1) s += subgroupShuffleXor(s, o);
-        if (T <= 32) {
-            if (ln == 0 && live) F32(p.y + (uint64_t(t) * p.rows + row) * 4).v[0] = s;
-        } else {
-            // T > 32: a row's warps' sums through shared memory
-            if ((tid & 31) == 0) red[t][tid / 32] = s;
-        }
-    }
-    if (T > 32) { // a row's T / 32 warps are consecutive: its first thread adds their sums
-        barrier();
-        if (ln == 0 && live)
-            for (uint t = 0; t < n; t++) {
-                float s = 0.f;
-                for (uint k = 0; k < T / 32; k++) s += red[t][tid / 32 + k];
-                F32(p.y + (uint64_t(t) * p.rows + row) * 4).v[0] = s;
-            }
-    }
-}
-#endif
-
-// mm_q8q8_h (coop.comp) on q4g weights: f16 operands (codes x scale), F32 sums over the row
-#ifdef K_mm_q4_h
-#extension GL_KHR_cooperative_matrix : require
-#extension GL_KHR_memory_scope_semantics : require
-PC { ptr w, xq, xs, y; uint rows, cols, n; } p;
-#define SH 20 // words a row: 32 f16 and 8 of padding
-shared uint sA[2 * 128 * SH], sB[2 * 64 * SH];
-
-uint tid, r0, t0, ng;
-uint64_t rb;
-struct Stage { uvec2 a; uvec2 b; float fa, fb; };
-
-// the row's scales 8 at a time (one 16-byte load a row per 8 steps; fetchH goes in order)
-uvec4 scw;
-uint scw_at = 0xffffffffu;
-vec4 xsw;
-uint xsw_at = 0xffffffffu;
-Stage fetchH(uint ks) {
-    Stage v;
-    uint k0 = ks * 32;
-    uint r = r0 + (tid >> 1), h = tid & 1;
-    uint64_t rr = p.w + uint64_t(r) * rb;
-    v.a = r < p.rows ? U32x2(rr + k0 / 2 + 8 * h).v[0] : uvec2(0);
-    if (ks / 8 != scw_at) {
-        scw_at = ks / 8;
-        scw = r < p.rows ? U32x4(rr + p.cols / 2 + scw_at * 16).v[0] : uvec4(0);
-    }
-    uint sw = scw[(ks & 7) >> 1];
-    v.fa = unpackHalf2x16(sw)[ks & 1];
-    uint t = t0 + (tid >> 2), q = tid & 3;
-    v.b = t < p.n ? U32x2(p.xq + uint64_t(t) * p.cols + k0 + 8 * q).v[0] : uvec2(0);
-    if (ks / 8 != xsw_at) { // the token's scales 4 groups (8 steps) at a time
-        xsw_at = ks / 8;
-        xsw = t < p.n ? F32x4(p.xs + (uint64_t(t) * ng + xsw_at * 4) * 4).v[0] : vec4(0.f);
-    }
-    v.fb = xsw[(ks & 7) >> 1];
-    return v;
-}
-// a q4g word to its 8 weights as f16 pairs (weights 0..3 low nibbles, 4..7 high)
-uvec4 h8(uint v, float s) {
-    vec4 lo = vec4(float(v & 15u), float(v >> 8 & 15u), float(v >> 16 & 15u), float(v >> 24 & 15u)) - 8.f;
-    vec4 hi = vec4(float(v >> 4 & 15u), float(v >> 12 & 15u), float(v >> 20 & 15u), float(v >> 28)) - 8.f;
-    lo *= s, hi *= s;
-    return uvec4(packHalf2x16(lo.xy), packHalf2x16(lo.zw), packHalf2x16(hi.xy), packHalf2x16(hi.zw));
-}
-uvec2 h4(uint v, float s) {
-    vec4 f = vec4(float(int(v << 24) >> 24), float(int(v << 16) >> 24), float(int(v << 8) >> 24), float(int(v) >> 24)) * s;
-    return uvec2(packHalf2x16(f.xy), packHalf2x16(f.zw));
-}
-// f16 pairs by the exponent trick: a code c OR'd into 0x6400 is 1024 + c exactly, so a
-// packed subtract (exact) and one packed multiply give c x scale, as one rounding. Within a
-// word of 8 the K order comes out 0, 2, 1, 3, 4, 6, 5, 7 for weights and int8 tokens alike
-// (the product sums the same pairs).
-uvec4 h8f(uint v, f16vec2 s) {
-    const uint M = 0x64006400u;
-    const f16vec2 bias = f16vec2(float16_t(1032.0));
-    uint p0 = (v & 0x000F000Fu) | M, p1 = ((v >> 8) & 0x000F000Fu) | M, p2 = ((v >> 4) & 0x000F000Fu) | M, p3 = ((v >> 12) & 0x000F000Fu) | M;
-    return uvec4(packFloat2x16((unpackFloat2x16(p0) - bias) * s), packFloat2x16((unpackFloat2x16(p1) - bias) * s),
-                 packFloat2x16((unpackFloat2x16(p2) - bias) * s), packFloat2x16((unpackFloat2x16(p3) - bias) * s));
-}
-uvec2 h4f(uint v, f16vec2 s) {
-    const uint M = 0x64006400u;
-    const f16vec2 bias = f16vec2(float16_t(1152.0));
-    uint q0 = ((v & 0x00FF00FFu) ^ 0x00800080u) | M, q1 = (((v >> 8) & 0x00FF00FFu) ^ 0x00800080u) | M;
-    return uvec2(packFloat2x16((unpackFloat2x16(q0) - bias) * s), packFloat2x16((unpackFloat2x16(q1) - bias) * s));
-}
-void stashH(Stage v, uint b) {
-    uint oa = b * 128 * SH + (tid >> 1) * SH + (tid & 1) * 8;
-    f16vec2 sa = f16vec2(float16_t(v.fa)), sb = f16vec2(float16_t(v.fb));
-    uvec4 a0 = h8f(v.a.x, sa), a1 = h8f(v.a.y, sa);
-    sA[oa] = a0.x, sA[oa + 1] = a0.y, sA[oa + 2] = a0.z, sA[oa + 3] = a0.w;
-    sA[oa + 4] = a1.x, sA[oa + 5] = a1.y, sA[oa + 6] = a1.z, sA[oa + 7] = a1.w;
-    uint ob = b * 64 * SH + (tid >> 2) * SH + (tid & 3) * 4;
-    uvec2 b0 = h4f(v.b.x, sb), b1 = h4f(v.b.y, sb);
-    sB[ob] = b0.x, sB[ob + 1] = b0.y, sB[ob + 2] = b1.x, sB[ob + 3] = b1.y;
-}
-
-coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[2][2];
-uint wr, wt;
-void step(uint b) {
-    for (uint kk = 0; kk < 32; kk += 16) {
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[2];
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> x[2];
-        for (uint i = 0; i < 2; i++) {
-            coopMatLoad(a[i], sA, b * 128 * SH + (wr + 16 * i) * SH + kk / 2, SH, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(x[i], sB, b * 64 * SH + (wt + 16 * i) * SH + kk / 2, SH, gl_CooperativeMatrixLayoutColumnMajor);
-        }
-        for (int i = 0; i < 2; i++)
-            for (int j = 0; j < 2; j++) c[i][j] = coopMatMulAdd(a[i], x[j], c[i][j]);
-    }
-}
-
-void main() {
-    tid = TID.x, r0 = BID.x * 128, t0 = BID.y * 64, ng = p.cols / 64;
-    rb = uint64_t(q4RowBytes(p.cols));
-    uint sg = tid >> 5, lane = tid & 31;
-    wr = (sg & 3) * 32, wt = (sg >> 2) * 32;
-    for (int i = 0; i < 2; i++)
-        for (int j = 0; j < 2; j++) c[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
-    uint k1 = p.cols / 32; // (even: cols % 64 == 0)
-    stashH(fetchH(0), 0);
-    Stage n1 = fetchH(1), n2;
-    barrier();
-    for (uint ks = 0; ks < k1; ks += 2) {
-        if (ks + 2 < k1) n2 = fetchH(ks + 2);
-        step(0);
-        stashH(n1, 1);
-        barrier();
-        if (ks + 3 < k1) n1 = fetchH(ks + 3);
-        step(1);
-        if (ks + 2 < k1) stashH(n2, 0);
-        barrier();
-    }
-    uint base = sg * 256;
-    for (uint i = 0; i < 2; i++)
-        for (uint j = 0; j < 2; j++) {
-            coopMatStore(c[i][j], sA, base, 16, gl_CooperativeMatrixLayoutColumnMajor);
-            subgroupMemoryBarrierShared();
-            subgroupBarrier();
-            for (uint e = lane; e < 256; e += 32) {
-                uint tt = e / 16, rr = e % 16;
-                uint row = r0 + wr + 16 * i + rr, t = t0 + wt + 16 * j + tt;
-                if (row < p.rows && t < p.n) F32(p.y + (uint64_t(t) * p.rows + row) * 4).v[0] = uintBitsToFloat(sA[base + e]);
-            }
-            subgroupMemoryBarrierShared();
-            subgroupBarrier();
-        }
-}
-#endif
-
-// hyper's up, the sigmoid gates and the mix in one launch (k_rank_act_q, the up matvec and
-// k_mix_q of a decode step): rank [R] raw (silu(r / hc) here, in f32), up q4g [hc H][R]
-// (R = 256), normed [hc H]; out [H] = sum_k sigm(up_k . a) normed_k / hc and its int8 copy.
-// A workgroup 64 columns: a thread a gate row (hc = 4 streams x 64), then one warp mixes.
-#ifdef K_k_hc_up_mix_q4
 #include "exact.glsl"
-#include "quant.glsl"
-PC { ptr w, rank, normed, out_, xq, xs; uint H; float inv_hc; } p;
-shared float ra[256];
-shared float gt[256];
+#include "packed.glsl"
+
+// 2-row packed q4g64 / q6g64 decode matvec x int8 activations (warp or block)
+#if defined(K_mv_warp_q4q8_r2) || defined(K_mv_block_q4q8_r2) || defined(K_mv_warp_q6q8_r2) || defined(K_mv_block_q6q8_r2)
+PC { ptr w, xq, xs, y; uint rows, cols; } p;
+void rowPartPackedR2(uint row0, uint row1, uint t, uint n, out float a0, out float a1) {
+    uint cols = p.cols;
+#if defined(K_mv_warp_q4q8_r2) || defined(K_mv_block_q4q8_r2)
+    uint64_t rb = q4gRowBytes(cols);
+    uint64_t sc_off = uint64_t(cols >> 1);
+#else
+    uint64_t rb = q6gRowBytes(cols);
+    uint64_t sc_off = uint64_t((cols >> 2) * 3u);
+#endif
+    uint64_t r0 = p.w + uint64_t(row0) * rb;
+    uint64_t r1 = p.w + uint64_t(row1) * rb;
+    I32x4 a4 = I32x4(p.xq);
+    F16 sc0 = F16(r0 + sc_off), sc1 = F16(r1 + sc_off);
+    F32 xs = F32(p.xs);
+    float acc0 = 0.f, acc1 = 0.f;
+    for (uint j = t; j < cols / 16u; j += n) {
+        ivec4 a = a4.v[j];
+#if defined(K_mv_warp_q4q8_r2) || defined(K_mv_block_q4q8_r2)
+        ivec4 v0 = q4Unpack16(r0 + uint64_t(j) * 8ul);
+        ivec4 v1 = q4Unpack16(r1 + uint64_t(j) * 8ul);
+#else
+        ivec4 v0 = q6Unpack16(r0 + uint64_t(j) * 12ul);
+        ivec4 v1 = q6Unpack16(r1 + uint64_t(j) * 12ul);
+#endif
+        int d0 = dp4a(v0.x, a.x, 0);
+        d0 = dp4a(v0.y, a.y, d0);
+        d0 = dp4a(v0.z, a.z, d0);
+        d0 = dp4a(v0.w, a.w, d0);
+        int d1 = dp4a(v1.x, a.x, 0);
+        d1 = dp4a(v1.y, a.y, d1);
+        d1 = dp4a(v1.z, a.z, d1);
+        d1 = dp4a(v1.w, a.w, d1);
+        float xsv = xs.v[j >> 2];
+        acc0 += float(sc0.v[j >> 2]) * xsv * float(d0);
+        acc1 += float(sc1.v[j >> 2]) * xsv * float(d1);
+    }
+    a0 = acc0;
+    a1 = acc1;
+}
+shared float part0[32], part1[32];
 void main() {
-    uint tid = TID.x, H = p.H, base = BID.x * 64;
-    ra[tid] = siluf(F32(p.rank).v[tid] * p.inv_hc);
+#if defined(K_mv_warp_q4q8_r2) || defined(K_mv_warp_q6q8_r2)
+    uint row0 = (GIDX / 32u) * 2u, ln = TID.x & 31u;
+    if (row0 >= p.rows) return;
+    uint row1 = row0 + 1u < p.rows ? row0 + 1u : row0;
+    float a0, a1;
+    rowPartPackedR2(row0, row1, ln, 32u, a0, a1);
+    float s0 = warpSum(a0), s1 = warpSum(a1);
+    if (ln == 0u) {
+        F32(p.y).v[row0] = s0;
+        if (row0 + 1u < p.rows) F32(p.y).v[row0 + 1u] = s1;
+    }
+#else
+    uint row0 = BID.x * 2u;
+    if (row0 >= p.rows) return;
+    uint row1 = row0 + 1u < p.rows ? row0 + 1u : row0;
+    float a0, a1;
+    rowPartPackedR2(row0, row1, TID.x, BDIM.x, a0, a1);
+    float s0 = warpSum(a0), s1 = warpSum(a1);
+    if ((TID.x & 31u) == 0u) {
+        part0[TID.x >> 5] = s0;
+        part1[TID.x >> 5] = s1;
+    }
     barrier();
-    uint k = tid / 64, jl = tid % 64;
-    uint64_t r = p.w + uint64_t(k * H + base + jl) * q4RowBytes(256);
-    F16 sc = F16(r + 128);
-    float acc = 0.f;
-    for (uint g = 0; g < 8; g++) {
-        uvec4 v = U32x4(r + uint64_t(g) * 16).v[0];
-        uint wd[4] = uint[4](v.x, v.y, v.z, v.w);
-        float s = 0.f;
-        for (uint q = 0; q < 4; q++) {
-            uint o = g * 32 + q * 8;
-            for (uint b = 0; b < 4; b++) {
-                uint byte = (wd[q] >> (8 * b)) & 0xFFu;
-                s += float(int(byte & 15u) - 8) * ra[o + b] + float(int(byte >> 4) - 8) * ra[o + 4 + b];
-            }
+    if (TID.x < 32u) {
+        s0 = TID.x < BDIM.x / 32u ? part0[TID.x] : 0.f;
+        s1 = TID.x < BDIM.x / 32u ? part1[TID.x] : 0.f;
+        s0 = warpSum(s0);
+        s1 = warpSum(s1);
+        if (TID.x == 0u) {
+            F32(p.y).v[row0] = s0;
+            if (row0 + 1u < p.rows) F32(p.y).v[row0 + 1u] = s1;
         }
-        acc += s * float(sc.v[g]);
     }
-    gt[tid] = sigm(acc);
+#endif
+}
+#endif
+
+// Fused shared-expert silu(g) * u quant + 512-col q4/q6 down matvec, 16 rows/block (2 rows/warp).
+#if defined(K_k_mv_silu_q4_512_r2) || defined(K_k_mv_silu_q6_512_r2)
+PC { ptr w, g, u, y; uint rows; } p;
+shared uint sq[128];
+shared float ss[8];
+void main() {
+#ifdef K_k_mv_silu_q4_512_r2
+    const uint64_t RB = (256ul + 16ul + 15ul) & ~15ul;
+    const uint64_t SCOFF = 256ul;
+#else
+    const uint64_t RB = (384ul + 16ul + 15ul) & ~15ul;
+    const uint64_t SCOFF = 384ul;
+#endif
+    uint t = TID.x & 31u, rr = TID.x >> 5, row0 = BID.x * 16u + rr * 2u;
+    uint64_t r0 = p.w + uint64_t(row0 < p.rows ? row0 : p.rows - 1u) * RB;
+    uint64_t r1 = p.w + uint64_t(row0 + 1u < p.rows ? row0 + 1u : p.rows - 1u) * RB;
+#ifdef K_k_mv_silu_q4_512_r2
+    ivec4 v0 = q4Unpack16(r0 + uint64_t(t) * 8ul);
+    ivec4 v1 = q4Unpack16(r1 + uint64_t(t) * 8ul);
+#else
+    ivec4 v0 = q6Unpack16(r0 + uint64_t(t) * 12ul);
+    ivec4 v1 = q6Unpack16(r1 + uint64_t(t) * 12ul);
+#endif
+    float s0 = float(F16(r0 + SCOFF).v[t >> 2]);
+    float s1 = float(F16(r1 + SCOFF).v[t >> 2]);
+    uint b0 = rr * 64u;
+    float a0 = siluf(F32(p.g).v[b0 + t]) * F32(p.u).v[b0 + t];
+    float a1 = siluf(F32(p.g).v[b0 + 32u + t]) * F32(p.u).v[b0 + 32u + t];
+    float m = warpMax(max(abs(a0), abs(a1)));
+    float iv = m > 0.f ? divRn(127.f, m) : 0.f;
+    uint qa = uint(int(roundEven(a0 * iv))) & 0xffu;
+    uint qb = uint(int(roundEven(a1 * iv))) & 0xffu;
+    uint sub = t & 3u;
+    uint w0 = (qa << (8u * sub)) | (subgroupShuffleXor(qa, 1u) << (8u * (sub ^ 1u))) |
+              (subgroupShuffleXor(qa, 2u) << (8u * (sub ^ 2u))) | (subgroupShuffleXor(qa, 3u) << (8u * (sub ^ 3u)));
+    uint w1 = (qb << (8u * sub)) | (subgroupShuffleXor(qb, 1u) << (8u * (sub ^ 1u))) |
+              (subgroupShuffleXor(qb, 2u) << (8u * (sub ^ 2u))) | (subgroupShuffleXor(qb, 3u) << (8u * (sub ^ 3u)));
+    if (sub == 0u) {
+        sq[rr * 16u + (t >> 2)] = w0;
+        sq[rr * 16u + 8u + (t >> 2)] = w1;
+    }
+    if (t == 0u) ss[rr] = divRn(m, 127.f);
     barrier();
-    if (tid >= 32) return;
-    F32 nr = F32(p.normed);
-    float s0 = 0.f, s1 = 0.f;
-    for (uint kk = 0; kk < 4; kk++) {
-        s0 += gt[kk * 64 + tid] * nr.v[kk * H + base + tid];
-        s1 += gt[kk * 64 + 32 + tid] * nr.v[kk * H + base + 32 + tid];
+    ivec4 a = ivec4(int(sq[t * 4u]), int(sq[t * 4u + 1u]), int(sq[t * 4u + 2u]), int(sq[t * 4u + 3u]));
+    float sx = ss[t >> 2];
+    int d0 = dp4a(v0.x, a.x, 0);
+    d0 = dp4a(v0.y, a.y, d0);
+    d0 = dp4a(v0.z, a.z, d0);
+    d0 = dp4a(v0.w, a.w, d0);
+    int d1 = dp4a(v1.x, a.x, 0);
+    d1 = dp4a(v1.y, a.y, d1);
+    d1 = dp4a(v1.z, a.z, d1);
+    d1 = dp4a(v1.w, a.w, d1);
+    float acc0 = warpSum(s0 * sx * float(d0));
+    float acc1 = warpSum(s1 * sx * float(d1));
+    if (t == 0u) {
+        if (row0 < p.rows) F32(p.y).v[row0] = acc0;
+        if (row0 + 1u < p.rows) F32(p.y).v[row0 + 1u] = acc1;
     }
-    put64q(p.out_, p.xq, p.xs, base, tid, s0 * 0.25f, s1 * 0.25f);
+}
+#endif
+
+// Fused decode hyper-connection with q6g64 weights (4 streams x H x 256).
+#ifdef K_k_hc_up_mix4_q6
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer F32C { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32C { uint v[]; };
+PC { ptr w, r, normed, out_, xq, xs, cnt; uint H; float inv_hc; } p;
+shared uint sq[64];
+shared float ss[4];
+shared uint is_last;
+void main() {
+    const uint64_t RB = (192ul + 8ul + 15ul) & ~15ul;
+    uint tid = TID.x, t = tid & 15u, rr = tid >> 4;
+    uint grp = BID.x >> 2, base = BID.x * 16u;
+    float nv[4];
+    if (t == 0u) {
+        for (uint k = 0u; k < 4u; k++) nv[k] = F32(p.normed + uint64_t(k * p.H + base + rr) * 4ul).v[0];
+    }
+    float q0 = 0.f, q1 = 0.f;
+    if (tid < 128u) {
+        uint lane = tid & 31u, b0 = (tid >> 5) * 64u;
+        q0 = F32(p.r + uint64_t(b0 + lane) * 4ul).v[0];
+        q1 = F32(p.r + uint64_t(b0 + 32u + lane) * 4ul).v[0];
+    }
+    ivec4 v[4];
+    float s[4];
+    for (uint k = 0u; k < 4u; k++) {
+        uint64_t row = p.w + uint64_t(k * p.H + base + rr) * RB;
+        v[k] = q6Unpack16(row + uint64_t(t) * 12ul);
+        s[k] = float(F16(row + 192ul).v[t >> 2]);
+    }
+    if (tid < 128u) {
+        uint lane = tid & 31u;
+        float a = siluf(q0 * p.inv_hc), b = siluf(q1 * p.inv_hc);
+        float m = warpMax(max(abs(a), abs(b)));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        uint qa = uint(int(roundEven(a * iv))) & 0xffu;
+        uint qb = uint(int(roundEven(b * iv))) & 0xffu;
+        uint sub = lane & 3u;
+        uint w0 = (qa << (8u * sub)) | (subgroupShuffleXor(qa, 1u) << (8u * (sub ^ 1u))) |
+                  (subgroupShuffleXor(qa, 2u) << (8u * (sub ^ 2u))) | (subgroupShuffleXor(qa, 3u) << (8u * (sub ^ 3u)));
+        uint w1 = (qb << (8u * sub)) | (subgroupShuffleXor(qb, 1u) << (8u * (sub ^ 1u))) |
+                  (subgroupShuffleXor(qb, 2u) << (8u * (sub ^ 2u))) | (subgroupShuffleXor(qb, 3u) << (8u * (sub ^ 3u)));
+        if (sub == 0u) {
+            uint wbase = (tid >> 5) * 16u;
+            sq[wbase + (lane >> 2)] = w0;
+            sq[wbase + 8u + (lane >> 2)] = w1;
+        }
+        if (lane == 0u) ss[tid >> 5] = m / 127.f;
+    }
+    barrier();
+    ivec4 a = ivec4(int(sq[t * 4u]), int(sq[t * 4u + 1u]), int(sq[t * 4u + 2u]), int(sq[t * 4u + 3u]));
+    float sx = ss[t >> 2];
+    float acc[4];
+    for (uint k = 0u; k < 4u; k++) {
+        int d = dp4a(v[k].x, a.x, 0);
+        d = dp4a(v[k].y, a.y, d);
+        d = dp4a(v[k].z, a.z, d);
+        d = dp4a(v[k].w, a.w, d);
+        acc[k] = (s[k] * sx) * float(d);
+    }
+    for (uint o = 8u; o > 0u; o >>= 1) {
+        for (uint k = 0u; k < 4u; k++) acc[k] += subgroupShuffleDown(acc[k], o);
+    }
+    if (t == 0u) {
+        float m = 0.f;
+        for (uint k = 0u; k < 4u; k++) m = fma(sigm(acc[k]), nv[k], m);
+        F32C(p.out_).v[base + rr] = m * 0.25f;
+    }
+    barrier();
+    memoryBarrierBuffer();
+    if (tid == 0u) is_last = (atomicAdd(U32C(p.cnt).v[grp], 1u) == 3u) ? 1u : 0u;
+    barrier();
+    if (is_last != 0u && tid < 32u) {
+        memoryBarrierBuffer();
+        uint lane = tid, gb = grp * 64u;
+        if (lane == 0u) atomicExchange(U32C(p.cnt).v[grp], 0u);
+        float a0 = F32C(p.out_).v[gb + lane];
+        float b0 = F32C(p.out_).v[gb + 32u + lane];
+        float m = warpMax(max(abs(a0), abs(b0)));
+        float iv = m > 0.f ? 127.f / m : 0.f;
+        I8(p.xq).v[gb + lane] = int8_t(int(roundEven(a0 * iv)));
+        I8(p.xq).v[gb + 32u + lane] = int8_t(int(roundEven(b0 * iv)));
+        if (lane == 0u) F32(p.xs).v[grp] = m / 127.f;
+    }
+}
+#endif
+
+// Unpack q4g64 / q6g64 rows to int8 uploadQ8 layout (codes, f16 scales, zero tail), one block/row.
+#if defined(K_k_q4_unpack) || defined(K_k_q6_unpack)
+PC { ptr src, dst; uint rows, cols; } p;
+void main() {
+    uint row = BID.x, cols = p.cols;
+    if (row >= p.rows) return;
+#ifdef K_k_q4_unpack
+    uint64_t rbp = q4gRowBytes(cols), soff = uint64_t(cols >> 1);
+#else
+    uint64_t rbp = q6gRowBytes(cols), soff = uint64_t((cols >> 2) * 3u);
+#endif
+    uint64_t rb8 = (uint64_t(cols) + uint64_t(cols >> 5) + 15ul) & ~15ul;
+    uint64_t s = p.src + uint64_t(row) * rbp;
+    uint64_t d = p.dst + uint64_t(row) * rb8;
+    for (uint j = TID.x; j < cols / 16u; j += BDIM.x) {
+#ifdef K_k_q4_unpack
+        I32x4(d).v[j] = q4Unpack16(s + uint64_t(j) * 8ul);
+#else
+        I32x4(d).v[j] = q6Unpack16(s + uint64_t(j) * 12ul);
+#endif
+    }
+    uint ns = cols / 64u;
+    for (uint j = TID.x; j < ns; j += BDIM.x) U16(d + uint64_t(cols)).v[j] = U16(s + soff).v[j];
+    for (uint64_t j = uint64_t(cols) + 2ul * uint64_t(ns) + uint64_t(TID.x); j < rb8; j += uint64_t(BDIM.x)) I8(d + j).v[0] = int8_t(0);
+}
+#endif
+
+// Scatter [n][crows] outputs into columns r0.. of [n][rows].
+#ifdef K_k_rows_scatter
+PC { ptr src, dst; uint crows, rows, r0, n; } p;
+void main() {
+    uint64_t i = uint64_t(BID.x) * uint64_t(BDIM.x) + uint64_t(TID.x);
+    if (i >= uint64_t(p.n) * uint64_t(p.crows)) return;
+    uint64_t t = i / uint64_t(p.crows), r = i % uint64_t(p.crows);
+    F32(p.dst + (t * uint64_t(p.rows) + uint64_t(p.r0) + r) * 4ul).v[0] = F32(p.src + i * 4ul).v[0];
 }
 #endif

@@ -180,25 +180,6 @@ pub const Verify = struct {
         }
     }
 
-    /// plePath for a one-path round on the device (prefill_dev.plePart: the VRAM table's
-    /// rows, the projections and the core there; no streams round trip); the ring comes back
-    /// after so the host state, x.nodes and keep are as plePath leaves them.
-    pub fn plePathDev(v: *Verify, c: anytype, st: *State, d: *Dev, b: anytype, p: anytype, li: usize, tokens: []const u32) !void {
-        const x = v.ple[li].?;
-        const ps = &st.layers[li].ple.?;
-        const H4 = st.streams.len;
-        try @import("prefill_dev.zig").plePart(c, st, d, b, p, ps, &v.ch, tokens, li);
-        if (d.ple_state) |cur| if (cur == st) {
-            try d.gpu.get(ps.ring, d.pledev[li].?.ring);
-            d.pleInvalidate(st);
-        };
-        const frames = ps.ring.len / H4;
-        for (0..tokens.len) |j| {
-            const slot = (x.next + j) % frames;
-            @memcpy(x.nodes[j * H4 ..][0..H4], ps.ring[slot * H4 ..][0..H4]);
-        }
-    }
-
     /// Layer li's GDN state back to the round's start (the next branch, or a cut back).
     pub fn restartGdn(v: *Verify, d: *Dev, ls: anytype, li: usize) !void {
         const x = v.gdn[li].?;
@@ -217,6 +198,15 @@ pub const Verify = struct {
     pub fn gdnTree(v: *Verify, d: *Dev, c: anytype, li: usize, o: Ptr, qkv: Ptr) !void {
         const x = v.gdn[li].?;
         try gdn_tree.run(d, c, li, v.n, v.tree.?, x.raw, x.z, x.a, x.b, o, qkv, x.s);
+    }
+
+    fn gdnKeep(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, n: usize, o: Ptr, qkv: Ptr) !void {
+        const x = v.gdn[li].?;
+        const nv = c.num_v_heads;
+        const vd = nv * c.v_head_dim;
+        const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
+        const r = v.seg_off[si];
+        try d.gdnKeep(c, li, &ls.gdn.?, n, off(x.raw, r * cd), off(x.z, r * vd), off(x.a, r * nv), off(x.b, r * nv), off(o, r * vd), off(qkv, r * cd));
     }
 
     fn gdnRows(v: *Verify, d: *Dev, c: anytype, ls: anytype, li: usize, si: usize, n: usize, o: Ptr, qkv: Ptr) !void {
@@ -335,7 +325,7 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
                 try v.restartGdn(d, ls, li);
                 if (st.decode_profile) |profile| profile.device_restore_bytes += (ls.gdn.?.s.len + ls.gdn.?.hist.len) * @sizeOf(f32);
             }
-            try v.gdnRows(d, c, ls, li, si, n, b.o, b.qkv);
+            try v.gdnKeep(d, c, ls, li, si, n, b.o, b.qkv);
         }
         if (at) |x| if (v.landed) {
             const as = &ls.attn.?;
@@ -364,6 +354,10 @@ pub fn keep(m: *const Model, st: *State, d: *Dev, si: usize, tokens: []const u32
         a.pos = if (si + 1 == v.n_segs) P else v.p0;
     };
     st.pos = P;
-    if (!v.landed) if (d.ad) |a| try a.sync(st);
+    // a fully kept last segment already has the exact rows and open tail in the mirror;
+    // still run syncMeta so keys-only layers clamp kg when an earlier branch ran longer
+    if (!v.landed) if (d.ad) |a| {
+        if (si + 1 == v.n_segs and n == v.seg_len[si]) try a.syncMeta(st) else try a.sync(st);
+    };
     v.n = n;
 }

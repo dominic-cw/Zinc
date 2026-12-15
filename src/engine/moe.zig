@@ -33,6 +33,15 @@ pub const Moe = struct {
 
 const max_k = 64;
 
+/// Layers whose routed experts run BF16 despite a quantized file (`zn kld
+/// --bf16-layer`, paired attribution; empty off). Checked in step and batch.
+pub var bf16_layers: []const usize = &.{};
+
+fn layerIsBf16(li: usize) bool {
+    for (bf16_layers) |l| if (l == li) return true;
+    return false;
+}
+
 /// ZINC_BF16_DOWN=1: with a qmat experts file, down stays BF16 (measures down's share of the KL).
 pub fn bf16Down() bool {
     if (bf16_down == null) bf16_down = libc.getenv("ZINC_BF16_DOWN") != null;
@@ -155,7 +164,7 @@ pub fn routed(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const
     st.timeDecode(.shared_router, router_start);
     const routed_start = st.decodeNow();
     defer st.timeDecode(.routed, routed_start);
-    runExperts(c, st, m, x, st.moe_sel[0..n], st.moe_w[0..n], out);
+    runExpertsLi(c, st, m, li, x, st.moe_sel[0..n], st.moe_w[0..n], out);
 }
 
 /// Route one token: st.moe_sel/moe_w[0..returned] get the experts and their weights (after
@@ -271,10 +280,14 @@ test "route bias eps=0 is route bit for bit, and eps>0 only swaps within the bou
 
 /// out = sum of wts[i] * expert sel[i](x).
 pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, sel: []const u32, wts: []const f32, out: []f32) void {
+    runExpertsLi(c, st, m, std.math.maxInt(usize), x, sel, wts, out);
+}
+
+fn runExpertsLi(c: *const Config, st: *State, m: *const Moe, li: usize, x: []const f32, sel: []const u32, wts: []const f32, out: []f32) void {
     const H = c.hidden_size;
     const I = c.moe_inter;
 
-    const q = !st.bf16_experts and m.q_gate_up != null;
+    const q = !st.bf16_experts and !layerIsBf16(li) and m.q_gate_up != null;
     // only the bf16 experts stream from disk; quantized ones are meant to stay in RAM, and the
     // 16 madvise calls a layer cost real time
     if (st.prefetch and !q and (m.bp == null or st.bf16_experts)) for (sel) |e| {
@@ -287,7 +300,7 @@ pub fn runExperts(c: *const Config, st: *State, m: *const Moe, x: []const f32, s
     const y = st.moe_y[0..H];
     const t0 = Gpu.now();
     defer st.expert_ns += Gpu.now() - t0;
-    if (m.bp != null and !st.bf16_experts) {
+    if (m.bp != null and !st.bf16_experts and !layerIsBf16(li)) {
         bpStep(c, st, m.bp.?, sel, x);
         for (wts, 0..) |wt, i| axpy(wt, st.moe_y[i * H ..][0..H], out);
     } else if (st.pool) |pool| {
@@ -360,6 +373,11 @@ pub const Batch = struct {
     saq: []align(64) i8,
     ssum: []i32,
     ssc: []f32,
+    /// xtier: true only when the caller is a real prefill chunk (prefill.run,
+    /// prefill_dev.run, coldread_bench). Decode batches (spec rounds, defer_rows,
+    /// batch.zig multi-stream) leave it false, keeping origin/main's decode
+    /// behaviour: their uses join counts (the decay clock), not pfcounts.
+    prefill: bool = false,
 
     pub fn init(a: std.mem.Allocator, c: *const Config, n: usize) !Batch {
         const k = c.top_k;
@@ -495,7 +513,7 @@ fn chosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batc
         }
     }
 
-    const q = !st.bf16_experts and m.q_gate_up != null;
+    const q = !st.bf16_experts and !layerIsBf16(li) and m.q_gate_up != null;
     const W = matmat.W;
     const wgu: W = if (q) .{ .q = m.q_gate_up.? } else .{ .m = m.gate_up };
     const wdn: W = if (q and !bf16Down()) .{ .q = m.q_down.? } else .{ .m = m.down };
@@ -509,7 +527,7 @@ fn chosen(c: *const Config, st: *State, m: *const Moe, li: usize, b: *const Batc
 
     if (out_) |o| @memset(o[0 .. n * H], 0);
     const t0 = Gpu.now();
-    if (m.bp != null and !st.bf16_experts) {
+    if (m.bp != null and !st.bf16_experts and !layerIsBf16(li)) {
         bpBatch(c, st, m.bp.?, b, n, x, out_, 0, E);
     } else for (0..E) |e| {
         const out = out_.?;
@@ -578,15 +596,14 @@ fn bpStep(c: *const Config, st: *State, bp: bpx.Layer, sel: []const u32, x: []co
 }
 
 /// Row ranges per expert in decode (ZINC_EXPERT_PARTS overrides).
-/// Pools of 5+ threads: 2 (zn bench experts, 8 threads: 2 beat 1 and 4). Pools of <= 4:
-/// from this layer's nc CPU experts (0-8 with the VRAM cache), min(4, ceil(8 / nc)): 1 at 8,
-/// 2 at 4-7, 3 at 3, 4 at 1-2. One task an expert left 1-3 experts on 1-3 of 4 cores and made
-/// 5 cost about what 8 cost (CPU audit 12-11, F2). No pool, no workers or no experts: 1.
+/// Spreads nc CPU misses across all pool threads (capped at 8 parts for 5+ threads,
+/// 4 for <= 4 threads) so 1-4 misses do not leave most cores idle.
 fn defaultParts(pool: ?*@import("pool.zig").Pool, nc: usize) usize {
     const p = pool orelse return 1;
     if (p.threads.len == 0 or nc == 0) return 1;
-    if (p.threads.len + 1 >= 5) return 2;
-    return @min(4, (8 + nc - 1) / nc);
+    const nt = p.threads.len + 1;
+    if (nt <= 4) return @min(4, (8 + nc - 1) / nc);
+    return @max(2, @min(8, (nt + nc - 1) / nc));
 }
 
 test "audit-parts: decode parts follow this call's pool and expert count" {
@@ -597,10 +614,12 @@ test "audit-parts: decode parts follow this call's pool and expert count" {
     defer g4.destroy();
     const g8 = try P.create(std.testing.allocator, std.testing.io, 8);
     defer g8.destroy();
-    // 4 threads: nc 0..8 -> parts
-    for ([_]usize{ 1, 4, 4, 3, 2, 2, 2, 2, 1 }, 0..) |want, nc| {
-        try std.testing.expectEqual(want, defaultParts(g4, nc));
-        try std.testing.expectEqual(@as(usize, if (nc == 0) 1 else 2), defaultParts(g8, nc));
+    // 4 threads and 8 threads: nc 0..8 -> parts
+    const w4 = [_]usize{ 1, 4, 4, 3, 2, 2, 2, 2, 1 };
+    const w8 = [_]usize{ 1, 8, 4, 3, 2, 2, 2, 2, 2 };
+    for (w4, w8, 0..) |e4, e8, nc| {
+        try std.testing.expectEqual(e4, defaultParts(g4, nc));
+        try std.testing.expectEqual(e8, defaultParts(g8, nc));
         try std.testing.expectEqual(@as(usize, 1), defaultParts(g1, nc));
         try std.testing.expectEqual(@as(usize, 1), defaultParts(null, nc));
     }
@@ -646,6 +665,7 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
         b: *const Batch,
         e_lo: usize,
         ids: ?[]const u16,
+        pf: bool,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             const e = if (j.ids) |d| d[i] else j.e_lo + i;
@@ -658,6 +678,7 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
             var sc: [N][*]const f32 = undefined;
             var yp: [N][*]f32 = undefined;
             var slots = j.b.order[j.b.start[e]..j.b.start[e + 1]];
+            if (slots.len > 0 and !j.pf) @import("xtier.zig").noteDecode(j.bp, @intCast(e));
             while (slots.len > 0) {
                 const nt = @min(slots.len, N);
                 for (slots[0..nt], 0..) |slot, s| {
@@ -667,12 +688,12 @@ fn bpBatchOf(c: *const Config, st: *State, bp: bpx.Layer, b: *const Batch, n: us
                     sc[s] = j.b.scx[t * g ..].ptr;
                     yp[s] = j.b.slot_y[slot * HH ..].ptr;
                 }
-                bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt]);
+                bpx.expertTokens(j.bp, e, ap[0..nt], sp[0..nt], sc[0..nt], j.c.moe_inter, yp[0..nt], if (j.pf) .prefill else .decode);
                 slots = slots[nt..];
             }
         }
     };
-    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids };
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .e_lo = e_lo, .ids = ids, .pf = b.prefill };
     const split = ids == null and (if (st.pool) |pl| bpSplit(c, pl, bp, b, n, e_lo, e_hi) else false);
     if (!split) if (st.pool) |pl| pl.run(e_hi - e_lo, &job, Job.work) else for (0..e_hi - e_lo) |i| Job.work(&job, i);
     const out = out_ orelse return; // the caller sums slot_y
@@ -715,6 +736,7 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
         list: []const u16,
         per: usize,
         down: bool,
+        pf: bool,
         fn work(p: *anyopaque, i: usize) void {
             const j: *@This() = @ptrCast(@alignCast(p));
             const HH = j.c.hidden_size;
@@ -726,7 +748,9 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
             const t0 = m.n_row_tiles * part / j.per;
             const t1 = m.n_row_tiles * (part + 1) / j.per;
             if (t0 == t1) return;
-            if (!j.down and part == 0) @import("xtier.zig").note(j.bp, &.{@as(u32, e)});
+            if (!j.down and part == 0) {
+                if (j.pf) @import("xtier.zig").notePrefill(j.bp, @as(u32, e)) else @import("xtier.zig").noteDecode(j.bp, @as(u32, e));
+            }
             const sub = m.tiles(t0, t1);
             const g = bpx.actGroups(HH);
             const g2 = bpx.actGroups(II);
@@ -753,7 +777,7 @@ fn bpSplit(c: *const Config, pl: *Pool, bp: bpx.Layer, b: *const Batch, n: usize
             if (nt >= bpx.gemm_min) bpx.xmat.gemm(&sub, ap[0..nt], sp[0..nt], sc[0..nt], yp[0..nt]) else for (0..nt) |s| bpx.xmat.gemv(&sub, ap[s], sp[s], sc[s], yp[s]);
         }
     };
-    var job: Job = .{ .c = c, .bp = bp, .b = b, .list = list[0..na], .per = per, .down = false };
+    var job: Job = .{ .c = c, .bp = bp, .b = b, .list = list[0..na], .per = per, .down = false, .pf = b.prefill };
     pl.run(na * per, &job, Job.work);
     const g2 = bpx.actGroups(I);
     for (list[0..na]) |e| for (b.order[b.start[e]..b.start[e + 1]]) |slot| {

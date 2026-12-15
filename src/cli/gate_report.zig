@@ -13,7 +13,9 @@ pub const Meta = struct {
     kv: []const u8, // ZINC_KV as the state applied it
     ple: []const u8, // PLE n-gram rows: bf16 or a table codec
     act8: []const u8, // int8 activations on the GPU: on, off or n/a
-    gpu_weights: []const u8, // trunk weights in VRAM: bf16, int8 or n/a
+    gpu_weights: []const u8, // trunk weights in VRAM: bf16, int8, tiered or n/a
+    prefill: usize = 0, // --prefill N this run measured after (0: decode from token 0)
+    trunk_cpu_bytes: u64 = 0, // trunk bytes upload left on the CPU (gpu_opt.pending.missing)
     gpu: []const u8,
     threads: usize,
     route_bias: f32 = 0, // ZINC_ROUTE_BIAS eps this run measured (0: off)
@@ -24,7 +26,10 @@ pub fn writeText(w: *std.Io.Writer, m: *const Meta, r: *const check.Report) !voi
     try w.print("zn gate  commit {s}\n", .{m.commit});
     try w.print("  model {s} ({x:0>16})\n  experts {s}", .{ m.model, m.model_fingerprint, m.experts });
     if (m.experts_fingerprint) |f| try w.print(" ({x:0>16})", .{f});
-    try w.print("\n  kv {s}, ple {s}, int8 activations {s}, gpu {s} (weights {s}), {d} threads\n", .{ m.kv, m.ple, m.act8, m.gpu, m.gpu_weights, m.threads });
+    try w.print("\n  kv {s}, ple {s}, int8 activations {s}, gpu {s} (weights {s}), {d} threads", .{ m.kv, m.ple, m.act8, m.gpu, m.gpu_weights, m.threads });
+    if (m.prefill > 0) try w.print(", prefill {d}", .{m.prefill});
+    if (m.trunk_cpu_bytes > 0) try w.print(" ({d:.2} GiB of the trunk on the CPU: not what serve runs)", .{@as(f64, @floatFromInt(m.trunk_cpu_bytes)) / (1024.0 * 1024.0 * 1024.0)});
+    try w.writeAll("\n");
     try w.print("  thresholds: {s}\n", .{m.thresholds_file});
     if (m.route_bias > 0) try w.print("  route bias eps {d}\n", .{m.route_bias});
     for (r.sets) |*s| try writeSet(w, s);
@@ -150,6 +155,8 @@ pub fn writeJson(a: std.mem.Allocator, w: *std.Io.Writer, m: *const Meta, th: *c
         .model = .{ .path = m.model, .fingerprint = try hex(a, m.model_fingerprint) },
         .experts = .{ .path = m.experts, .fingerprint = try hex(a, m.experts_fingerprint) },
         .codecs = .{ .kv = m.kv, .ple = m.ple, .int8_activations = m.act8, .gpu_weights = m.gpu_weights },
+        .prefill = m.prefill,
+        .trunk_cpu_bytes = m.trunk_cpu_bytes,
         .gpu = m.gpu,
         .threads = m.threads,
         .route_bias = m.route_bias,

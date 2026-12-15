@@ -425,6 +425,35 @@ test "kv room: --lite's real margin does not eat its KV share" {
     try testing.expectEqual(@as(?usize, 0), kv_room.last_fit); // nothing fits once the margin is taken
 }
 
+test "kv room: a charge (others' KV) comes off the share, never off free RAM" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    const m = &t.model;
+    const rb = @import("ram_budget.zig");
+    const saved = rb.current;
+    defer rb.current = saved;
+    const f = Fake.set(131072);
+    defer f.restore();
+    var st = try @import("state.zig").State.init(testing.allocator, m);
+    defer st.deinit();
+    const per = kv_room.tokenCost(m, .bf16);
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = 30 * per, .sessions = 0 };
+    fake = std.math.maxInt(u64) - 1;
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.check(m, &st, 25));
+    try testing.expect(kv_room.shareFits(m, &st, 30) and !kv_room.shareFits(m, &st, 31));
+    st.charge = 20 * per; // others hold 20 tokens' worth: 10 are left
+    try testing.expectError(error.ContextTooLargeForMemory, kv_room.check(m, &st, 25));
+    try testing.expectEqual(@as(?usize, 10), kv_room.last_fit);
+    try testing.expectEqual(@as(usize, 10), kv_room.reach(m, &st, 25, .keep));
+    try testing.expect(kv_room.shareFits(m, &st, 10) and !kv_room.shareFits(m, &st, 11));
+    // no budget: free RAM alone, the charge ignored (it is the share's)
+    rb.current = null;
+    fake = 25 * per;
+    try testing.expectEqual(kv_room.Choice.keep, try kv_room.check(m, &st, 25));
+    try testing.expect(kv_room.shareFits(m, &st, 1000));
+}
+
 test "kv room: refusal text carries the fit count" {
     var buf: [512]u8 = undefined;
     const s = kv_room.refusalText(650000, &buf);

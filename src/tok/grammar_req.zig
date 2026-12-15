@@ -44,6 +44,28 @@ fn toolChoice(root: Obj) !Choice {
     }
 }
 
+/// Whether tool calls may reach the client, and whether at most one may: the choice
+/// plus the parallel flags. Parsed off the request root; invalid choice shapes are
+/// the grammar's 400, so this tolerates them (an auto that emits no call limit).
+pub const ToolPolicy = struct { no_tools: bool = false, single_call: bool = false };
+
+pub fn toolPolicy(root: ?Obj) ToolPolicy {
+    const r = root orelse return .{};
+    const choice = toolChoice(r) catch .auto;
+    var p: ToolPolicy = .{};
+    if (choice == .none) p.no_tools = true;
+    // OpenAI/Responses parallel_tool_calls:false; Anthropic tool_choice.disable_parallel_tool_use:true
+    if (r.get("parallel_tool_calls")) |v| if (v == .bool and !v.bool) {
+        p.single_call = true;
+    };
+    if (r.get("tool_choice")) |v| if (v == .object) {
+        if (v.object.get("disable_parallel_tool_use")) |d| if (d == .bool and d.bool) {
+            p.single_call = true;
+        };
+    };
+    return p;
+}
+
 /// The JSON format asked for: null for none, else the schema (null schema: any JSON).
 fn format(api: Api, root: Obj) !?struct { schema: ?Value, object: bool = false } {
     const f = switch (api) {
@@ -177,4 +199,18 @@ test "request shapes: response_format, text.format, output_format, tool_choice" 
     try std.testing.expectEqual(@as(?gc.Mode, .tools_required), try P.mode(a, .anthropic, "{\"tool_choice\":{\"type\":\"any\"}," ++ tool ++ "}"));
     try std.testing.expectError(error.NoSuchTool, P.mode(a, .openai, "{\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"g\"}}," ++ tool ++ "}"));
     try std.testing.expectError(error.InvalidResponseFormat, P.mode(a, .openai, "{\"response_format\":{\"type\":\"yaml\"}}"));
+    // tool policy: none drops calls; the parallel flags cap at one
+    const pol = struct {
+        fn of(al: std.mem.Allocator, body: []const u8) !ToolPolicy {
+            const v = try std.json.parseFromSliceLeaky(Value, al, body, .{});
+            return toolPolicy(v.object);
+        }
+    };
+    try std.testing.expectEqual(ToolPolicy{}, try pol.of(a, "{}"));
+    try std.testing.expectEqual(ToolPolicy{ .no_tools = true }, try pol.of(a, "{\"tool_choice\":\"none\"}"));
+    try std.testing.expectEqual(ToolPolicy{ .no_tools = true }, try pol.of(a, "{\"tool_choice\":{\"type\":\"none\"}}"));
+    try std.testing.expectEqual(ToolPolicy{ .single_call = true }, try pol.of(a, "{\"parallel_tool_calls\":false}"));
+    try std.testing.expectEqual(ToolPolicy{ .single_call = true }, try pol.of(a, "{\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}}"));
+    try std.testing.expectEqual(ToolPolicy{}, try pol.of(a, "{\"parallel_tool_calls\":true,\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":false}}"));
+    try std.testing.expectEqual(ToolPolicy{ .no_tools = true, .single_call = true }, try pol.of(a, "{\"tool_choice\":\"none\",\"parallel_tool_calls\":false}"));
 }

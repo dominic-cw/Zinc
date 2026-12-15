@@ -184,6 +184,15 @@ pub fn zincTestGlobal(i: usize) ?Global {
             hOptU(&h, hal.fake_free);
             break :blk .{ .name = "hal.fake_free", .hash = h.final() };
         },
+        29 => blk: {
+            if (hal.fake_card) |k| {
+                h64(&h, 1);
+                h64(&h, k.total);
+                h64(&h, k.outside);
+                h64(&h, @intCast(k.refused));
+            } else h64(&h, 0);
+            break :blk .{ .name = "hal.fake_card", .hash = h.final() };
+        },
         9 => blk: {
             hBool(&h, load.qch_off);
             break :blk .{ .name = "load.qch_off", .hash = h.final() };
@@ -250,6 +259,18 @@ pub fn zincTestGlobal(i: usize) ?Global {
         26 => blk: {
             hOptUsize(&h, compact_run.test_max_tokens);
             break :blk .{ .name = "compact_run.test_max_tokens", .hash = h.final() };
+        },
+        27 => blk: {
+            hOptU(&h, placement.want.keep);
+            hOptU(&h, placement.want.xcache_max);
+            break :blk .{ .name = "placement.want (vram knobs)", .hash = h.final() };
+        },
+        28 => blk: {
+            // only the test-injected probe: a real measurement is process state the
+            // cost model keeps for good (measured once at startup), never a leak
+            const xr = @import("engine/xpf.zig");
+            hBool(&h, xr.copy_probe != null);
+            break :blk .{ .name = "xpf.copy_probe", .hash = h.final() };
         },
         else => null,
     };

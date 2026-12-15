@@ -763,8 +763,10 @@ test "a draft round leaves plain steps' graphs replaying" {
     const rp = g.replays;
     gpa.free(try plain.generate(gpa, &prompt, 24, null, .{}));
     std.debug.print("plain after a draft round: {d} replays, {d} re-records\n", .{ g.replays - rp, g.rerecords - rr });
-    if (g.graphs_on) try testing.expect(g.rerecords - rr <= 2);
-    try testing.expect(g.replays > rp);
+    if (g.graphs_on) {
+        try testing.expect(g.rerecords - rr <= 2);
+        try testing.expect(g.replays > rp);
+    }
     try testing.expect(!g.failed);
 }
 

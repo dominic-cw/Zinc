@@ -135,7 +135,11 @@ fn freeBytesAt(_: std.mem.Allocator, path: []const u8) u64 {
 
 /// The variant `zn pull` would pick here: the one an interrupted pull recorded (it resumes
 /// that one), else `zir.pull.choose` over the published variants with this machine's RAM
-/// and the free disk at the package dir.
+/// and the free disk at the package dir. Like `zn pull`, lite (q4g32 PLE) is never offered
+/// automatically (owner D3, opt-in pending a real-model KL measurement); the web UI shows
+/// only this one offered variant, so on a small box it shows default (~42 GiB) or nothing
+/// fits and the raw path is the advice. An explicit lite choice is not offered in the web
+/// setup UI; CLI users pass --variant lite.
 fn chosenVariant(io: std.Io, a: std.mem.Allocator, pkg_dir: []const u8, ram_gib: f64, free: u64) ?zir.pull.Variant {
     const vs = published();
     if (zir.pull.storedVariant(io, a, pkg_dir)) |name| for (vs) |v| if (std.mem.eql(u8, v.name, name)) return v;
@@ -427,14 +431,16 @@ test "the variant shown matches choose() for given RAM and disk" {
     defer arena.deinit();
     const a = arena.allocator();
     const plenty: u64 = 1 << 40;
+    // owner D3: lite is opt-in only, never offered automatically here either
     const small_ram = chosenVariant(std.testing.io, a, ".", 16, plenty).?;
-    try std.testing.expectEqualStrings("lite", small_ram.name);
+    try std.testing.expectEqualStrings("default", small_ram.name);
     const big_ram = chosenVariant(std.testing.io, a, ".", 64, plenty).?;
     try std.testing.expectEqualStrings("default", big_ram.name);
     try std.testing.expectEqual(@as(u64, zir_pull.published_variants[0].bytes), big_ram.bytes);
-    // little disk: default does not fit, lite does; neither fits: the smallest
-    try std.testing.expectEqualStrings("lite", chosenVariant(std.testing.io, a, ".", 64, 35 << 30).?.name);
-    try std.testing.expectEqualStrings("lite", chosenVariant(std.testing.io, a, ".", 64, 1 << 30).?.name);
+    // little disk: default does not fit; lite is not offered, so default stays
+    // the shown variant (the pull's need check refuses it) -- not lite
+    try std.testing.expectEqualStrings("default", chosenVariant(std.testing.io, a, ".", 64, 35 << 30).?.name);
+    try std.testing.expectEqualStrings("default", chosenVariant(std.testing.io, a, ".", 64, 1 << 30).?.name);
     // and it is choose() itself over the published variants
     const vs = published();
     try std.testing.expectEqualStrings(zir.pull.choose(&vs, 16, plenty, 0).?.name, small_ram.name);
@@ -447,8 +453,8 @@ test "a resumed pull shows the variant it recorded, as zn pull resumes it" {
     defer arena.deinit();
     const a = arena.allocator();
     const pkg = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    // 16 GiB RAM alone would pick lite; the pull already started on default
-    try std.testing.expectEqualStrings("lite", chosenVariant(std.testing.io, a, pkg, 16, 1 << 40).?.name);
+    // 16 GiB RAM alone no longer picks lite (owner D3): the shown variant is default
+    try std.testing.expectEqualStrings("default", chosenVariant(std.testing.io, a, pkg, 16, 1 << 40).?.name);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = zir.pull.marker_name, .data = "default\n" });
     try std.testing.expectEqualStrings("default", chosenVariant(std.testing.io, a, pkg, 16, 1 << 40).?.name);
 }
@@ -503,12 +509,13 @@ test "status on an empty data dir picks the variant for the real free space" {
     const s = try status(a, false);
     defer a.free(s);
     try std.testing.expect(std.mem.indexOf(u8, s, try std.fmt.allocPrint(aa, "\"name\":\"{s}\"", .{want.name})) != null);
-    // the same probe with an injected tiny free space falls back to the smallest variant
+    // the same probe with an injected tiny free space: lite is never the offer (owner D3)
     free_override = 1;
     defer free_override = null;
     const s2 = try status(a, false);
     defer a.free(s2);
-    try std.testing.expect(std.mem.indexOf(u8, s2, "\"name\":\"lite\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "\"name\":\"lite\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "\"name\":\"default\"") != null);
 }
 
 test "job and restart are no-ops in a test build" {

@@ -50,13 +50,6 @@ const k = struct {
     extern "c" fn _get_osfhandle(fd: c_int) isize;
 };
 
-/// Give this process's working set back (its clean file-backed pages go to the standby
-/// list, which counts as available): after weights went up to VRAM from mapped files.
-pub fn trimWorkingSet() void {
-    const max = std.math.maxInt(usize);
-    _ = k.SetProcessWorkingSetSizeEx(k.GetCurrentProcess(), max, max, 0);
-}
-
 pub fn osHandle(fd: c_int) ?*anyopaque {
     const h = k._get_osfhandle(fd);
     return if (h == -1 or h == 0) null else @ptrFromInt(@as(usize, @bitCast(h)));
@@ -83,47 +76,7 @@ pub fn view(h: *anyopaque, len: usize, off: u64, write: bool, cow: bool) ?[]alig
     defer _ = k.CloseHandle(m);
     const acc: u32 = if (write) FILE_MAP_WRITE | FILE_MAP_READ else if (cow) FILE_MAP_COPY else FILE_MAP_READ;
     const p = k.MapViewOfFile(m, acc, @truncate(off >> 32), @truncate(off), len) orelse return null;
-    const v = @as([*]align(page) u8, @ptrCast(@alignCast(p)))[0..len];
-    if (!write and !cow) note(v.ptr, len);
-    return v;
-}
-
-/// Read-only file views (weights, the PLE table): their pages can always be read back
-/// from the file, so trimViews may drop them from the working set.
-var ro_views: [1024]?[]const u8 = @splat(null);
-var ro_lock: std.atomic.Mutex = .unlocked;
-
-fn note(p: [*]const u8, len: usize) void {
-    while (!ro_lock.tryLock()) std.atomic.spinLoopHint();
-    defer ro_lock.unlock();
-    for (&ro_views) |*s| if (s.* == null) {
-        s.* = p[0..len];
-        return;
-    };
-}
-
-fn forget(p: *const anyopaque) void {
-    while (!ro_lock.tryLock()) std.atomic.spinLoopHint();
-    defer ro_lock.unlock();
-    for (&ro_views) |*s| if (s.*) |v| if (@as(*const anyopaque, v.ptr) == p) {
-        s.* = null;
-    };
-}
-
-/// Drop the read-only file views' pages from this process's working set (VirtualUnlock on
-/// unlocked pages does that): weights already copied to VRAM stay resident in a mapped
-/// file's pages on Windows and do not count as available memory; on the standby list they
-/// do, and a later read takes them back from the file cache. Private memory (the KV) is
-/// left alone, unlike trimWorkingSet. Returns the views trimmed.
-pub fn trimViews() usize {
-    while (!ro_lock.tryLock()) std.atomic.spinLoopHint();
-    defer ro_lock.unlock();
-    var n: usize = 0;
-    for (ro_views) |s| if (s) |v| {
-        _ = k.VirtualUnlock(@constCast(v.ptr), v.len); // ERROR_NOT_LOCKED is the expected result
-        n += 1;
-    };
-    return n;
+    return @as([*]align(page) u8, @ptrCast(@alignCast(p)))[0..len];
 }
 
 /// munmap: a whole view, a whole allocation, or (a head or tail trim) decommitted pages.
@@ -131,10 +84,7 @@ pub fn unmap(m: []align(page) const u8) void {
     var q: MBI = undefined;
     if (k.VirtualQuery(m.ptr, &q, @sizeOf(MBI)) == 0) return;
     if (q.Type == MEM_MAPPED) {
-        if (q.AllocationBase == @as(*const anyopaque, m.ptr)) {
-            forget(m.ptr);
-            _ = k.UnmapViewOfFile(m.ptr);
-        }
+        if (q.AllocationBase == @as(*const anyopaque, m.ptr)) _ = k.UnmapViewOfFile(m.ptr);
         return;
     }
     var e: MBI = undefined;
@@ -155,6 +105,10 @@ pub fn zeroPrivate(p: [*]align(page) u8, len: usize) void {
     if (k.VirtualFree(p, len, MEM_DECOMMIT) != 0) _ = k.VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE);
 }
 
+var locked_mu: std.atomic.Mutex = .unlocked;
+var locked_ranges: [16][2]usize = undefined;
+var locked_n: usize = 0;
+
 /// VirtualLock, growing the working-set minimum first (Windows' memlock limit).
 pub fn lock(p: [*]u8, len: usize) bool {
     const me = k.GetCurrentProcess();
@@ -163,7 +117,48 @@ pub fn lock(p: [*]u8, len: usize) bool {
     var fl: u32 = 0;
     if (k.GetProcessWorkingSetSizeEx(me, &lo, &hi, &fl) != 0)
         _ = k.SetProcessWorkingSetSizeEx(me, lo + len, @max(hi, lo + len) + (64 << 20), fl);
-    return k.VirtualLock(p, len) != 0;
+    if (k.VirtualLock(p, len) == 0) return false;
+    while (!locked_mu.tryLock()) {}
+    defer locked_mu.unlock();
+    if (locked_n < locked_ranges.len) {
+        locked_ranges[locked_n] = .{ @intFromPtr(p), @intFromPtr(p) +| len };
+        locked_n += 1;
+    }
+    return true;
+}
+
+fn overlapsLocked(a: usize, b: usize) bool {
+    while (!locked_mu.tryLock()) {}
+    defer locked_mu.unlock();
+    for (locked_ranges[0..locked_n]) |r| {
+        if (a < r[1] and b > r[0]) return true;
+    }
+    return false;
+}
+
+/// Give this process's working set back once, after load: the mapped files' pages read for
+/// the VRAM copies go to the standby list (available memory) and the load's private buffers,
+/// cold from here on, to the modified list. Locked ranges stay. Windows otherwise keeps it all
+/// in the working set, where it does not count as available memory.
+pub fn trimWorkingSet() void {
+    const max = std.math.maxInt(usize);
+    _ = k.SetProcessWorkingSetSizeEx(k.GetCurrentProcess(), max, max, 0);
+}
+
+/// Drop unlocked read-only file views from the working set (never touches private KV or locked ranges).
+pub fn trimViews() void {
+    var addr: usize = 0;
+    var q: MBI = undefined;
+    while (k.VirtualQuery(@ptrFromInt(addr), &q, @sizeOf(MBI)) != 0) {
+        if (q.RegionSize == 0) break;
+        const base = @intFromPtr(q.BaseAddress orelse break);
+        const end = base +| q.RegionSize;
+        if (q.State == MEM_COMMIT and q.Type == MEM_MAPPED and q.Protect == PAGE_READONLY and !overlapsLocked(base, end)) {
+            _ = k.VirtualUnlock(q.BaseAddress.?, q.RegionSize);
+        }
+        if (end <= addr) break;
+        addr = end;
+    }
 }
 
 var low: ?*anyopaque = null;

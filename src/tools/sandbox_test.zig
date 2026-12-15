@@ -2,6 +2,7 @@
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const sb = @import("sandbox.zig");
+const sf = @import("sandbox_files.zig");
 const t = std.testing;
 
 const Ws = struct {
@@ -25,6 +26,150 @@ const Ws = struct {
 
 fn has(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "sandbox_files: the walk never follows a symlink, even swapped in after snapshot" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // renameat2 (RENAME_EXCHANGE) is Linux's
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "outside");
+    try tmp.dir.createDirPath(t.io, "root/sub");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outside/f", .data = "outside secret" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root/sub/keep", .data = "keep" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(t.io, &root_buf)];
+    const root = try std.fmt.allocPrint(t.allocator, "{s}/root", .{base});
+    defer t.allocator.free(root);
+    const outside = try std.fmt.allocPrint(t.allocator, "{s}/outside", .{base});
+    defer t.allocator.free(outside);
+    var root_dir = try std.Io.Dir.cwd().openDir(t.io, root, .{ .iterate = true });
+    defer root_dir.close(t.io);
+    try root_dir.symLink(t.io, outside, "sub_link", .{});
+    // sub is a symlink to the outside dir from the start: snapshot must not see sub/f
+    try root_dir.deleteTree(t.io, "sub");
+    try root_dir.symLink(t.io, outside, "sub", .{});
+    var sarena = std.heap.ArenaAllocator.init(t.allocator);
+    defer sarena.deinit();
+    const snap = try sf.snapshot(sarena.allocator(), t.io, root);
+    if (snap.contains("sub/f")) return error.OutsideLeak;
+
+    // sub is a real dir at snapshot, then swapped for the symlink before changed()
+    try root_dir.deleteTree(t.io, "sub");
+    try root_dir.createDirPath(t.io, "sub");
+    try root_dir.writeFile(t.io, .{ .sub_path = "sub/keep", .data = "keep" });
+    const before = try sf.snapshot(sarena.allocator(), t.io, root);
+    // swap the real dir for the symlink atomically, between snapshot and changed
+    {
+        var nb: [256:0]u8 = undefined;
+        @memcpy(nb[0.."sub".len], "sub");
+        nb["sub".len] = 0;
+        var lb: [256:0]u8 = undefined;
+        @memcpy(lb[0.."sub_link".len], "sub_link");
+        lb["sub_link".len] = 0;
+        const rc = std.os.linux.renameat2(root_dir.handle, &nb, root_dir.handle, &lb, .{ .EXCHANGE = true });
+        try t.expect(std.os.linux.errno(rc) == .SUCCESS);
+    }
+    const ch = try sf.changed(t.allocator, t.io, root, before, 1 << 20);
+    defer sf.freeFiles(t.allocator, ch);
+    for (ch) |f| {
+        if (std.mem.eql(u8, f.name, "sub/f") or has(f.bytes, "outside secret")) return error.OutsideLeak;
+    }
+
+    // race: a thread flips sub <-> sub_link (symlink -> outside) while we snapshot;
+    // following the link at enter time would put sub/f (14 B, the outside size) in the map
+    try root_dir.writeFile(t.io, .{ .sub_path = "sub_link/f", .data = "inside!" });
+    // many entries first, so a walk lasts long enough for the flip to land mid-walk
+    try root_dir.createDirPath(t.io, "pad");
+    for (0..4000) |i| try root_dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(sarena.allocator(), "pad/f{d}", .{i}), .data = "x" });
+    const Flip = struct {
+        stop: *std.atomic.Value(bool),
+        fd: std.c.fd_t,
+        fn run(self: @This()) void {
+            var nb: [256:0]u8 = undefined;
+            @memcpy(nb[0.."sub".len], "sub");
+            nb["sub".len] = 0;
+            var lb: [256:0]u8 = undefined;
+            @memcpy(lb[0.."sub_link".len], "sub_link");
+            lb["sub_link".len] = 0;
+            while (!self.stop.load(.acquire)) {
+                _ = std.os.linux.renameat2(self.fd, &nb, self.fd, &lb, .{ .EXCHANGE = true });
+            }
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    const th = try std.Thread.spawn(.{}, Flip.run, .{Flip{ .stop = &stop, .fd = root_dir.handle }});
+    defer th.join();
+    defer stop.store(true, .release);
+    for (0..60) |_| {
+        var s2 = try sf.snapshot(sarena.allocator(), t.io, root);
+        defer s2.deinit(sarena.allocator());
+        var it2 = s2.iterator();
+        while (it2.next()) |kv| {
+            if ((std.mem.eql(u8, kv.key_ptr.*, "sub/f") or std.mem.eql(u8, kv.key_ptr.*, "sub_link/f")) and kv.value_ptr.size == "outside secret".len) return error.OutsideLeak;
+        }
+    }
+}
+
+test "sandbox_files: a same-size rewrite with its mtime restored still shows in changed" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.txt", .data = "old!" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var sarena = std.heap.ArenaAllocator.init(t.allocator);
+    defer sarena.deinit();
+    const before = try sf.snapshot(sarena.allocator(), t.io, root);
+    const st0 = try tmp.dir.statFile(t.io, "a.txt", .{});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.txt", .data = "new!" });
+    const apath = try std.fs.path.join(t.allocator, &.{ root, "a.txt" });
+    defer t.allocator.free(apath);
+    var f = try std.Io.Dir.openFileAbsolute(t.io, apath, .{});
+    defer f.close(t.io);
+    try f.setTimestamps(t.io, .{ .access_timestamp = if (st0.atime) |at| .{ .new = at } else .unchanged, .modify_timestamp = .{ .new = st0.mtime } });
+    const ch = try sf.changed(t.allocator, t.io, root, before, 1 << 20);
+    defer sf.freeFiles(t.allocator, ch);
+    try t.expectEqual(@as(usize, 1), ch.len);
+    try t.expectEqualStrings("a.txt", ch[0].name);
+    try t.expectEqualStrings("new!", ch[0].bytes);
+}
+
+fn fdCount() !usize {
+    var d = try std.Io.Dir.cwd().openDir(t.io, "/proc/self/fd", .{ .iterate = true });
+    defer d.close(t.io);
+    var n: usize = 0;
+    var it = d.iterate();
+    while (try it.next(t.io)) |_| n += 1;
+    return n - 1; // not counting `d` itself
+}
+
+test "sandbox_files: a cut walk leaks no directory fds" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // many small subdirs (empty files are cheap, hardlinks hit btrfs's 64k cap):
+    // >max_walk entries, so the walk breaks at the limit with dirs still open
+    try tmp.dir.createDirPath(t.io, "a");
+    var nb: [32]u8 = undefined;
+    var fb: [32]u8 = undefined;
+    for (0..200) |d| {
+        const dn = try std.fmt.bufPrint(&nb, "a/d{d}", .{d});
+        try tmp.dir.createDirPath(t.io, dn);
+        for (0..600) |i| {
+            const fnm = try std.fmt.bufPrint(&fb, "{s}/f{d}", .{ dn, i });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = fnm, .data = "x" });
+        }
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var sarena = std.heap.ArenaAllocator.init(t.allocator);
+    defer sarena.deinit();
+    const before_fds = try fdCount();
+    var cut = false;
+    _ = try sf.snapshotCut(sarena.allocator(), t.io, root, &cut);
+    try t.expect(cut);
+    try t.expectEqual(before_fds, try fdCount());
 }
 
 test "sandbox: hello in python and bash" {

@@ -34,9 +34,21 @@ pub const Remote = struct {
     /// approvals last one turn. Set lazily by ensureConvId (body() calls it).
     conv_id_buf: [32]u8 = undefined,
     conv_id: []const u8 = "",
+    /// Resumed stored conversation id: sent as zinc_conversation instead of the nonce.
+    resumed_conv_id: ?[]const u8 = null,
+
+    /// conv_id's own copy of a resumed id: the Chat frees its conv_id on /clear or /history.
+    resumed_buf: [80]u8 = undefined,
 
     pub fn ensureConvId(r: *Remote) void {
         if (r.conv_id.len > 0) return;
+        if (r.resumed_conv_id) |id| {
+            if (id.len > 0 and id.len <= r.resumed_buf.len) {
+                @memcpy(r.resumed_buf[0..id.len], id);
+                r.conv_id = r.resumed_buf[0..id.len];
+                return;
+            }
+        }
         var seed: [8]u8 = undefined;
         std.Io.Threaded.global_single_threaded.io().random(&seed);
         const n = std.mem.readInt(u64, &seed, .little);
@@ -388,6 +400,41 @@ test "a stream that drops before [DONE] is an error" {
     defer s.out.deinit(gpa);
     try std.testing.expectError(error.Server, s.run(fds[0]));
     try std.testing.expect(std.mem.indexOf(u8, r.err_msg, "before [DONE]") != null);
+}
+
+test "B7: body() sends the resumed conversation id, not a nonce" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = Convo.init(gpa);
+    defer c.deinit();
+    try c.add(.{ .role = .user, .content = "hi" });
+    var r: Remote = .{ .gpa = gpa, .port = 1, .resumed_conv_id = "c-resumed-1" };
+    const b = try r.body(a, &c);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, b, .{});
+    try std.testing.expectEqualStrings("c-resumed-1", v.object.get("zinc_conversation").?.string);
+    // the id is copied: the Chat frees its conv_id on /clear or /history N, and the
+    // next turn must not send freed bytes (simulated: the source is overwritten)
+    var src = "c-resumed-2".*;
+    var r3: Remote = .{ .gpa = gpa, .port = 1, .resumed_conv_id = &src };
+    _ = try r3.body(a, &c);
+    @memset(&src, 0xaa);
+    const b3 = try r3.body(a, &c);
+    const v3 = try std.json.parseFromSliceLeaky(std.json.Value, a, b3, .{});
+    try std.testing.expectEqualStrings("c-resumed-2", v3.object.get("zinc_conversation").?.string);
+    // with conv_id cleared (g5-headless-optional-clear.patch does it in Chat.newConversation),
+    // the next turn names the newly resumed conversation
+    r3.conv_id = "";
+    r3.resumed_conv_id = "c-other";
+    const b4 = try r3.body(a, &c);
+    const v4 = try std.json.parseFromSliceLeaky(std.json.Value, a, b4, .{});
+    try std.testing.expectEqualStrings("c-other", v4.object.get("zinc_conversation").?.string);
+    // without a resumed id a per-process nonce is still minted and stable
+    var r2: Remote = .{ .gpa = gpa, .port = 1 };
+    const b2 = try r2.body(a, &c);
+    const v2 = try std.json.parseFromSliceLeaky(std.json.Value, a, b2, .{});
+    try std.testing.expect(std.mem.startsWith(u8, v2.object.get("zinc_conversation").?.string, "chatremote-"));
 }
 
 test "remote conversation ids are distinct and never the fallback" {

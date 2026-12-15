@@ -23,10 +23,13 @@ typedef const void *A; /* allocation callbacks (always NULL) */
     X(VkResult, vkEnumerateDeviceExtensionProperties, (PD, const char *, uint32_t *, VkExtensionProperties *))         \
     X(VkResult, vkEnumeratePhysicalDevices, (VkInstance, uint32_t *, PD *))                                            \
     X(VkResult, vkCreateDevice, (PD, const VkDeviceCreateInfo *, A, VkDevice *))                                       \
+    X(void, vkDestroyInstance, (VkInstance, A))                                                                        \
     X(VkResult, vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR, (PD, uint32_t *, VkCooperativeMatrixPropertiesKHR *)) \
     X(PFN_vkVoid, vkGetDeviceProcAddr, (VkDevice, const char *))
 #define DFNS(X)                                                                                                        \
     X(void, vkGetDeviceQueue, (VkDevice, uint32_t, uint32_t, VkQueue *))                                               \
+    X(VkResult, vkDeviceWaitIdle, (VkDevice))                                                                          \
+    X(void, vkDestroyDevice, (VkDevice, A))                                                                            \
     X(VkResult, vkCreateBuffer, (VkDevice, const VkBufferCreateInfo *, A, VkBuffer *))                                 \
     X(void, vkDestroyBuffer, (VkDevice, VkBuffer, A))                                                                  \
     X(void, vkGetBufferMemoryRequirements, (VkDevice, VkBuffer, VkMemoryRequirements *))                               \
@@ -41,7 +44,6 @@ typedef const void *A; /* allocation callbacks (always NULL) */
     X(VkResult, vkCreateCommandPool, (VkDevice, const VkCommandPoolCreateInfo *, A, VkCommandPool *))                  \
     X(void, vkDestroyCommandPool, (VkDevice, VkCommandPool, A))                                                        \
     X(VkResult, vkAllocateCommandBuffers, (VkDevice, const VkCommandBufferAllocateInfo *, CB *))                       \
-    X(void, vkFreeCommandBuffers, (VkDevice, VkCommandPool, uint32_t, const CB *))                                     \
     X(VkResult, vkBeginCommandBuffer, (CB, const VkCommandBufferBeginInfo *))                                          \
     X(VkResult, vkEndCommandBuffer, (CB))                                                                              \
     X(VkResult, vkResetCommandBuffer, (CB, uint32_t))                                                                  \
@@ -70,12 +72,13 @@ static VkInstance inst;
 static VkPhysicalDevice pds[16], pd;
 static int npd, cur = -1;
 static VkDevice dev;
-static VkQueue queue;
-static uint32_t qfam, ts_bits;
+static VkQueue queue, xfer_queue;
+static uint32_t qfam, xfer_fam, ts_bits, xfer_ts_bits;
 static VkPhysicalDeviceProperties2 props;
 static VkPhysicalDeviceMemoryProperties2 memp;
 static uint32_t sg_min, sg_max, sg_size, sg_stages;
-static bool has_dot, has_sgctl, has_budget, has_coop, has_hostmem, has_bf16, sg32;
+static bool has_dot, has_sgctl, has_budget, has_coop, has_coop_f16, has_hostmem, has_bf16, sg32;
+static bool isa_on; /* ZINC_VK_ISA asked and the driver offers pipeline executable properties */
 static uint32_t coop_k; /* int8 cooperative matrices 16 x 16 x coop_k (16 or 32), when has_coop */
 static uint64_t host_align;
 static char driver[256];
@@ -208,23 +211,27 @@ static uint32_t pick_type(uint32_t bits, uint32_t want, uint32_t prefer) {
     return UINT32_MAX;
 }
 
-/* the K of a subgroup-scope int8 x int8 -> int32 16 x 16 x K cooperative matrix (32 preferred), or 0 */
-static uint32_t coop_int8_k(void) {
+/* probe subgroup-scope cooperative matrices: int8 16x16xK (32 preferred) and fp16->fp32 16x16x16 */
+static uint32_t coop_probe(bool *f16_ok) {
     uint32_t n = 0, k = 0;
+    *f16_ok = false;
     if (!vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR || vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pd, &n, NULL) != 0) return 0;
     VkCooperativeMatrixPropertiesKHR *c = calloc(n ? n : 1, sizeof *c);
     for (uint32_t i = 0; i < n; i++) c[i].sType = ST_COOPERATIVE_MATRIX_PROPERTIES;
     if (vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pd, &n, c) == 0)
-        for (uint32_t i = 0; i < n; i++)
+        for (uint32_t i = 0; i < n; i++) {
+            if (c[i].saturatingAccumulation || c[i].scope != SCOPE_SUBGROUP) continue;
             if (c[i].MSize == 16 && c[i].NSize == 16 && (c[i].KSize == 16 || c[i].KSize == 32) && c[i].AType == COMPONENT_SINT8 &&
-                c[i].BType == COMPONENT_SINT8 && c[i].CType == COMPONENT_SINT32 && c[i].ResultType == COMPONENT_SINT32 &&
-                !c[i].saturatingAccumulation && c[i].scope == SCOPE_SUBGROUP && c[i].KSize > k)
+                c[i].BType == COMPONENT_SINT8 && c[i].CType == COMPONENT_SINT32 && c[i].ResultType == COMPONENT_SINT32 && c[i].KSize > k)
                 k = c[i].KSize;
+            if (c[i].MSize == 16 && c[i].NSize == 16 && c[i].KSize == 16 && c[i].AType == COMPONENT_FLOAT16 &&
+                c[i].BType == COMPONENT_FLOAT16 && c[i].CType == COMPONENT_FLOAT32 && c[i].ResultType == COMPONENT_FLOAT32)
+                *f16_ok = true;
+        }
     free(c);
     return k;
 }
 
-static bool isa_on; /* ZINC_VK_ISA: pipeline executable properties enabled */
 static bool make_device(void) {
     VkPhysicalDeviceVulkan11Features f11 = { ST_VULKAN_1_1_FEATURES, NULL, {0} };
     VkPhysicalDeviceVulkan12Features f12 = { ST_VULKAN_1_2_FEATURES, &f11, {0} };
@@ -244,8 +251,10 @@ static bool make_device(void) {
     has_sgctl = v13 && f13.f[F13_subgroupSizeControl];
     sg32 = has_sgctl && sg_min <= 32 && sg_max >= 32 && (sg_stages & SHADER_STAGE_COMPUTE);
     /* the coop kernels take a subgroup as 32 lanes and use the Vulkan memory model */
-    coop_k = coop_ext && fc.f[0] && f12.f[F12_vulkanMemoryModel] && (sg32 || sg_size == 32) && !getenv("ZINC_VK_NO_COOP") ? coop_int8_k() : 0;
+    bool f16_ok = false;
+    coop_k = coop_ext && fc.f[0] && f12.f[F12_vulkanMemoryModel] && (sg32 || sg_size == 32) && !getenv("ZINC_VK_NO_COOP") ? coop_probe(&f16_ok) : 0;
     has_coop = coop_k != 0;
+    has_coop_f16 = f16_ok;
     has_bf16 = has_ext(pd, "VK_KHR_shader_bfloat16");
     /* enable only what the kernels use */
     VkPhysicalDeviceFeatures2 e = { ST_FEATURES_2, NULL, {0} };
@@ -260,21 +269,21 @@ static bool make_device(void) {
     e13.f[F13_subgroupSizeControl] = has_sgctl, e13.f[F13_computeFullSubgroups] = v13 && f13.f[F13_computeFullSubgroups];
     e13.f[F13_shaderIntegerDotProduct] = has_dot;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR ec = { ST_COOPERATIVE_MATRIX_FEATURES, e.pNext, { 1, 0 } };
-    if (has_coop) {
+    if (has_coop || has_coop_f16) {
         e.pNext = &ec;
         e12.f[F12_vulkanMemoryModel] = 1, e12.f[F12_vulkanMemoryModelDeviceScope] = f12.f[F12_vulkanMemoryModelDeviceScope];
     }
+    /* ZINC_VK_ISA=<dir> (diagnostic): ask the driver for pipeline executable properties;
+       skipped cleanly when it does not offer them (isa_dump in vulkan_kern.c). */
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR ep = { ST_PEXEC_FEATURES, NULL, 1 };
+    const char *iv = getenv("ZINC_VK_ISA");
+    if (iv && *iv && strcmp(iv, "0") && has_ext(pd, "VK_KHR_pipeline_executable_properties")) isa_on = true;
+    if (isa_on) ep.pNext = e.pNext, e.pNext = (void *)&ep;
     const char *exts[5];
     uint32_t ne = 0;
-    /* ZINC_VK_ISA=dir (diagnostic): the driver's per-pipeline statistics and ISA (vulkan_kern.c) */
-    struct { uint32_t sType; const void *pNext; VkBool32 on; } pexec = { 1000269000u, NULL, 1 };
-    if (getenv("ZINC_VK_ISA") && has_ext(pd, "VK_KHR_pipeline_executable_properties")) {
-        exts[ne++] = "VK_KHR_pipeline_executable_properties";
-        pexec.pNext = e.pNext, e.pNext = (void *)&pexec;
-        isa_on = true;
-    }
+    if (isa_on) exts[ne++] = "VK_KHR_pipeline_executable_properties";
     if ((has_budget = has_ext(pd, "VK_EXT_memory_budget"))) exts[ne++] = "VK_EXT_memory_budget";
-    if (has_coop) exts[ne++] = "VK_KHR_cooperative_matrix";
+    if (has_coop || has_coop_f16) exts[ne++] = "VK_KHR_cooperative_matrix";
     if ((has_hostmem = has_ext(pd, "VK_EXT_external_memory_host") && !getenv("ZINC_VK_NO_IMPORT"))) {
         exts[ne++] = "VK_EXT_external_memory_host";
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { ST_EXTERNAL_MEMORY_HOST_PROPERTIES, NULL, 0 };
@@ -295,13 +304,29 @@ static bool make_device(void) {
             }
     if (qfam == UINT32_MAX) return false;
     ts_bits = qf[qfam].timestampValidBits;
+    xfer_fam = UINT32_MAX;
+    xfer_queue = NULL;
+    xfer_ts_bits = 0;
+    if (!getenv("ZINC_VK_NO_XFERQ")) {
+        for (uint32_t i = 0; i < nq; i++)
+            if ((qf[i].queueFlags & QUEUE_TRANSFER) && !(qf[i].queueFlags & (QUEUE_GRAPHICS | QUEUE_COMPUTE))) {
+                xfer_fam = i;
+                xfer_ts_bits = qf[i].timestampValidBits;
+                break;
+            }
+    }
     float prio = 1.f;
-    VkDeviceQueueCreateInfo qi = { ST_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qfam, 1, &prio };
-    VkDeviceCreateInfo di = { ST_DEVICE_CREATE_INFO, &e, 0, 1, &qi, 0, NULL, ne, exts, NULL };
+    VkDeviceQueueCreateInfo qi[2] = {
+        { ST_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qfam, 1, &prio },
+        { ST_DEVICE_QUEUE_CREATE_INFO, NULL, 0, xfer_fam != UINT32_MAX ? xfer_fam : 0, 1, &prio },
+    };
+    uint32_t nqi = xfer_fam != UINT32_MAX ? 2u : 1u;
+    VkDeviceCreateInfo di = { ST_DEVICE_CREATE_INFO, &e, 0, nqi, qi, 0, NULL, ne, exts, NULL };
     if (vkCreateDevice(pd, &di, NULL, &dev) != 0) return dev = NULL, false;
 #define DLOAD(r, fn, args) fn = (r(*) args)vkGetDeviceProcAddr(dev, #fn);
     DFNS(DLOAD)
     vkGetDeviceQueue(dev, qfam, 0, &queue);
+    if (xfer_fam != UINT32_MAX) vkGetDeviceQueue(dev, xfer_fam, 0, &xfer_queue);
     return true;
 }
 
@@ -310,7 +335,25 @@ static bool make_device(void) {
 #include "vulkan_kern.c"
 
 /* ---- device ---- */
+/* tear down Vulkan device and instance before libc unloads driver DSOs so background compiler threads join cleanly */
+static void vk_atexit(void) {
+    if (!dev) return;
+    lock(&mu);
+    if (dev) {
+        idle_locked();
+        if (vkDeviceWaitIdle) vkDeviceWaitIdle(dev);
+        if (vkDestroyDevice) vkDestroyDevice(dev, NULL);
+        dev = NULL;
+    }
+    if (inst && vkDestroyInstance) {
+        vkDestroyInstance(inst, NULL);
+        inst = NULL;
+    }
+    unlock(&mu);
+}
+
 bool zinc_vk_init(int ordinal) {
+    static bool exit_hooked;
     lock(&mu);
     bool ok = dev && ordinal == cur;
     if (!dev && open_instance() && ordinal >= 0 && ordinal < npd) {
@@ -336,6 +379,10 @@ bool zinc_vk_init(int ordinal) {
                 if (eager <= 0) eager = 1 << 30;
                 def = stream_new();
                 ok = def != NULL;
+                if (ok && !exit_hooked) {
+                    exit_hooked = true;
+                    atexit(vk_atexit);
+                }
             }
         }
     }

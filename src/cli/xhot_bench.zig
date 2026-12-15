@@ -209,8 +209,8 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
         c.trunk_us = tu;
         try out.print("modelled, {d} layers, trunk {d:.1} us a token; eg and ms a chunk: id order (today), hottest first by the profile, as xpf runs (profile, chunk before, faster order a layer), that with skip; experts routed in a chunk\n", .{ L, tu });
         for ([_]usize{ 256, 512, 1024, 2048, 4096 }) |n| {
-            const eu = xc.pick(c, s, uni, idl, n, 32, .id);
-            const ep = xc.pick(c, s, psc, prk, n, 32, .hot);
+            const eu = xc.pick(c, s, uni, idl, n, 32, .id, 0);
+            const ep = xc.pick(c, s, psc, prk, n, 32, .hot, 0);
             var t = [4]f64{ 0, 0, 0, 0 };
             var routed: f64 = 0;
             var hot: usize = 0;
@@ -228,30 +228,30 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
                     xhot.rankOf(sc, ark[l * E ..][0..E]);
                     xc.shares(sc, id, 1, asc[l * E ..][0..E]);
                 }
-                const ea = xc.pick(c, s, asc, ark, n, 32, .auto);
+                const ea = xc.pick(c, s, asc, ark, n, 32, .auto, 0);
                 for (0..L) |l| {
                     if (w + step > sb[l].len) continue;
                     countWin(sb[l][w..][0..step], E, cw);
                     xc.shares(cw, id, 1, m);
-                    t[0] += xc.layerMs(c, s, m, n, eu, (eu + 31) / 32);
+                    t[0] += xc.layerMs(c, s, m, n, eu, (eu + 31) / 32, 0);
                     const pr = prk[l * E ..][0..E];
                     for (mr, pr) |*v, e| v.* = m[e];
-                    t[1] += xc.layerMs(c, s, mr, n, ep, xc.runsOf(pr, ep, 32));
+                    t[1] += xc.layerMs(c, s, mr, n, ep, xc.runsOf(pr, ep, 32), 0);
                     const ar = ark[l * E ..][0..E];
-                    const lb = xc.layerBest(c, s, asc[l * E ..][0..E], ar, n, ea, 32, .auto);
+                    const lb = xc.layerBest(c, s, asc[l * E ..][0..E], ar, n, ea, 32, .auto, 0);
                     const lh = lb.hot;
                     var ahead: f64 = 0;
                     if (lh) {
                         for (mr, ar) |*v, e| v.* = m[e];
-                        ahead = xc.layerMs(c, s, mr, n, ea, xc.runsOf(ar, ea, 32));
+                        ahead = xc.layerMs(c, s, mr, n, ea, xc.runsOf(ar, ea, 32), 0);
                         hot += 1;
-                    } else ahead = xc.layerMs(c, s, m, n, ea, (ea + 31) / 32);
+                    } else ahead = xc.layerMs(c, s, m, n, ea, (ea + 31) / 32, 0);
                     t[2] += ahead;
                     // skip: the order from the chunk before's odds, scored on this chunk's routing
                     const je = xc.earlyPieces(c, s, n, ea, 32, null);
                     const early = @min(ea, 32 * je);
                     xc.odds(prev[l * E ..][0..E], asc[l * E ..][0..E], n, tb.k, od);
-                    const sk = xc.skipBest(c, s, asc[l * E ..][0..E], od, ar, n, ea, 32, je, .auto, null);
+                    const sk = xc.skipBest(c, s, asc[l * E ..][0..E], od, ar, n, ea, 32, je, .auto, null, 0);
                     const sh = sk.hot;
                     if (sh) xhot.split(ar, early, ea, pl) else for (pl, 0..) |*v, e| v.* = @intCast(e);
                     for (mp, pp, pl) |*v, *q, e| {
@@ -260,7 +260,7 @@ fn gain(a: std.mem.Allocator, h: *const xhot.Hot, tb: *const rt.Trace, out: *std
                     }
                     const rs = xc.runsSkip(pl, pp, early, ea, 32);
                     // skip where the model has it faster, as xpf decides
-                    t[3] += if (sk.ms < lb.ms) xc.layerSkipMs(c, s, mp, pp, n, ea, early, 32, rs[0], rs[1], null) else ahead;
+                    t[3] += if (sk.ms < lb.ms) xc.layerSkipMs(c, s, mp, pp, n, ea, early, 32, rs[0], rs[1], null, 0) else ahead;
                     hot_s += @intFromBool(sk.ms < lb.ms);
                     for (cw) |v| routed += @floatFromInt(@intFromBool(v > 0));
                     @memcpy(prev[l * E ..][0..E], cw);

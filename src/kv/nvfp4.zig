@@ -114,13 +114,13 @@ pub fn decodeRow(row: []const u8, out: []f32) void {
     decode(row[0 .. n / 2], row[n / 2 ..][0 .. n / blk], rowG(row), out);
 }
 
-const V16 = @Vector(16, f32);
+pub const V16 = @Vector(16, f32);
 
 const U16 = @Vector(16, u32);
 
 /// The 16 E2M1 values of one block, unscaled: e2m1Decode's values built as f32 bits in
 /// SIMD lanes (exponent e = m >> 1, mantissa bit m & 1; e = 0 is 0 or 0.5), not one by one.
-fn block(q: *const [blk / 2]u8) V16 {
+pub fn block(q: *const [blk / 2]u8) V16 {
     const b: @Vector(8, u8) = q.*;
     const lo = b & @as(@Vector(8, u8), @splat(15));
     const hi = b >> @as(@Vector(8, u3), @splat(4));

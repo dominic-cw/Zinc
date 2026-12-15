@@ -156,6 +156,16 @@ window is its own file (`DOMAIN-NNN.topk`, magic `Q4ZT`), written to `.new` and 
 when done. A stopped dump resumes at the first missing window. Put it on disk
 (`~/data/zinc-scratch`), not `/tmp`, which is RAM.
 
+For a decision between two candidates, paired mode scores both on the same cached
+rows (`--experts-a`/`--experts-b`, or one file under two `--env-a`/`--env-b` switches
+such as `ZINC_KV`): per-domain and pooled mean KL for each, the per-row delta B−A
+with a paired bootstrap 95% interval (fixed seed, 2,000 resamples; a window-block
+interval rides along), and the top-1 delta, as a table and JSON (`zinc-paired-kl/1`).
+`--rows N` caps the rows a domain (default 65,536, sized in docs/04 so a 0.005 KL
+delta resolves; `0` = every cached row). The quick `--ref-topk` gate stays the CI
+default; paired mode is for choosing. It refuses the GPU, whose expert state would
+go stale when the candidates swap.
+
 KL(P‖Q) is summed over the reference's top k, plus one tail term for the rest of the
 mass: p_tail log(p_tail / q_tail). By the log-sum inequality this is a **lower bound**
 on the full KL. With k = vocab it equals the full KL (a unit test checks both). The

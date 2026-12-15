@@ -25,7 +25,7 @@ test "every descriptor shape has its kernels in both PTX builds" {
     inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
         inline for (descr.all) |d| {
             inline for (comptime d.shapes()) |s| {
-                for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| {
+                for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8, .q4q8 }) |f| {
                     for (spec.choices(f, s.cols)) |t| {
                         inline for ([_][]const u8{ "mvs", "mms" }) |kind| {
                             var buf: [64]u8 = undefined;
@@ -42,7 +42,7 @@ test "every descriptor shape has its kernels in both PTX builds" {
 test "every (width, T, RW) matvec is in both PTX builds" {
     inline for (.{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
         inline for (descr.all) |d| inline for (comptime d.widths()) |w| {
-            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8 }) |f| for (spec.choices(f, w)) |t| for (spec.rwChoices(f, w, t)) |rw| {
+            for ([_]spec.Fmt{ .q8q8, .q8g, .bf16, .q6q8, .q4q8 }) |f| for (spec.choices(f, w)) |t| for (spec.rwChoices(f, w, t)) |rw| {
                 var buf: [64]u8 = undefined;
                 const name = if (rw > 1)
                     try std.fmt.bufPrint(&buf, ".entry mvs_{s}_{d}_{d}_r{d}(", .{ @tagName(f), w, t, rw })
@@ -86,6 +86,22 @@ fn mixes(a: std.mem.Allocator, ptx: []const u8) !std.StringHashMapUnmanaged(Mix)
         };
     }
     return m;
+}
+
+test "the one-block-per-SM kernels stay at half threads with two blocks an SM" {
+    // D4 (audits/1211-gpu.md): 32 blocks x 1024/512 threads is 1.6 waves on 20 SMs;
+    // __launch_bounds__(512, 2) / (256, 2) in matvec.cu puts them in one wave. A rebuild
+    // that loses the bounds (stale PTX) must fail here. (k_gdn_head1n stays at 512: its
+    // 64 registers already fit two blocks an SM.)
+    for ([_][]const u8{ @embedFile("../gpu/matvec.ptx"), @embedFile("../gpu/matvec_sm61.ptx") }) |ptx| {
+        for ([_][2][]const u8{ .{ "k_hc_up_mix", ".maxntid 512" }, .{ "k_gdn_conv_head1n", ".maxntid 256" } }) |e| {
+            var buf: [64]u8 = undefined;
+            const at = std.mem.indexOf(u8, ptx, try std.fmt.bufPrint(&buf, ".entry {s}(", .{e[0]})) orelse return error.NoKernel;
+            const seg = ptx[at..][0..@min(2000, ptx.len - at)];
+            try testing.expect(std.mem.indexOf(u8, seg, e[1]) != null);
+            try testing.expect(std.mem.indexOf(u8, seg, ".minnctapersm 2") != null);
+        }
+    }
 }
 
 test "the sm_61 PTX keeps nvcc's 16-byte loads and inlining in the matvecs and GEMMs" {
@@ -148,7 +164,8 @@ test "the sm_61 PTX keeps nvcc's wide loads and inlining in the decode kernels" 
     }
     for ([_][]const u8{ "k_xe_mv", "k_xloop_mv" }) |k| {
         const got = try wide(@embedFile("../gpu/matvec_sm61.ptx"), k);
-        try testing.expect(got[0] >= 60 and got[1] >= 88 and got[2] == 0);
+        // v4 counts as 2x v2 (clang upgrades some v2 + scalar pairs to v4)
+        try testing.expect(got[0] >= 60 and got[0] * 2 + got[1] >= 60 * 2 + 88 and got[2] == 0);
     }
 }
 
@@ -161,7 +178,7 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, fmt: spec.Fmt, rows: 
         .q8q8 => try gpu.uploadQ8(m),
         .q8g => try gpu.uploadQ8G(m, 5, true),
         .bf16 => try gpu.upload(m),
-        .q6q8 => unreachable, // (q6_dispatch_test)
+        .q6q8, .q4q8 => unreachable, // (q6_dispatch_test)
     }
     const xh = try a.alloc(f32, cols);
     for (xh) |*v| v.* = rnd.floatNorm(f32);

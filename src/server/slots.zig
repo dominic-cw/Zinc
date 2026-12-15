@@ -27,8 +27,6 @@ pub const Settings = struct {
     gpu: @FieldType(engine.State, "gpu") = null,
     dev: @FieldType(engine.State, "dev") = null,
     prefill_chunk: usize = 512,
-    /// A block drafter's taps (DFlash2, one session): the session's state writes them.
-    taps: ?*@import("../engine/taps.zig").Taps = null,
     /// Saved conversations: idle, evicted and shut-down slots go there (Session.saveConv).
     conv: @FieldType(Session, "conv") = null,
     /// The shared prefix cache (serial serving; the scheduler has its own) and <|im_start|>.
@@ -191,7 +189,14 @@ pub const Slots = struct {
                 if (h > 0 and imagesMatch(x, images, h, spans)) h else 0,
                 if (p > 0 and imagesMatch(x, images, p, snap_spans)) p else 0,
             );
-            if (spec and n == 0) { // a draft's home slot: the one sharing the longest history prefix
+            if (n == 0 and !spec) { // no exact extension: the slot sharing the longest common
+                // prefix (a rewritten early turn) still wins over a free one, so the
+                // periodic prefix cache can restore that shared part instead of
+                // re-prefilling it; drafts keep their home-slot rule below
+                const l = @max(Session.lcp(x.history.items, prompt), Session.lcp(x.snap_tokens.items, prompt));
+                if (l > 0 and imagesMatch(x, images, l, spans) and (x.snap == null or imagesMatch(x, images, l, snap_spans)))
+                    n = l;
+            } else if (spec and n == 0) { // a draft's home slot: the one sharing the longest history prefix
                 const l = @max(Session.lcp(x.history.items, prompt), Session.lcp(x.snap_tokens.items, prompt));
                 if (l > 0) n = l;
             }
@@ -202,7 +207,24 @@ pub const Slots = struct {
             if (lru == null or self.stats[i].used < self.stats[lru.?].used) lru = i;
         }
         if (spec and best == null and free == null) return error.NoRoom; // no one's slot to take
-        const i = best orelse free orelse lru orelse return error.AllBusy;
+        // a diverged prompt's LCP pick only stands as best when this request would
+        // otherwise evict: with a free slot to take, the free slot wins and the
+        // shared part comes from the prefix cache either way
+        const lcp_only = !spec and best != null and best_len < prompt.len and
+            !extendsExact(self.sessions[best.?].?.history.items, prompt) and
+            !extendsExact(self.sessions[best.?].?.snap_tokens.items, prompt);
+        // Under a tight budget the LCP slot must not stand either: enforce() would
+        // evict a second (LRU) conversation to make this one's room, so the LRU
+        // victim is taken instead, exactly as before this pick existed.
+        const per0 = if (lcp_only) perConversation(self.model, 1) - perConversation(self.model, 0) else 0;
+        const snap0 = if (lcp_only) (if (self.sessions[best.?]) |*x| (if (x.snap == null) stateBytes(x) else 0) else 0) else 0;
+        const tight = lcp_only and free == null and self.usedBytes() +| (prompt.len - best_len) * per0 +| snap0 > self.budget;
+        const i = if (lcp_only and free != null)
+            free.?
+        else if (tight and lru != null)
+            lru.?
+        else
+            best orelse free orelse lru orelse return error.AllBusy;
         if (spec) { // room for the prefill without evicting anyone, in budget and in RAM
             const per = perConversation(self.model, 1) - perConversation(self.model, 0);
             const snap = if (self.sessions[i]) |*x| (if (x.snap == null) stateBytes(x) else 0) else 2 * recurrentBytes(self.model);
@@ -271,7 +293,6 @@ pub const Slots = struct {
         s.st.dev = c.dev;
         s.st.trunk = c.dev;
         s.st.prefill_chunk = c.prefill_chunk;
-        s.st.taps = c.taps;
         return s;
     }
 
@@ -285,16 +306,12 @@ pub const Slots = struct {
         st.* = .{ .live = true, .tokens = s.history.items.len, .kv_bytes = kv, .state_bytes = fixed, .reused = s.reused_tokens, .requests = st.requests + 1, .used = st.used, .used_ns = nowNs(), .gen = s.tokens_generated, .reuses = s.prefix_reuses, .loads = s.disk_loads };
     }
 
-    /// Evict every idle conversation but `keep` (each saved first, so its next turn reads it
-    /// back): a request refused for RAM gets what the idle ones held. Returns how many went.
-    pub fn evictIdle(self: *Slots, keep: usize) usize {
-        var n: usize = 0;
-        for (self.sessions, 0..) |s, i| {
-            if (s == null or i == keep or self.busy[i]) continue;
-            self.evict(i);
-            n += 1;
-        }
-        return n;
+    /// Evict slot i, not being served (saved first, as every eviction): the scheduler's
+    /// room for a request (kv_share.zig). false: busy or empty.
+    pub fn dropIdle(self: *Slots, i: usize) bool {
+        if (self.sessions[i] == null or self.processing(i)) return false;
+        self.evict(i);
+        return true;
     }
 
     fn evict(self: *Slots, i: usize) void {
@@ -365,6 +382,14 @@ pub const Slots = struct {
             n += kvBytes(x) + stateBytes(x);
         };
         return n;
+    }
+
+    /// Room for `extra` more bytes on slot `keep` (a reply growing): idle conversations go
+    /// first, as for a prompt (pick), with enforce's side-request exception (`keep_tokens`:
+    /// the slot's history now, as release() judges it). The bytes left under the budget after.
+    pub fn makeRoom(self: *Slots, keep: usize, extra: usize, keep_tokens: ?usize) usize {
+        self.enforce(keep, extra, keep_tokens);
+        return self.budget -| self.usedBytes();
     }
 
     /// Evict least recently used slots other than `keep` while they and `extra` bytes to
@@ -452,6 +477,11 @@ fn imagesMatch(s: *const Session, images: []const Image, upto: usize, spans: usi
 }
 
 /// prefix.len if it starts prompt (an exact retry included), else 0.
+/// Whether saved `prefix` is a prefix of `prompt` (an exact extension or retry).
+fn extendsExact(prefix: []const u32, prompt: []const u32) bool {
+    return prefix.len > 0 and prefix.len <= prompt.len and std.mem.eql(u32, prefix, prompt[0..prefix.len]);
+}
+
 fn prefixLen(prefix: []const u32, prompt: []const u32) usize {
     if (prefix.len == 0 or prefix.len > prompt.len) return 0;
     return if (std.mem.eql(u32, prefix, prompt[0..prefix.len])) prefix.len else 0;
@@ -512,12 +542,11 @@ pub fn knownRam(io: std.Io) ?u64 {
     return if (r == std.math.maxInt(usize)) null else r;
 }
 
-/// MemAvailable from /proc/meminfo in bytes (unknown: the most there could be); on
-/// Windows and macOS the OS's own count (os.macMem), as kv_room reads it: without it the
-/// budget was "unknown", sessions and the prefix cache were never trimmed for RAM, and
-/// kv_room refused the live conversation for the RAM they held.
+/// Available RAM in bytes (Windows/macOS via os.macMem, Linux via /proc/meminfo; unknown: maxInt).
 pub fn availableRam(io: std.Io) usize {
-    if (@import("../sys/os.zig").macMem()) |m| return @intCast(m.avail -| @import("../engine/warm.zig").pendingBytes());
+    if (@import("../sys/os.zig").macMem()) |m| {
+        return @as(usize, @intCast(@min(m.avail, std.math.maxInt(usize)))) -| @import("../engine/warm.zig").pendingBytes();
+    }
     var buf: [4096]u8 = undefined;
     const raw = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buf) catch return std.math.maxInt(usize);
     var lines = std.mem.splitScalar(u8, raw, '\n');

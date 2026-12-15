@@ -38,16 +38,6 @@ pub fn split(b: *BatchDev, m: *const Model, items: []const Item) ?usize {
     if (!b.pingpong or items.len < 2 or b.d.dfr != null or handoff.sync) return null;
     const h = items.len / 2;
     const c = &m.cfg;
-    // every layer's experts resident (routed on the GPU): no CPU half to overlap, only the
-    // handoffs' waits (3 streams measured 71 tok/s with ping-pong, 87 without)
-    if (b.d.xc) |x| {
-        var all = true;
-        for (m.layers, 0..) |*l, li| if (l.moe.bp != null and !x.resident(li)) {
-            all = false;
-            break;
-        };
-        if (all) return null;
-    }
     var rows: [2]usize = .{ 0, 0 };
     for (items, 0..) |it, i| rows[@intFromBool(i >= h)] += it.tokens.len;
     const most = @max(rows[0], rows[1]);
@@ -88,7 +78,7 @@ fn trunk(b: *BatchDev, m: *const Model, parts: [2]Part, h: usize, li: usize, swa
     const d = b.d;
     const c = &m.cfg;
     const p = parts[h];
-    try br.trunk(b, m, p, li, swap, saved);
+    try br.trunk(b, m, p, li, swap, saved, null);
     const v = br.view(&d.pf, c, p.r0);
     const host = landing(b, c, p, h);
     switch (br.needs(b, m, p, li)) {

@@ -104,9 +104,13 @@ extern "C" __global__ void __launch_bounds__(128) k_gdn_head_t128(const float *S
         if (treeStart(t, tree) == t)
 #pragma unroll
             for (int i = 0; i < 128; i++) c[i] = j < dv ? S[i * dv + j] : 0.f;
-        __syncthreads();
-        sq[j] = row[(h / rep) * 128 + j];
-        sk[j] = row[key_dim + (h / rep) * 128 + j];
+        float qv = row[(h / rep) * 128 + j];
+        float kv = row[key_dim + (h / rep) * 128 + j];
+        // inline q/k l2norm matching k_l2norm_n (128 threads, blockSum) bit for bit
+        float inv_q = 0.08838834764831845f * rsqrtf(blockSum(qv * qv) + 1e-6f);
+        float inv_k = rsqrtf(blockSum(kv * kv) + 1e-6f);
+        sq[j] = qv * inv_q;
+        sk[j] = kv * inv_k;
         __syncthreads();
         float ax = a[(size_t)t * nv + h] + dt_bias[h];
         float sp = ax > 20.f ? ax : log1pf(__expf(ax));

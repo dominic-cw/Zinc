@@ -63,6 +63,38 @@ fn start(io: std.Io, a: std.mem.Allocator, root: []const u8) !Server {
     return startCtx(io, a, root, "16384");
 }
 
+/// `zn serve --ram <ram_gb>` on the tiny model (the RSS-vs-plan test's server).
+fn startRam(io: std.Io, a: std.mem.Allocator, root: []const u8, ram_gb: []const u8) !Server {
+    const dir = try modelDir(io, a, root);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.zinc", .{home}));
+    const port = try freePort();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try zinc.child.mark(&env);
+    const ps = try std.fmt.allocPrint(a, "{d}", .{port});
+    const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
+    defer log.close(io);
+    const child = try std.process.spawn(io, .{
+        .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--sessions", "2", "--ctx", "16384", "--ram", ram_gb },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .{ .file = log },
+        .stderr = .{ .file = log },
+    });
+    var s: Server = .{ .child = child, .port = port, .home = home, .target = .{ .port = port, .data = try std.fmt.allocPrint(a, "{s}/.zinc", .{home}), .unit = "/nonexistent/zn.service" } };
+    var i: usize = 0;
+    while (zinc.running.probe(a, port) == null) : (i += 1) {
+        if (i > 600) {
+            s.child.kill(io);
+            return error.ServerDidNotStart;
+        }
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    return s;
+}
+
 fn startCtx(io: std.Io, a: std.mem.Allocator, root: []const u8, ctx: ?[]const u8) !Server {
     const dir = try modelDir(io, a, root);
     const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
@@ -393,4 +425,69 @@ test "a bad experts file stops serve with a printed reason, not a silent exit 4"
         std.debug.print("zn serve: {any}\n{s}\n", .{ r.term, said });
         return e;
     };
+}
+
+// Real memory against the plan (audit wf-1211, measurement gap): serve the tiny model
+// under --ram, read the server's RssAnon/VmRSS from /proc/<pid>/status after load and
+// after a short greedy generation, and check them against the printed split.
+// Linux only (/proc): skipped elsewhere.
+test "RSS vs plan: RssAnon and VmRSS stay within the --ram budget and the planned accounts" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = t.io;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var s = try startRam(io, a, root, "12");
+    defer s.child.kill(io);
+    const pid: libc.pid_t = @intCast(s.child.id.?);
+    const plan: u64 = 12 << 30; // --ram 12: the budget's total is the ceiling
+    const after_load = zinc.rss_check.measured(pid);
+    const a_load = after_load.rss_anon orelse return error.NoRssAnon;
+    try t.expect(after_load.vm_rss.? >= a_load); // VmRSS ticks RssAnon up
+    // the serve startup line (rss_check.serveLine) printed the same comparison
+    const log = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), a, .limited(1 << 20));
+    try t.expect(std.mem.indexOf(u8, log, "RSS vs plan (after load)") != null);
+    try t.expect(std.mem.indexOf(u8, log, "within plan") != null);
+    // accounts held vs planned, from /zinc/stats: held must not pass planned by more
+    // than the stated tolerance (the plan is a ceiling; a cold run is far under it)
+    const st = try zinc.hclient.fetch(a, "GET", s.port, "/zinc/stats", null, "", 10);
+    try t.expectEqual(@as(u16, 200), st.status);
+    var doc = try std.json.parseFromSliceLeaky(std.json.Value, a, st.body, .{});
+    _ = &doc;
+    const accts = doc.object.get("memory").?.object.get("ledger").?.object.get("accounts").?.array.items;
+    var held_sum: u64 = 0;
+    for (accts) |row| {
+        if (!std.mem.eql(u8, row.object.get("pool").?.string, "ram")) continue;
+        const name = row.object.get("account").?.string;
+        if (std.mem.eql(u8, name, "runtime")) continue; // RssAnon less the accounts, no plan row
+        const held: u64 = @intCast(row.object.get("held").?.integer);
+        held_sum += held;
+        if (row.object.get("plan")) |pr| {
+            const planned: u64 = @intCast(pr.integer);
+            const tol = zinc.rss_check.tol_floor + planned * zinc.rss_check.tol_pct / 100;
+            if (held > planned + tol) std.debug.print("RSS vs plan: account {s} held {d} B, planned {d} B\n", .{ name, held, planned });
+            try t.expect(held <= planned + tol);
+        }
+    }
+    try t.expect(held_sum > 0); // the ledger's accounts actually hold the tiny model
+    try t.expect(zinc.rss_check.withinPlan(plan, after_load));
+    // a short greedy generation: same tokens, RSS still within plan, accounts still capped
+    var r = try zinc.chat_remote.Remote.init(t.allocator, a, s.port, null);
+    r.max_tokens = 6;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var c = zinc.chat_repl.Chat.init(t.allocator, io, .{ .remote = &r }, &out.writer, false);
+    defer c.deinit();
+    try t.expect(try c.line("/think off"));
+    try t.expect(try c.line("/temp 0"));
+    try t.expect(try c.line("hello there"));
+    try t.expect(r.last.tokens > 0);
+    try t.expect(std.mem.indexOf(u8, out.written(), "error") == null);
+    const after_gen = zinc.rss_check.measured(pid);
+    try t.expect(zinc.rss_check.withinPlan(plan, after_gen));
+    std.debug.print("RSS vs plan: after load RssAnon {d} B VmRSS {d} B; after generation RssAnon {d} B VmRSS {d} B; plan {d} B, tolerance {d}\n", .{ a_load, after_load.vm_rss.?, after_gen.rss_anon.?, after_gen.vm_rss.?, plan, zinc.rss_check.tol_floor });
 }

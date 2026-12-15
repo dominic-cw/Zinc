@@ -10,7 +10,7 @@ pub const Inner = enum { gpu_wait, experts, attn, attn_prep, gdn, ple, hyper };
 
 pub var enabled: ?bool = null; // (tests set it)
 var t0: u64 = 0;
-var acc: [std.enums.values(Phase).len]u64 = @splat(0);
+pub var acc: [std.enums.values(Phase).len]u64 = @splat(0); // (testkit/test reads)
 var inner: [std.enums.values(Inner).len]u64 = @splat(0);
 var routed: [3]u64 = @splat(0); // streamed experts with tokens, of all streamed; bytes copied
 var info: struct { new: usize = 0, reused: usize = 0, chunks: usize = 0, path: []const u8 = "" } = .{};
@@ -35,6 +35,13 @@ pub fn ensure() void {
     if (on() and t0 == 0) begin();
 }
 
+/// Session's prefix lookup is running: returns the `now` to pass to `add(.lookup,)`.
+/// Set before `note` overwrites `info`, so the phase measures the lookup itself.
+pub fn lookupStart() u64 {
+    ensure();
+    return now();
+}
+
 pub fn add(p: Phase, since: u64) void {
     if (on() and t0 != 0) acc[@backingInt(p)] += now() - since;
 }
@@ -49,6 +56,21 @@ pub fn experts(used: usize, of: usize, copied: u64) void {
     routed[0] += used;
     routed[1] += of;
     routed[2] += copied;
+}
+
+/// Prefill inner parts from the state's per-part timers since `then` (the host
+/// breakdown of a CPU-side prefill; gpu_wait is the GPU time these host calls waited
+/// away, and attn_prep stays prefill_dev's own). `then` is [busy, attn, gdn, ple,
+/// hyper, moe]: the busy snapshot is 0 without a GPU, and the rest st.prof's.
+pub fn addProf(then: [6]u64, st_prof: anytype, busy: u64) void {
+    if (!on() or t0 == 0) return;
+    const p = st_prof;
+    addInner(.gpu_wait, busy -| then[0]);
+    addInner(.attn, p.attn -| then[1]);
+    addInner(.gdn, p.gdn -| then[2]);
+    addInner(.ple, p.ple -| then[3]);
+    addInner(.hyper, p.hyper -| then[4]);
+    addInner(.experts, p.moe -| then[5]);
 }
 
 pub fn note(new: usize, reused: usize, chunks: usize, path: []const u8) void {

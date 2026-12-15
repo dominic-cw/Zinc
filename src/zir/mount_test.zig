@@ -832,9 +832,38 @@ test "zir load: ZINC_EXPERTS_RANDOM advises the experts' file views themselves (
         var model = try load.model(io, testing.allocator, f.arena.allocator(), o.out_dir, &ck, &sink.writer);
         defer ck.deinit();
         defer model.deinit();
-        const w = ck.experts_window orelse return error.SkipZigTest; // single part: no views
-        const r = (w.file_ranges orelse return error.SkipZigTest)[0];
-        try testing.expectEqual(@as(?bool, on), filemap.randomAt(testing.allocator, @intFromPtr(w.ptr) + r[0]));
+        if (ck.experts_window) |w| {
+            const r = (w.file_ranges orelse return error.SkipZigTest)[0];
+            try testing.expectEqual(@as(?bool, on), filemap.randomAt(testing.allocator, @intFromPtr(w.ptr) + r[0]));
+        } else {
+            const b = ck.experts.?.bytes; // single part: bytes() view, advised in experts()
+            try testing.expectEqual(@as(?bool, on), filemap.randomAt(testing.allocator, @intFromPtr(b.ptr)));
+        }
+    }
+}
+
+test "zir load: ZINC_EXPERTS_RANDOM advises a single-part package's experts view (smaps rr)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var f = try fixture();
+    defer f.deinit();
+    const io = testing.io;
+    var o = opts(&f, "prand1", false);
+    o.shard_max = 1 << 30; // one part: experts() takes bytes(), not the window
+    _ = try zb.build(io, testing.allocator, &o, null);
+    _ = try zv.verify(io, testing.allocator, o.out_dir, null);
+    const filemap = @import("../engine/filemap.zig");
+    const saved = filemap.random_views;
+    defer filemap.random_views = saved;
+    for ([_]bool{ true, false }) |on| {
+        filemap.random_views = on;
+        var sink: std.Io.Writer.Allocating = .init(f.arena.allocator());
+        defer sink.deinit();
+        var ck: Checkpoint = undefined;
+        var model = try load.model(io, testing.allocator, f.arena.allocator(), o.out_dir, &ck, &sink.writer);
+        defer ck.deinit();
+        defer model.deinit();
+        try testing.expect(ck.experts_window == null); // the single-part path
+        try testing.expectEqual(@as(?bool, on), filemap.randomAt(testing.allocator, @intFromPtr(ck.experts.?.bytes.ptr)));
     }
 }
 

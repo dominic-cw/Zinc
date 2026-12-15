@@ -157,39 +157,79 @@ void main() {
 }
 #endif
 
-// causal conv + SiLU for n tokens: a thread a (channel, token) (each reads only raw inputs,
-// so all run at once); the threads of the last K-1 tokens then shift hist (grid: x channels,
-// y tokens; the history update reads hist before any thread of this launch writes it, so
-// it comes from a second pass: k_gdn_conv_nh)
+// causal conv + SiLU for n tokens (a thread a channel walks them in order); updates hist
 #ifdef K_k_gdn_conv_n
-PC { ptr raw, conv, hist, qkv; uint cd, K, n; } p;
-void main() {
-    uint ch = BID.x * BDIM.x + TID.x, t = BID.y, cd = p.cd, K = p.K;
-    if (ch >= cd || t >= p.n) return;
-    F32 w = F32(p.conv + uint64_t(ch) * K * 4), raw = F32(p.raw), hist = F32(p.hist);
-    float acc = w.v[K - 1] * F32(p.raw + (uint64_t(t) * cd + ch) * 4).v[0];
-    for (uint k = 0; k + 1 < K; k++) {
-        int j = int(t) - int(K - 1) + int(k);
-        float xv = j >= 0 ? F32(p.raw + (uint64_t(j) * cd + ch) * 4).v[0] : hist.v[uint(int(K) - 1 + j) * cd + ch];
-        acc += w.v[k] * xv;
-    }
-    F32(p.qkv + (uint64_t(t) * cd + ch) * 4).v[0] = siluf(acc);
-}
-#endif
-
-// k_gdn_conv_n's history shift (after it): hist = the last K-1 inputs
-#ifdef K_k_gdn_conv_nh
 PC { ptr raw, conv, hist, qkv; uint cd, K, n; } p;
 void main() {
     uint ch = GIDX, cd = p.cd, K = p.K;
     if (ch >= cd) return;
-    F32 raw = F32(p.raw), hist = F32(p.hist);
-    float h[8];
-    for (uint k = 0; k + 1 < K && k < 8; k++) {
-        int j = int(p.n) - int(K - 1) + int(k);
-        h[k] = j >= 0 ? F32(p.raw + (uint64_t(j) * cd + ch) * 4).v[0] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+    F32 w = F32(p.conv + uint64_t(ch) * K * 4), raw = F32(p.raw), hist = F32(p.hist), qkv = F32(p.qkv);
+    for (uint t = 0; t < p.n; t++) {
+        precise float acc = w.v[K - 1u] * raw.v[t * cd + ch];
+        for (uint k = 0; k + 1u < K; k++) {
+            int j = int(t) - int(K - 1u) + int(k);
+            float xv = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+            acc = fma(w.v[k], xv, acc);
+        }
+        qkv.v[t * cd + ch] = siluf(acc);
     }
-    for (uint k = 0; k + 1 < K && k < 8; k++) hist.v[k * cd + ch] = h[k];
+    for (uint k = 0; k + 1u < K; k++) {
+        int j = int(p.n) - int(K - 1u) + int(k);
+        hist.v[k * cd + ch] = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+    }
+}
+#endif
+
+// 2D-parallel GDN causal depthwise conv (read-only hist, writes qkv): grid ((cd+255)/256, (n+63)/64).
+#ifdef K_k_gdn_conv_n2d
+PC { ptr raw, conv, hist, qkv; uint cd, K, n; } p;
+void main() {
+    uint ch = GIDX, cd = p.cd, K = p.K;
+    if (ch >= cd) return;
+    uint t0 = BID.y * 64u, t1 = min(t0 + 64u, p.n);
+    F32 w = F32(p.conv + uint64_t(ch) * K * 4), raw = F32(p.raw), hist = F32(p.hist), qkv = F32(p.qkv);
+    if (K == 4u) {
+        float w0 = w.v[0], w1 = w.v[1], w2 = w.v[2], w3 = w.v[3];
+        int j0 = int(t0) - 3, j1 = int(t0) - 2, j2 = int(t0) - 1;
+        float r0 = j0 >= 0 ? raw.v[uint(j0) * cd + ch] : hist.v[uint(3 + j0) * cd + ch];
+        float r1 = j1 >= 0 ? raw.v[uint(j1) * cd + ch] : hist.v[uint(3 + j1) * cd + ch];
+        float r2 = j2 >= 0 ? raw.v[uint(j2) * cd + ch] : hist.v[uint(3 + j2) * cd + ch];
+        for (uint t = t0; t < t1; t++) {
+            float r3 = raw.v[t * cd + ch];
+            precise float acc = w3 * r3;
+            acc = fma(w0, r0, acc);
+            acc = fma(w1, r1, acc);
+            acc = fma(w2, r2, acc);
+            qkv.v[t * cd + ch] = siluf(acc);
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+        }
+        return;
+    }
+    for (uint t = t0; t < t1; t++) {
+        precise float acc = w.v[K - 1u] * raw.v[t * cd + ch];
+        for (uint k = 0; k + 1u < K; k++) {
+            int j = int(t) - int(K - 1u) + int(k);
+            float xv = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+            acc = fma(w.v[k], xv, acc);
+        }
+        qkv.v[t * cd + ch] = siluf(acc);
+    }
+}
+#endif
+
+// Update GDN conv history from the last K-1 rows of raw (after k_gdn_conv_n2d).
+#ifdef K_k_gdn_hist_n
+PC { ptr raw, hist; uint cd, K, n; } p;
+void main() {
+    uint ch = GIDX, cd = p.cd, K = p.K;
+    if (ch >= cd) return;
+    F32 raw = F32(p.raw), hist = F32(p.hist);
+    for (uint k = 0; k + 1u < K; k++) {
+        int j = int(p.n) - int(K - 1u) + int(k);
+        hist.v[k * cd + ch] = j >= 0 ? raw.v[uint(j) * cd + ch] : hist.v[uint(int(K) - 1 + j) * cd + ch];
+    }
 }
 #endif
 
@@ -247,57 +287,85 @@ void main() {
 }
 #endif
 
-// k_gdn_head_n with dk = 128, 512 threads a head as head1n's (row group rg = warp / 4 keeps
-// rows 32 rg.. of column j in registers; the partial sums added in row-group order)
+// k_gdn_head_n with dk = 128: each thread keeps its state column in registers
 #ifdef K_k_gdn_head_n128
-shared float sq[128], sk[128], red[4][128], nrm[4];
+shared float sq[128], sk[128];
 void main() {
-    uint tt = TID.x, ln = tt & 31, w = tt >> 5, cg = w & 3, rg = w >> 2;
-    uint h = BID.x, j = cg * 32 + ln, dv = p.dv, nv = p.nv;
-    F32 S = F32(p.S_all + (uint64_t(h) * 128 * dv + rg * 32 * dv + j) * 4), z = F32(p.z), o_all = F32(p.o_all);
-    float c[32];
-    for (int r = 0; r < 32; r++) c[r] = j < dv ? S.v[r * dv] : 0.f;
+    uint h = BID.x, j = TID.x, dv = p.dv, nv = p.nv;
+    F32 S = F32(p.S_all + uint64_t(h) * 128 * dv * 4), z = F32(p.z), o_all = F32(p.o_all);
+    float c[128];
+    for (int i = 0; i < 128; i++) c[i] = j < dv ? S.v[i * dv + j] : 0.f;
     for (uint t = 0; t < p.n; t++) {
         F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4);
         barrier();
-        if (tt < 128) {
-            sq[tt] = row.v[(h / p.rep) * 128 + tt];
-            sk[tt] = row.v[p.key_dim + (h / p.rep) * 128 + tt];
-        }
+        sq[j] = row.v[(h / p.rep) * 128 + j];
+        sk[j] = row.v[p.key_dim + (h / p.rep) * 128 + j];
         barrier();
         float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
         float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);
-        float pp = 0.f;
-        for (int r = 0; r < 32; r++) {
-            c[r] *= decay;
-            pp += c[r] * sk[rg * 32 + r];
+        float delta = 0.f;
+        for (int i = 0; i < 128; i++) {
+            c[i] *= decay;
+            delta += c[i] * sk[i];
         }
-        red[rg][j] = pp;
-        barrier();
-        float vj = j < dv ? row.v[2 * p.key_dim + h * dv + j] : 0.f;
-        float delta = (vj - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
-        barrier();
+        delta = ((j < dv ? row.v[2 * p.key_dim + h * dv + j] : 0.f) - delta) * beta;
         float o = 0.f;
-        for (int r = 0; r < 32; r++) {
-            c[r] += sk[rg * 32 + r] * delta;
-            o += c[r] * sq[rg * 32 + r];
+        for (int i = 0; i < 128; i++) {
+            c[i] += sk[i] * delta;
+            o += c[i] * sq[i];
         }
-        red[rg][j] = o;
-        barrier();
-        if (rg == 0) {
-            o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
-            float s2 = warpSum(j < dv ? o * o : 0.f);
-            if (ln == 0) nrm[cg] = s2;
-        }
-        barrier();
-        if (rg == 0 && j < dv) {
-            float inv = inversesqrt((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / float(dv) + p.eps);
+        float inv = inversesqrt(blockSum(j < dv ? o * o : 0.f) / dv + p.eps);
+        if (j < dv) {
             float zz = z.v[t * nv * dv + h * dv + j];
             float gate = p.gate_silu != 0 ? siluf(zz) : sigm(zz);
             o_all.v[t * nv * dv + h * dv + j] = F32(p.normw).v[j] * (o * inv) * gate;
         }
     }
     if (j < dv)
-        for (int r = 0; r < 32; r++) S.v[r * dv] = c[r];
+        for (int i = 0; i < 128; i++) S.v[i * dv + j] = c[i];
+}
+#endif
+
+// State-only GDN commit for dk = 128, dv <= 128 (verify_dev.keep): 2 workgroups of 64 per head.
+#ifdef K_k_gdn_keep_n128
+PC { ptr S_all, qkv; uint cd, key_dim; ptr a, b, a_exp, dt_bias; uint dv, rep, nv, n; } p;
+shared float sk[128], sw[4];
+void main() {
+    uint h = BID.x >> 1, half_ = BID.x & 1u, tid = TID.x;
+    uint j = half_ * 64u + tid, dv = p.dv, nv = p.nv;
+    F32 S = F32(p.S_all + uint64_t(h) * 128ul * dv * 4ul);
+    float c[128];
+    for (int i = 0; i < 128; i++) c[i] = j < dv ? S.v[i * dv + j] : 0.f;
+    uint ko = p.key_dim + (h / p.rep) * 128u;
+    for (uint t = 0; t < p.n; t++) {
+        F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4ul);
+        float k0 = row.v[ko + tid], k1 = row.v[ko + 64u + tid];
+        float s0 = warpSum(k0 * k0), s1 = warpSum(k1 * k1);
+        if ((tid & 31u) == 0u) {
+            sw[tid >> 5] = s0;
+            sw[2u + (tid >> 5)] = s1;
+        }
+        barrier();
+        float s = tid < 4u ? sw[tid] : 0.f;
+        if (tid < 32u) s = warpSum(s);
+        if (tid == 0u) sw[0] = s;
+        barrier();
+        float inv_k = inversesqrt(sw[0] + 1e-6f);
+        sk[tid] = k0 * inv_k;
+        sk[64u + tid] = k1 * inv_k;
+        barrier();
+        float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
+        float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);
+        float delta = 0.f;
+        for (int i = 0; i < 128; i++) {
+            c[i] *= decay;
+            delta += c[i] * sk[i];
+        }
+        delta = ((j < dv ? row.v[2 * p.key_dim + h * dv + j] : 0.f) - delta) * beta;
+        for (int i = 0; i < 128; i++) c[i] += sk[i] * delta;
+        barrier();
+    }
+    if (j < dv)
+        for (int i = 0; i < 128; i++) S.v[i * dv + j] = c[i];
 }
 #endif

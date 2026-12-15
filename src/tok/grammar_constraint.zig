@@ -20,9 +20,6 @@ pub const Constraint = struct {
     st: grammar.State = .{},
     stops: [2]u32,
     bits: []u64,
-    /// recent text, for spotting </think> and <tool_call>
-    tail: [16]u8 = undefined,
-    tail_len: u8 = 0,
     queue: [64]u32 = undefined,
     qhead: u8 = 0,
     qlen: u8 = 0,
@@ -74,27 +71,21 @@ pub const Constraint = struct {
             c.phase = .done;
             return;
         }
-        for (c.vocab.text[id]) |b| c.byte(b);
+        switch (c.phase) {
+            // free text: only the control tokens switch, as in the stream decoder
+            .think => if (c.isTag(id, "</think>")) c.afterThink(),
+            .free => if (c.isTag(id, "<tool_call>")) c.start(grammar.callBody()),
+            else => for (c.vocab.text[id]) |b| c.byte(b),
+        }
+    }
+
+    fn isTag(c: *const Constraint, id: u32, tag: []const u8) bool {
+        return c.tok.isCtl(id) and std.mem.eql(u8, c.tok.tokenBytes(id), tag);
     }
 
     fn byte(c: *Constraint, b: u8) void {
         switch (c.phase) {
-            .think, .free => {
-                if (c.tail_len == c.tail.len) {
-                    std.mem.copyForwards(u8, c.tail[0 .. c.tail.len - 1], c.tail[1..]);
-                    c.tail_len -= 1;
-                }
-                c.tail[c.tail_len] = b;
-                c.tail_len += 1;
-                const t = c.tail[0..c.tail_len];
-                if (c.phase == .think and std.mem.endsWith(u8, t, "</think>")) {
-                    c.tail_len = 0;
-                    c.afterThink();
-                } else if (c.phase == .free and std.mem.endsWith(u8, t, "<tool_call>")) {
-                    c.tail_len = 0;
-                    c.start(grammar.callBody());
-                }
-            },
+            .think, .free => {},
             .active => {
                 // a byte the mask did not allow (a stray drafted or spelled-out tag): stop constraining
                 if (!grammar.step(c.g, &c.st, b)) {

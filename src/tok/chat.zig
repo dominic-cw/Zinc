@@ -426,12 +426,12 @@ test "thinking controls accept null, duplicate settings and native efforts" {
     defer arena.deinit();
     const a = arena.allocator();
     const cases = [_]struct { api: Api, body: []const u8, effort: Effort }{
-        .{ .api = .openai, .body = "{\"chat_template_kwargs\":null,\"reasoning_effort\":null}", .effort = .high },
-        .{ .api = .openai, .body = "{\"reasoning_effort\":null,\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\",\"preserve_thinking\":null}}", .effort = .low },
-        .{ .api = .openai, .body = "{\"reasoning_effort\":\"xhigh\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}", .effort = .xhigh },
-        .{ .api = .anthropic, .body = "{\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"max\"}}", .effort = .off },
-        .{ .api = .anthropic, .body = "{\"output_config\":{\"effort\":\"max\"}}", .effort = .xhigh },
-        .{ .api = .responses, .body = "{\"reasoning\":{\"effort\":\"low\"}}", .effort = .low },
+        .{ .api = .openai, .body = "{\"chat_template_kwargs\":null,\"reasoning_effort\":null,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .high },
+        .{ .api = .openai, .body = "{\"reasoning_effort\":null,\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"low\",\"preserve_thinking\":null},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .low },
+        .{ .api = .openai, .body = "{\"reasoning_effort\":\"xhigh\",\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .xhigh },
+        .{ .api = .anthropic, .body = "{\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"max\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .off },
+        .{ .api = .anthropic, .body = "{\"output_config\":{\"effort\":\"max\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .effort = .xhigh },
+        .{ .api = .responses, .body = "{\"reasoning\":{\"effort\":\"low\"},\"input\":\"hi\"}", .effort = .low },
     };
     for (cases) |case| {
         const prompt = try encode(a, case.api, case.body, .{});
@@ -544,6 +544,28 @@ test "schema-less Anthropic server tools get their built-in schema, never empty 
     try std.testing.expect(std.mem.indexOf(u8, tq, "\"x\": {\"type\": \"string\"}") != null);
 }
 
+test "Anthropic document blocks encode: text shown, PDF placeholder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = "{\"messages\":[" ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"document\",\"title\":\"Notes\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"hello document\"}}]}," ++
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}]}," ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"JVBERi0xLjQ=\"}}]}]}]}";
+    const p = try encode(a, .anthropic, body, .{});
+    const t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "Notes\nhello document") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "[document not shown: application/pdf]") != null);
+    // content source recurses; base64 text/* decodes as text
+    const body2 = "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
+        "{\"type\":\"document\",\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"inner text\"}]}}," ++
+        "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\"aGVsbG8=\"}}]}]}";
+    const p2 = try encode(a, .anthropic, body2, .{});
+    const t2 = try p2.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t2, "inner text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t2, "hello") != null);
+}
+
 test "multi-round Anthropic tool history renders exactly what was generated, each round" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -580,4 +602,28 @@ test "multi-round Anthropic tool history renders exactly what was generated, eac
     try std.testing.expect(std.mem.startsWith(u8, t3, t2[0 .. t2.len - "<think>".len]));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3, preamble));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3, preamble2));
+}
+
+test "Anthropic tool_result is_error renders with the error marker, absent and false unchanged" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"bash\",\"input\":{}}]},{\"role\":\"user\",\"content\":[";
+    const tail = "]}]}";
+    var p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":true,\"content\":\"boom\"}" ++ tail, .{});
+    var t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nerror: boom\n<|im_end|>") != null);
+    // content as parts: the marker precedes the first part, with no separator added
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"boom\"}]}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nerror: boom\n<|im_end|>") != null);
+    // is_error absent or false: byte-identical to today, so caches keep matching
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"boom\"}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nboom\n<|im_end|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "error: boom") == null);
+    p = try encode(a, .anthropic, head ++ "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"is_error\":false,\"content\":\"boom\"}" ++ tail, .{});
+    t = try p.text(a);
+    try std.testing.expect(std.mem.indexOf(u8, t, "<|im_start|>tool\nboom\n<|im_end|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t, "error: boom") == null);
 }

@@ -21,7 +21,9 @@ static bool import_piece(uintptr_t at, size_t len, uintptr_t tag) {
     VkMemoryHostPointerPropertiesEXT hp = { ST_MEMORY_HOST_POINTER_PROPERTIES, NULL, 0 };
     if (vkGetMemoryHostPointerPropertiesEXT(dev, HOST_ALLOCATION_HANDLE, (void *)at, &hp) != 0 || !hp.memoryTypeBits) return false;
     VkExternalMemoryBufferCreateInfo eb = { ST_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, HOST_ALLOCATION_HANDLE };
-    VkBufferCreateInfo bi = { ST_BUFFER_CREATE_INFO, &eb, 0, len, USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST, 0, 0, NULL };
+    uint32_t fams[2] = { qfam, xfer_fam };
+    VkBufferCreateInfo bi = { ST_BUFFER_CREATE_INFO, &eb, 0, len, USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST,
+                              xfer_fam != UINT32_MAX ? 1u : 0u, xfer_fam != UINT32_MAX ? 2u : 0u, xfer_fam != UINT32_MAX ? fams : NULL };
     Host h = { at, len, 0, 0, tag };
     if (vkCreateBuffer(dev, &bi, NULL, &h.buf) != 0) return false;
     VkMemoryRequirements rq;
@@ -77,10 +79,10 @@ static bool upload_direct(Stream *s, uint64_t dst, const void *src, size_t n) {
         const Host *h = host_at(p);
         uint64_t k = (e < h->base + h->len ? e : h->base + h->len) - p;
         VkBufferCopy r = { p - h->base, dst + (p - (uintptr_t)src) - d->addr, k };
-        VkCommandBuffer cb = cmd(s);
+        VkCommandBuffer cb = cmd_copy(s, dst + (p - (uintptr_t)src), 0, k);
         if (!cb) return false;
         vkCmdCopyBuffer(cb, h->buf, d->buf, 1, &r);
-        after(s);
+        after_xfer(s);
         p += k;
     }
     return true;
@@ -107,19 +109,26 @@ static bool copy_cmd(Stream *s, uint64_t dst, uint64_t src, uint64_t n) {
         return false;
     }
     VkBufferCopy r = { src - a->addr, dst - d->addr, n };
-    VkCommandBuffer cb = cmd(s);
+    VkCommandBuffer cb = cmd_copy(s, dst, src, n);
     if (!cb) return false;
     vkCmdCopyBuffer(cb, a->buf, d->buf, 1, &r);
-    after(s);
+    after_xfer(s);
     return true;
 }
 
 bool zinc_vk_buf_upload(uint64_t dst, const void *src, size_t n, void *sp) {
     if (!dev) return false;
+    if (!n) return true;
     lock(&mu);
     Stream *s = st(sp);
     bool ok = true;
-    if (nhosts && upload_direct(s, dst, src, n)) n = 0;
+    Buf *mb = find_by_map(src, n);
+    if (mb) {
+        ok = copy_cmd(s, dst, mb->addr + (uint64_t)((uintptr_t)src - (uintptr_t)mb->map), n);
+        n = 0;
+    } else if (nhosts && upload_direct(s, dst, src, n)) {
+        n = 0;
+    }
     for (size_t at = 0; at < n && ok;) {
         uint64_t left = n - at, want = left < STAGE_MAX ? left : STAGE_MAX;
         if (!(ok = stage_room(s, want))) break;
@@ -135,9 +144,15 @@ bool zinc_vk_buf_upload(uint64_t dst, const void *src, size_t n, void *sp) {
 
 bool zinc_vk_buf_download(void *dst, uint64_t src, size_t n, void *sp) {
     if (!dev) return false;
+    if (!n) return true;
     lock(&mu);
     Stream *s = st(sp);
     bool ok = true;
+    Buf *mb = find_by_map(dst, n);
+    if (mb) {
+        ok = copy_cmd(s, mb->addr + (uint64_t)((uintptr_t)dst - (uintptr_t)mb->map), src, n) && sync_locked(s);
+        n = 0;
+    }
     for (size_t at = 0; at < n && ok;) {
         uint64_t left = n - at, want = left < STAGE_MAX ? left : STAGE_MAX;
         if (!(ok = stage_room(s, want))) break;

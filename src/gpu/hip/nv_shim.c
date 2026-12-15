@@ -24,6 +24,8 @@ CU(cuStreamSynchronize); CU(cuStreamQuery); CU(cuEventQuery); CU(cuEventCreate);
 CU(cuEventSynchronize); CU(cuEventElapsedTime); CU(cuStreamWaitEvent); CU(cuMemHostRegister_v2); CU(cuMemHostUnregister);
 CU(cuMemHostAlloc); CU(cuMemFreeHost); CU(cuMemHostGetDevicePointer_v2); CU(cuModuleLoadData); CU(cuModuleUnload);
 CU(cuModuleGetFunction); CU(cuLaunchKernel);
+CU(cuStreamBeginCapture_v2); CU(cuStreamEndCapture); CU(cuGraphInstantiateWithFlags);
+CU(cuGraphLaunch); CU(cuGraphExecDestroy); CU(cuGraphDestroy);
 CU(nvrtcCreateProgram); CU(nvrtcCompileProgram); CU(nvrtcGetProgramLogSize); CU(nvrtcGetProgramLog); CU(nvrtcGetPTXSize);
 CU(nvrtcGetPTX); CU(nvrtcDestroyProgram);
 
@@ -41,6 +43,8 @@ static int load(void) {
     L(cuEventSynchronize); L(cuEventElapsedTime); L(cuStreamWaitEvent); L(cuMemHostRegister_v2); L(cuMemHostUnregister);
     L(cuMemHostAlloc); L(cuMemFreeHost); L(cuMemHostGetDevicePointer_v2); L(cuModuleLoadData); L(cuModuleUnload);
     L(cuModuleGetFunction); L(cuLaunchKernel);
+    L(cuStreamBeginCapture_v2); L(cuStreamEndCapture); L(cuGraphInstantiateWithFlags);
+    L(cuGraphLaunch); L(cuGraphExecDestroy); L(cuGraphDestroy);
     if (nv) { L(nvrtcCreateProgram); L(nvrtcCompileProgram); L(nvrtcGetProgramLogSize); L(nvrtcGetProgramLog); L(nvrtcGetPTXSize);
               L(nvrtcGetPTX); L(nvrtcDestroyProgram); }
     return 1;
@@ -97,6 +101,15 @@ R hipModuleGetFunction(H *f, H m, const char *n) { B return p_cuModuleGetFunctio
 R hipModuleLaunchKernel(H f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, H s, void **pa, void **ex) {
     B return p_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, sm, s, pa, ex);
 }
+R hipStreamBeginCapture(H s, int mode) { B return p_cuStreamBeginCapture_v2 ? p_cuStreamBeginCapture_v2(s, mode) : 1; }
+R hipStreamEndCapture(H s, H *g) { B return p_cuStreamEndCapture ? p_cuStreamEndCapture(s, g) : 1; }
+R hipGraphInstantiate(H *e, H g, H *err, char *log, size_t n) {
+    (void)err; (void)log; (void)n;
+    B return p_cuGraphInstantiateWithFlags ? p_cuGraphInstantiateWithFlags(e, g, 0ull) : 1;
+}
+R hipGraphLaunch(H e, H s) { B return p_cuGraphLaunch ? p_cuGraphLaunch(e, s) : 1; }
+R hipGraphExecDestroy(H e) { B return p_cuGraphExecDestroy ? p_cuGraphExecDestroy(e) : 1; }
+R hipGraphDestroy(H g) { B return p_cuGraphDestroy ? p_cuGraphDestroy(g) : 1; }
 
 R hiprtcCreateProgram(H *p, const char *src, const char *name, int nh, const char **hdr, const char **inc) {
     return load() && nv ? p_nvrtcCreateProgram(p, src, name, nh, hdr, inc) : 1;

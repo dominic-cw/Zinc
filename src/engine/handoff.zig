@@ -14,7 +14,7 @@ pub var sync = false;
 pub const max_n = 1 << 14;
 
 pub const Handoff = struct {
-    maps: [6]hal.HostRing = @splat(.{}),
+    maps: [7]hal.HostRing = @splat(.{}),
     flag: hal.HostRing = .{},
     k: ?[2]hal.Func = null, // k_handoff, k_fetch
     armed: bool = false, // a flag kernel queued and not waited for

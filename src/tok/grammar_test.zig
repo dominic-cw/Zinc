@@ -1,6 +1,7 @@
 const std = @import("std");
 const grammar = @import("grammar.zig");
 const schema = @import("grammar_schema.zig");
+const ctl = @import("ctl.zig");
 const Vocab = @import("grammar_vocab.zig").Vocab;
 const testing = std.testing;
 
@@ -118,23 +119,23 @@ test "tool calls: names, parameters, typed values, raw text" {
     const tools = try parse(a, tools_json);
     const g = try schema.fromTools(a, tools.array.items, null);
     const ok = [_][]const u8{
-        "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+        ctl.marked("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"),
         "\n<function=get_weather>\n<parameter=days>\n3\n</parameter>\n<parameter=city>\nNew\nYork </parameter> <\n</parameter>\n" ++
-            "<parameter=unit>\nF\n</parameter>\n<parameter=opts>\n{\"deep\": true}\n</parameter>\n</function>\n</tool_call>",
-        "\n<function=noop>\n</function>\n</tool_call>",
-        "\n<function=free>\n<parameter=anything>\nx\n</parameter>\n</function>\n</tool_call>",
-        "\n<function=get_weather>\n<parameter=city>\n\n</parameter>\n</function>\n</tool_call>",
+            ctl.marked("<parameter=unit>\nF\n</parameter>\n<parameter=opts>\n{\"deep\": true}\n</parameter>\n</function>\n</tool_call>"),
+        ctl.marked("\n<function=noop>\n</function>\n</tool_call>"),
+        ctl.marked("\n<function=free>\n<parameter=anything>\nx\n</parameter>\n</function>\n</tool_call>"),
+        ctl.marked("\n<function=get_weather>\n<parameter=city>\n\n</parameter>\n</function>\n</tool_call>"),
     };
     for (ok) |t| try testing.expect(accepts(&g, grammar.callBody(), t));
     const bad = [_][]const u8{
-        "\n<function=get_wether>\n</function>\n</tool_call>", // unknown tool
-        "\n<function=get_weather>\n</function>\n</tool_call>", // city required
-        "\n<function=get_weather>\n<parameter=town>\nx\n</parameter>\n</function>\n</tool_call>", // unknown key
-        "\n<function=get_weather>\n<parameter=city>\nx\n</parameter>\n<parameter=city>\ny\n</parameter>\n</function>\n</tool_call>",
-        "\n<function=get_weather>\n<parameter=city>\nx\n</parameter>\n<parameter=days>\nmany\n</parameter>\n</function>\n</tool_call>",
-        "\n<function=get_weather>\n<parameter=city>\nx\n</parameter>\n<parameter=unit>\nK\n</parameter>\n</function>\n</tool_call>",
-        "\n<function=noop>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
-        "<function=noop>\n</function>\n</tool_call>",
+        ctl.marked("\n<function=get_wether>\n</function>\n</tool_call>"), // unknown tool
+        ctl.marked("\n<function=get_weather>\n</function>\n</tool_call>"), // city required
+        ctl.marked("\n<function=get_weather>\n<parameter=town>\nx\n</parameter>\n</function>\n</tool_call>"), // unknown key
+        ctl.marked("\n<function=get_weather>\n<parameter=city>\nx\n</parameter>\n<parameter=city>\ny\n</parameter>\n</function>\n</tool_call>"),
+        ctl.marked("\n<function=get_weather>\n<parameter=city>\nx\n</parameter>\n<parameter=days>\nmany\n</parameter>\n</function>\n</tool_call>"),
+        ctl.marked("\n<function=get_weather>\n<parameter=city>\nx\n</parameter>\n<parameter=unit>\nK\n</parameter>\n</function>\n</tool_call>"),
+        ctl.marked("\n<function=noop>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>"),
+        ctl.marked("<function=noop>\n</function>\n</tool_call>"),
     };
     for (bad) |t| try testing.expect(!accepts(&g, grammar.callBody(), t));
     // a call frame finishes on its own: the stack is empty after </tool_call>
@@ -144,12 +145,12 @@ test "tool calls: names, parameters, typed values, raw text" {
 
     // tool_choice required/specific: calls back to back, only the named tool
     const only = try schema.fromTools(a, tools.array.items, "noop");
-    const call = "<tool_call>\n<function=noop>\n</function>\n</tool_call>";
+    const call = ctl.marked("<tool_call>\n<function=noop>\n</function>\n</tool_call>");
     try testing.expect(accepts(&only, grammar.callsRoot(), call));
     try testing.expect(accepts(&only, grammar.callsRoot(), "\n" ++ call ++ call));
     try testing.expect(!accepts(&only, grammar.callsRoot(), ""));
     try testing.expect(!accepts(&only, grammar.callsRoot(), "hi" ++ call));
-    try testing.expect(!accepts(&only, grammar.callsRoot(), "<tool_call>\n<function=free>\n</function>\n</tool_call>"));
+    try testing.expect(!accepts(&only, grammar.callsRoot(), ctl.marked("<tool_call>\n<function=free>\n</function>\n</tool_call>")));
     try testing.expectError(error.NoSuchTool, schema.fromTools(a, tools.array.items, "nope"));
     // over the 64-tool cap: an error, whatever the choice (grammar_req maps it
     // to unconstrained for auto, a 400 for required) - never a silent subset
@@ -241,11 +242,11 @@ test "masks equal brute force over a small vocabulary (JSON, schema, tool calls)
     const tools = try parse(a, tools_json);
     const tg = try schema.fromTools(a, tools.array.items, null);
     const call_texts = [_][]const u8{
-        "\n",           "<",    "<function=", "\n<function=", "get_weather", ">\n",              "noop",         "free",     "<parameter=", "city",
-        ">",            "days", "3",          "12",           "Paris",       "\n</parameter>\n", "</parameter>", "</",       "</function>", "\n</tool_call>",
-        "</tool_call>", "unit", "C",          "F",            "K",           "opts",             "{\"deep\": ",  "true",     "}",           " ",
+        "\n",                       "<",    "<function=", "\n<function=", "get_weather", ">\n",              "noop",         "free",     "<parameter=", "city",
+        ">",                        "days", "3",          "12",           "Paris",       "\n</parameter>\n", "</parameter>", "</",       "</function>", ctl.marked("\n</tool_call>"),
+        ctl.marked("</tool_call>"), "unit", "C",          "F",            "K",           "opts",             "{\"deep\": ",  "true",     "}",           " ",
         "é",
-        "\xc3",         "\xa9", "a\n",        "\n<",          "x",           "y",                "parameter",    "function",
+        "\xc3",                     "\xa9", "a\n",        "\n<",          "x",           "y",                "parameter",    "function",
     };
     try checkMasks(&tg, grammar.callBody(), &call_texts, 3);
 }

@@ -17,7 +17,7 @@ const Header = extern struct { magic: [4]u8 = "ZNTC".*, version: u32 = version, 
 const Entry = extern struct { key: u64, off: u64, len: u64 };
 
 /// What upload stores for a matrix.
-pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4', bp4 = 'b', q6 = '6', q4g = 'g' }; // bp4: mtp_x.zig; q6: gpu.quantRowQ6G rows
+pub const Kind = enum(u8) { raw = 'r', q8 = 'q', q4 = '4', bp4 = 'b', q6 = '6' }; // bp4: mtp_x.zig; q6: gpu.quantRowQ6G rows
 
 /// The checkpoint the next gpu_opt.setup uploads from (load.model and serve set it).
 pub var source: ?*const @import("checkpoint.zig").Checkpoint = null;
@@ -307,7 +307,7 @@ pub fn q8Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, gl: u8, r
             @memcpy(dst, b);
             continue;
         };
-        try convert(gpa, m, gl, dst, rb, false);
+        try convert(gpa, m, gl, dst, rb, .q8);
         if (keyed) cache.?.put(keys[i], dst);
     }
     return buf;
@@ -316,11 +316,22 @@ pub fn q8Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, gl: u8, r
 /// q8Rows for the q6g layout (Gpu.q6gRowBytes): always converted from the matrix's floats, q8r64
 /// input included. Cached under Kind.q6, so int8 entries are never read as q6 or the reverse.
 pub fn q6Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8) ![]const u8 {
+    return packedRows(gpa, cache, ms, rb, hold, .q6);
+}
+
+/// q8Rows for the q4g layout (Gpu.q4gRowBytes): always converted from the matrix's floats, q8r64
+/// input included. Cached under Kind.q4.
+pub fn q4Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8) ![]const u8 {
+    return packedRows(gpa, cache, ms, rb, hold, .q4);
+}
+
+fn packedRows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8, mode: PackMode) ![]const u8 {
+    const kind: Kind = if (mode == .q6) .q6 else .q4;
     var keys: [8]u64 = undefined;
     var lens: [8]usize = undefined;
     var rows: usize = 0;
     for (ms) |m| rows += m.rows;
-    const keyed = if (cache) |c| keysOf(c, ms, .q6, 6, rb, &keys, &lens) else false;
+    const keyed = if (cache) |c| keysOf(c, ms, kind, 6, rb, &keys, &lens) else false;
     if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
     const buf = try gpa.alloc(u8, rows * rb);
     hold.* = buf;
@@ -333,64 +344,10 @@ pub fn q6Rows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize
             @memcpy(dst, b);
             continue;
         };
-        try convert(gpa, m, 6, dst, rb, true);
+        try convert(gpa, m, 6, dst, rb, mode);
         if (keyed) cache.?.put(keys[i], dst);
     }
     return buf;
-}
-
-/// q6Rows for the q4g layout (Gpu.q4gRowBytes, quantRowQ4G), cached under Kind.q4g.
-pub fn q4gRows(gpa: std.mem.Allocator, cache: ?*Cache, ms: []const Mat, rb: usize, hold: *?[]u8) ![]const u8 {
-    var keys: [8]u64 = undefined;
-    var lens: [8]usize = undefined;
-    var rows: usize = 0;
-    for (ms) |m| rows += m.rows;
-    const keyed = if (cache) |c| keysOf(c, ms, .q4g, 5, rb, &keys, &lens) else false;
-    if (keyed) if (cache.?.span(keys[0..ms.len], lens[0..ms.len])) |b| return b;
-    const buf = try gpa.alloc(u8, rows * rb);
-    hold.* = buf;
-    @memset(buf, 0);
-    var at: usize = 0;
-    for (ms, 0..) |m, i| {
-        const dst = buf[at * rb ..][0 .. m.rows * rb];
-        at += m.rows;
-        if (keyed) if (cache.?.get(keys[i], dst.len)) |b| {
-            @memcpy(dst, b);
-            continue;
-        };
-        try convertQ4(gpa, m, dst, rb);
-        if (keyed) cache.?.put(keys[i], dst);
-    }
-    return buf;
-}
-
-/// m's rows as q4g into dst (rows of rb bytes), on up to 16 threads.
-fn convertQ4(gpa: std.mem.Allocator, m: Mat, dst: []u8, rb: usize) !void {
-    const Job = struct {
-        fn run(mm: Mat, d: []u8, r: usize, lo: usize, hi: usize, tmp: []f32) void {
-            for (lo..hi) |i| {
-                mm.row(i, tmp);
-                @import("gpu.zig").quantRowQ4G(tmp, d[i * r ..][0..r]);
-            }
-        }
-    };
-    const nt: usize = if (m.rows * m.cols >= 1 << 20) @min(16, std.Thread.getCpuCount() catch 1) else 1;
-    const tmp = try gpa.alloc(f32, m.cols * nt);
-    defer gpa.free(tmp);
-    var ts: [16]?std.Thread = @splat(null);
-    const per = (m.rows + nt - 1) / nt;
-    for (0..nt) |t| {
-        const lo = @min(m.rows, t * per);
-        const hi = @min(m.rows, lo + per);
-        if (lo == hi) continue;
-        const tb = tmp[t * m.cols ..][0..m.cols];
-        if (t + 1 < nt) {
-            ts[t] = std.Thread.spawn(.{}, Job.run, .{ m, dst, rb, lo, hi, tb }) catch null;
-            if (ts[t] != null) continue;
-        }
-        Job.run(m, dst, rb, lo, hi, tb);
-    }
-    for (ts) |th| if (th) |x| x.join();
 }
 
 /// The stored bytes of `ms` back to back (float uploads), from the cache where it has them.
@@ -441,14 +398,21 @@ pub fn has(cache: ?*const Cache, ms: []const Mat, kind: Kind, gl: u8, rb: usize)
     return true;
 }
 
-/// m's rows as int8 (q6: as q6g) into `dst` (rows of rb bytes, zeroed), on up to 8 threads when large.
-fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize, q6: bool) !void {
-    if (m.enc == .q8r64 and !q6) return @memcpy(dst, m.data); // the GPU's layout already (gl 6)
+const PackMode = enum { q8, q6, q4 };
+
+/// m's rows as int8, q6g, or q4g into `dst` (rows of rb bytes, zeroed), on up to 8 threads when large.
+fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize, mode: PackMode) !void {
+    if (m.enc == .q8r64 and mode == .q8) return @memcpy(dst, m.data); // the GPU's layout already (gl 6)
     const Job = struct {
-        fn run(mm: Mat, g: u8, d: []u8, r: usize, lo: usize, hi: usize, tmp: []f32, six: bool) void {
+        fn run(mm: Mat, g: u8, d: []u8, r: usize, lo: usize, hi: usize, tmp: []f32, pm: PackMode) void {
+            const gs = @as(usize, 1) << @intCast(g);
             for (lo..hi) |i| {
                 mm.row(i, tmp);
-                if (six) quantRowQ6G(tmp, d[i * r ..][0..r], @as(usize, 1) << @intCast(g)) else quantRowQ8G(tmp, d[i * r ..][0..r], @as(usize, 1) << @intCast(g));
+                switch (pm) {
+                    .q8 => quantRowQ8G(tmp, d[i * r ..][0..r], gs),
+                    .q6 => quantRowQ6G(tmp, d[i * r ..][0..r], gs),
+                    .q4 => @import("gpu.zig").quantRowQ4G(tmp, d[i * r ..][0..r], gs),
+                }
             }
         }
     };
@@ -461,8 +425,8 @@ fn convert(gpa: std.mem.Allocator, m: Mat, gl: u8, dst: []u8, rb: usize, q6: boo
         const lo = @min(m.rows, t * per);
         const hi = @min(m.rows, lo + per);
         const tt = tmp[t * m.cols ..][0..m.cols];
-        if (t + 1 < nt) ts[t] = std.Thread.spawn(.{}, Job.run, .{ m, gl, dst, rb, lo, hi, tt, q6 }) catch null;
-        if (ts[t] == null) Job.run(m, gl, dst, rb, lo, hi, tt, q6);
+        if (t + 1 < nt) ts[t] = std.Thread.spawn(.{}, Job.run, .{ m, gl, dst, rb, lo, hi, tt, mode }) catch null;
+        if (ts[t] == null) Job.run(m, gl, dst, rb, lo, hi, tt, mode);
     }
     for (ts) |t| if (t) |th| th.join();
 }

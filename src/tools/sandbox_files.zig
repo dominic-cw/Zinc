@@ -2,6 +2,7 @@
 //! Only regular files are reported, opened without following symlinks.
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
+const beneath = @import("beneath.zig");
 
 pub const File = struct {
     name: []u8, // relative to the workspace
@@ -10,7 +11,7 @@ pub const File = struct {
     bytes: []u8,
 };
 
-const Sig = struct { size: u64, mtime: i96, inode: u64 };
+const Sig = struct { size: u64, mtime: i96, ctime: i96, inode: u64 };
 pub const Snapshot = std.StringHashMapUnmanaged(Sig);
 
 pub const max_files = 256;
@@ -43,6 +44,14 @@ fn openRegular(io: std.Io, dir: std.Io.Dir, name: [:0]const u8) ?std.Io.File {
     return f;
 }
 
+/// Push a subdir onto the walker without following a symlink the guest swapped in
+/// after readdir (std's `enter` opens with follow_symlinks = true).
+fn enterNoFollow(ar: std.mem.Allocator, io: std.Io, w: *std.Io.Dir.SelectiveWalker, e: std.Io.Dir.Walker.Entry) !void {
+    var nd = try e.dir.openDir(io, e.basename, .{ .iterate = true, .follow_symlinks = false });
+    errdefer nd.close(io);
+    try w.stack.append(ar, .{ .iter = nd.iterateAssumeFirstIteration(), .dirname_len = w.name_buffer.items.len - 1 });
+}
+
 /// Regular files under `root`; unreadable dirs are skipped and the walk stops at `max_walk`
 /// entries or any other error, so code in the sandbox cannot break later runs.
 pub fn snapshot(ar: std.mem.Allocator, io: std.Io, root: []const u8) !Snapshot {
@@ -56,7 +65,12 @@ pub fn snapshotCut(ar: std.mem.Allocator, io: std.Io, root: []const u8, cut: *bo
     var d = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer d.close(io);
     var w = try d.walkSelectively(ar);
-    defer w.deinit();
+    // `deinit` frees memory only: close every dir still on the stack (all but the
+    // root item, whose dir is `d` above) on every exit, limit/error included.
+    defer {
+        while (w.stack.items.len > 1) w.leave(io);
+        w.deinit();
+    }
     var seen: usize = 0;
     while (w.next(io) catch null) |e| : (seen += 1) {
         if (seen >= max_walk) {
@@ -64,14 +78,15 @@ pub fn snapshotCut(ar: std.mem.Allocator, io: std.Io, root: []const u8, cut: *bo
             break;
         }
         if (e.kind == .directory) {
-            w.enter(io, e) catch {};
+            // never follow a symlink swapped in after readdir: O_NOFOLLOW on the basename
+            enterNoFollow(ar, io, &w, e) catch {};
             continue;
         }
         if (e.kind != .file and e.kind != .unknown) continue;
         const f = openRegular(io, e.dir, e.basename) orelse continue;
         defer f.close(io);
         const st = f.stat(io) catch continue;
-        try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = @bitCast(st.inode) });
+        try s.put(ar, try ar.dupe(u8, e.path), .{ .size = st.size, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds, .inode = @bitCast(st.inode) });
     }
     return s;
 }
@@ -103,8 +118,7 @@ pub fn changed(a: std.mem.Allocator, io: std.Io, root: []const u8, before: Snaps
         errdefer a.free(name);
         var bytes: []u8 = &.{};
         if (kv.value_ptr.size <= left) {
-            const z = try arena.allocator().dupeSentinel(u8, name, 0);
-            if (openRegular(io, d, z)) |f| {
+            if (beneath.openRead(io, d, name) catch null) |f| {
                 defer f.close(io);
                 bytes = try a.alloc(u8, kv.value_ptr.size);
                 const n = f.readPositionalAll(io, bytes, 0) catch 0;

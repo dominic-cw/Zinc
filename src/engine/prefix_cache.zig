@@ -10,6 +10,8 @@ const State = @import("state.zig").State;
 const Snapshot = @import("snapshot.zig").Snapshot;
 const Image = @import("session.zig").Image;
 const conv_store = @import("conv_store.zig");
+const mem = @import("../mem/mem.zig");
+const Saver = @import("disk_saver.zig").Saver;
 
 pub const Entry = struct {
     tokens: []u32,
@@ -104,12 +106,21 @@ pub const Cache = struct {
     every: usize = 1024,
     clock: u64 = 0,
     held: usize = 0,
+    copies: usize = 0, // held's copied state; the rest KV pages (the ledger's notes, mem.zig)
     hits: u64 = 0,
     puts: u64 = 0,
     evictions: u64 = 0,
     rejected: u64 = 0, // states larger than the whole budget
     /// Evicted entries worth reading back go to a file here (engine/conv_store.zig).
+    /// The write runs on `saver`'s helper when set (scheduler/serve); otherwise it is
+    /// synchronous on the caller's thread (tests, ZINC_SERIAL).
     spill: ?*conv_store.Store = null,
+    /// Off-thread spill writer (engine/disk_saver.zig): spillOut only forks the entry
+    /// there; null in tests and ZINC_SERIAL (synchronous, as before).
+    saver: ?*Saver = null,
+    /// Cost figures learned from finished spills, off-thread (a finished spill notes
+    /// its bytes and time here on the helper thread).
+    spill_cost: @import("disk_saver.zig").CostSink = .{},
     cost: Cost = .{},
     spilled: u64 = 0,
     reuse_hits: [3]u64 = @splat(0), // by Source
@@ -123,6 +134,8 @@ pub const Cache = struct {
     }
 
     pub fn deinit(c: *Cache) void {
+        mem.prefix_states.resize(c.copies, 0);
+        mem.prefix_kv.resize(c.held - c.copies, 0);
         for (c.entries.items) |e| c.drop(e);
         c.entries.deinit(c.gpa);
         c.by_key.deinit(c.gpa);
@@ -285,7 +298,13 @@ pub const Cache = struct {
             const br = b.rank().?;
             if (at == null or r < br or (r == br and e.used < b.used)) at = i;
         };
-        const e = c.entries.swapRemove(at orelse return false);
+        c.removeAt(at orelse return false);
+        return true;
+    }
+
+    /// Entry `at` out: to disk if worth it, its pages and copies freed.
+    fn removeAt(c: *Cache, at: usize) void {
+        const e = c.entries.swapRemove(at);
         c.spillOut(e);
         _ = c.by_key.remove(.{ .hash = e.hash, .len = e.len });
         c.account(e, -1);
@@ -293,17 +312,53 @@ pub const Cache = struct {
         const n = e.len;
         c.drop(e);
         c.lenGone(n);
+    }
+
+    /// evict, among the entries that alone hold some KV page (dropping one frees that page;
+    /// pages a live state shares stay): room for a request (server/kv_share.zig). false: none.
+    pub fn evictFreeing(c: *Cache) bool {
+        var at: ?usize = null;
+        for (c.entries.items, 0..) |e, i| {
+            const r = e.rank() orelse continue;
+            if (!soleHolder(&e.snap)) continue;
+            const b = if (at) |j| c.entries.items[j] else e;
+            const br = b.rank().?;
+            if (at == null or r < br or (r == br and e.used < b.used)) at = i;
+        }
+        c.removeAt(at orelse return false);
         return true;
     }
 
     fn spillOut(c: *Cache, e: *Entry) void {
         const s = c.spill orelse return;
         if (!c.cost.reloadWins(e.len, e.bytes)) return;
+        if (c.saver) |sv| {
+            // off the caller's thread: clone the snapshot (KV forked, copies copied)
+            // and queue it; the helper writes. A full queue drops the spill (the entry
+            // still goes; a later hit re-writes it). A stopped saver refuses: that is
+            // serve's stop, where no helper runs any more and the pinned spill must
+            // still land, so fall through to the synchronous write below.
+            if (!sv.isStopped()) {
+                const queued = sv.offerSpill(&e.snap, e.tokens, e.bytes);
+                if (queued) c.spilled += 1;
+                return;
+            }
+        }
         const t0 = std.Io.Timestamp.now(s.io, .awake).nanoseconds;
-        s.saveKeep(&e.snap, e.tokens) catch return;
+        const wrote = s.saveKeepWrote(&e.snap, e.tokens) catch return;
         const dt: u64 = @intCast(@max(1, std.Io.Timestamp.now(s.io, .awake).nanoseconds - t0));
-        c.cost.noteDisk(e.bytes, dt);
+        if (wrote) c.cost.noteDisk(e.bytes, dt); // a touch is no disk figure
         c.spilled += 1;
+    }
+
+    /// The idle release: every entry but the pinned one goes, the worthwhile ones to disk.
+    /// With a saver only as many as its queue takes now: the rest go at a later sweep
+    /// (shrinkTo(0) would drop those past the queue's bound unwritten).
+    pub fn releaseIdle(c: *Cache) void {
+        while (c.entries.items.len > 0) {
+            if (c.saver) |sv| if (sv.full()) return;
+            if (!c.evict(null)) return;
+        }
     }
 
     /// Free memory down to `budget` bytes (the governor, lite mode, idle release), spilling
@@ -315,6 +370,12 @@ pub const Cache = struct {
 
     /// held: the copies plus every KV page, each once.
     fn account(c: *Cache, e: *Entry, dir: i2) void {
+        const was = .{ c.copies, c.held - c.copies };
+        defer {
+            mem.prefix_states.resize(was[0], c.copies);
+            mem.prefix_kv.resize(was[1], c.held - c.copies);
+        }
+        if (dir > 0) c.copies += e.snap.copy_bytes else c.copies -= e.snap.copy_bytes;
         if (dir > 0) c.held += e.snap.copy_bytes else c.held -= e.snap.copy_bytes;
         for (e.snap.layers) |l| if (l.kv) |kv| for (kv) |r| for (r.pages.items) |p| {
             const k = @intFromPtr(p);
@@ -344,8 +405,18 @@ fn pageCount(s: *const Snapshot) usize {
     return n;
 }
 
+/// Whether s alone holds one of its KV pages.
+fn soleHolder(s: *const Snapshot) bool {
+    for (s.layers) |l| if (l.kv) |kv| for (kv) |r| for (r.pages.items) |p| {
+        if (@import("../kv/pages.zig").refs(p) == 1) return true;
+    };
+    return false;
+}
+
 /// bytesOf a snapshot of `st`, without making it.
 fn bytesFor(st: *State) usize {
+    // x/streams ride in a snapshot's arena but are not counted either way: the
+    // entry's bytes are asserted equal to this estimate
     var n: usize = 0;
     for (st.layers) |*ls| {
         if (ls.gdn) |g| n += std.mem.sliceAsBytes(g.s).len + std.mem.sliceAsBytes(g.hist).len;
@@ -428,6 +499,38 @@ test "prefix cache: a longest proper prefix restores; past the budget unrestored
     c.shrinkTo(0);
     try testing.expectEqual(@as(usize, 1), c.entries.items.len);
     try testing.expectEqual(Kind.pinned, c.entries.items[0].kind);
+}
+
+test "ledger: the prefix cache's notes on kv and states follow held; deinit gives them back" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var m = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer m.deinit();
+    var toks: [24]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 250);
+    var st = try State.init(gpa, &m);
+    defer st.deinit();
+    const k0 = mem.prefix_kv.get();
+    const s0 = mem.prefix_states.get();
+    var c = Cache.init(gpa, std.math.maxInt(usize));
+    c.min_len = 8;
+    _ = try m.prefill(&st, toks[0..16], false, null);
+    try c.put(&st, toks[0..16]);
+    _ = try m.prefill(&st, toks[16..24], false, null);
+    try c.put(&st, &toks);
+    try testing.expect(c.copies > 0 and c.held > c.copies);
+    try testing.expectEqual(s0 + c.copies, mem.prefix_states.get());
+    try testing.expectEqual(k0 + c.held - c.copies, mem.prefix_kv.get());
+    c.budget = c.held - 1; // one entry goes
+    c.shrinkTo(c.budget);
+    try testing.expectEqual(@as(u64, 1), c.evictions);
+    try testing.expectEqual(s0 + c.copies, mem.prefix_states.get());
+    try testing.expectEqual(k0 + c.held - c.copies, mem.prefix_kv.get());
+    c.deinit(); // the other entry, never evicted
+    try testing.expectEqual(s0, mem.prefix_states.get());
+    try testing.expectEqual(k0, mem.prefix_kv.get());
 }
 
 test "prefix cache: a periodic entry over a quarter of the budget is refused before any copy" {

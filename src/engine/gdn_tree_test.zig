@@ -61,6 +61,7 @@ pub fn Rig(comptime s: Shape) type {
             x.d.k128 = null;
             x.d.kc = null;
             x.d.kt = null;
+            x.d.k_gdn_keep = null;
             x.d.scr = 0;
             x.d.scr_cap = 0;
             x.d.gdn_regs = false;
@@ -124,6 +125,13 @@ fn check(comptime s: Shape, gpu: *Gpu, a: std.mem.Allocator, r: std.Random, segs
             const got_h = try x.get(a, x.bufs[1], R.nh);
             // its outputs are the pass's for those rows
             try testing.expectEqualSlices(u32, bits(o[r0 * R.vd ..][0 .. kept * R.vd]), bits(try x.get(a, x.bufs[10] + r0 * R.vd * 4, kept * R.vd)));
+            // state-only gdnKeep matches gdnRun's state and conv history to the bit
+            try x.reset();
+            const b = x.bufs;
+            const off = devstep.Dev.off;
+            try x.d.gdnKeep(R.c, 0, .{ .s = x.host_s, .hist = x.host_h }, kept, off(b[6], r0 * R.cd), off(b[7], r0 * R.vd), off(b[8], r0 * s.nv), off(b[9], r0 * s.nv), off(b[10], r0 * R.vd), off(b[11], r0 * R.cd));
+            try testing.expectEqualSlices(u32, bits(got_s), bits(try x.get(a, x.bufs[0], R.ns)));
+            try testing.expectEqualSlices(u32, bits(got_h), bits(try x.get(a, x.bufs[1], R.nh)));
             // and its state the old rounds' (chunkwise at dk 128) within their tolerance
             try x.reset();
             try x.rows(r0, kept, false);

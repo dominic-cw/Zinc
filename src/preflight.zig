@@ -84,7 +84,7 @@ pub const CudaProbe = extern struct {
     };
 };
 
-const CpuFlags = extern struct {
+pub const CpuFlags = extern struct {
     has_avx512f: bool,
     has_avx512bw: bool,
     has_avx512vnni: bool,

@@ -244,6 +244,78 @@ void main() {
 }
 #endif
 
+// int8 weights x int8 activations, 2 rows per warp or workgroup (halves activation loads)
+#if defined(K_mv_warp_q8q8_r2) || defined(K_mv_block_q8q8_r2)
+PC { ptr w, xq, xs, y; uint rows, cols; } p;
+void rowPartQ8Q8R2(uint row0, uint row1, uint t, uint n, out float a0, out float a1) {
+    uint cols = p.cols;
+    uint64_t rb = q8gRowBytes(cols, 6);
+    uint64_t r0 = p.w + uint64_t(row0) * rb;
+    uint64_t r1 = p.w + uint64_t(row1) * rb;
+    I32x4 rv0 = I32x4(r0), rv1 = I32x4(r1), a4 = I32x4(p.xq);
+    F16 sc0 = F16(r0 + cols), sc1 = F16(r1 + cols);
+    F32 xs = F32(p.xs);
+    float acc0 = 0.f, acc1 = 0.f;
+    for (uint j = t; j < cols / 16; j += n) {
+        ivec4 a = a4.v[j];
+        ivec4 v0 = rv0.v[j], v1 = rv1.v[j];
+        int d0 = dp4a(v0.x, a.x, 0);
+        d0 = dp4a(v0.y, a.y, d0);
+        d0 = dp4a(v0.z, a.z, d0);
+        d0 = dp4a(v0.w, a.w, d0);
+        int d1 = dp4a(v1.x, a.x, 0);
+        d1 = dp4a(v1.y, a.y, d1);
+        d1 = dp4a(v1.z, a.z, d1);
+        d1 = dp4a(v1.w, a.w, d1);
+        float xsv = xs.v[j / 4];
+        acc0 += float(sc0.v[j / 4]) * xsv * float(d0);
+        acc1 += float(sc1.v[j / 4]) * xsv * float(d1);
+    }
+    a0 = acc0;
+    a1 = acc1;
+}
+shared float part0[32], part1[32];
+void main() {
+#ifdef K_mv_warp_q8q8_r2
+    uint row0 = (GIDX / 32) * 2, ln = TID.x & 31;
+    if (row0 >= p.rows) return;
+    uint row1 = row0 + 1 < p.rows ? row0 + 1 : row0;
+    float a0, a1;
+    rowPartQ8Q8R2(row0, row1, ln, 32, a0, a1);
+    float s0 = warpSum(a0), s1 = warpSum(a1);
+    if (ln == 0) {
+        F32(p.y).v[row0] = s0;
+        if (row0 + 1 < p.rows) F32(p.y).v[row0 + 1] = s1;
+    }
+#else
+    uint row0 = BID.x * 2;
+    if (row0 >= p.rows) return;
+    uint row1 = row0 + 1 < p.rows ? row0 + 1 : row0;
+    float a0, a1;
+    rowPartQ8Q8R2(row0, row1, TID.x, BDIM.x, a0, a1);
+    float s0 = warpSum(a0), s1 = warpSum(a1);
+    if ((TID.x & 31) == 0) {
+        part0[TID.x / 32] = s0;
+        part1[TID.x / 32] = s1;
+    }
+    barrier();
+    if (TID.x < 32) {
+        s0 = TID.x < BDIM.x / 32 ? part0[TID.x] : 0.f;
+        s1 = TID.x < BDIM.x / 32 ? part1[TID.x] : 0.f;
+        s0 = warpSum(s0);
+        s1 = warpSum(s1);
+        if (TID.x == 0) {
+            F32(p.y).v[row0] = s0;
+            if (row0 + 1 < p.rows) F32(p.y).v[row0 + 1] = s1;
+        }
+    }
+#endif
+}
+#endif
+
 #ifdef SKINNY
+#if defined(Q4Q8) || defined(Q6Q8)
+#include "packed.glsl"
+#endif
 #include "skinny.glsl"
 #endif

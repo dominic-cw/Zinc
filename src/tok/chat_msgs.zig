@@ -22,7 +22,7 @@ pub const Msg = struct {
     call_id: ?[]const u8 = null,
 };
 
-pub const Error = error{ InvalidRequest, UnsupportedContent, UnsupportedRole, InvalidToolArguments, OutOfMemory };
+pub const Error = error{ InvalidRequest, UnsupportedContent, UnsupportedRole, InvalidToolArguments, PreviousResponseUnsupported, OutOfMemory };
 
 fn str(o: Obj, key: []const u8) ?[]const u8 {
     const v = o.get(key) orelse return null;
@@ -55,6 +55,51 @@ pub fn imagePart(o: Obj) Error!?Part {
     return .{ .text = "", .image = url[comma + 1 ..] };
 }
 
+fn b64Text(a: std.mem.Allocator, s: []const u8) ?[]u8 {
+    var clean: std.ArrayList(u8) = .empty;
+    for (s) |ch| if (!std.ascii.isWhitespace(ch)) clean.append(a, ch) catch return null;
+    defer clean.deinit(a);
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(clean.items) catch return null;
+    const out = a.alloc(u8, n) catch return null;
+    dec.decode(out, clean.items) catch return null;
+    return out;
+}
+
+/// An Anthropic `document` block as text parts: text sources (and base64 `text/*`)
+/// are shown, `content` sources recurse, anything else (e.g. a PDF) is a placeholder.
+/// A failed decode or missing media type still yields the placeholder, never an error,
+/// so one document cannot brick the conversation history.
+fn documentParts(a: std.mem.Allocator, o: Obj) Error![]const Part {
+    const srcv = o.get("source") orelse return Error.InvalidRequest;
+    if (srcv != .object) return Error.InvalidRequest;
+    const src = srcv.object;
+    const stype = str(src, "type") orelse "";
+    const media = str(src, "media_type") orelse "";
+    const title = str(o, "title");
+    const placeholder = try std.fmt.allocPrint(a, "[document not shown: {s}]", .{if (media.len > 0) media else if (stype.len > 0) stype else "unknown"});
+    if (std.mem.eql(u8, stype, "text")) {
+        const data = str(src, "data") orelse "";
+        const text = if (title) |t| try std.fmt.allocPrint(a, "{s}\n{s}", .{ t, data }) else data;
+        return a.dupe(Part, &.{.{ .text = text }}) catch return Error.OutOfMemory;
+    }
+    if (std.mem.eql(u8, stype, "content")) {
+        const inner = try textParts(a, src.get("content"));
+        if (title == null) return inner;
+        const out = a.alloc(Part, inner.len + 1) catch return Error.OutOfMemory;
+        out[0] = .{ .text = try std.fmt.allocPrint(a, "{s}\n", .{title.?}) };
+        @memcpy(out[1..], inner);
+        return out;
+    }
+    if (std.mem.eql(u8, stype, "base64") and std.mem.startsWith(u8, media, "text/")) {
+        if (b64Text(a, str(src, "data") orelse "")) |decoded| {
+            const text = if (title) |t| try std.fmt.allocPrint(a, "{s}\n{s}", .{ t, decoded }) else decoded;
+            return a.dupe(Part, &.{.{ .text = text }}) catch return Error.OutOfMemory;
+        }
+    }
+    return a.dupe(Part, &.{.{ .text = placeholder }}) catch return Error.OutOfMemory;
+}
+
 /// Message content as its text and image parts, in order, exactly as sent: parts are
 /// concatenated with no separator (a part that needs a newline carries it; see the
 /// multi-part test in chat.zig). Text-bearing types: OpenAI "text", Responses
@@ -74,6 +119,10 @@ fn textParts(a: std.mem.Allocator, v: ?Value) Error![]const Part {
                     continue;
                 }
                 const kind = str(o, "type") orelse "";
+                if (std.mem.eql(u8, kind, "document")) {
+                    for (try documentParts(a, o)) |p| try list.append(a, p);
+                    continue;
+                }
                 if (std.mem.eql(u8, kind, "tool_reference")) { // Claude Code's tool search: the tool is in `tools`
                     try list.append(a, .{ .text = try std.fmt.allocPrint(a, "Loaded tool: {s}\n", .{str(o, "tool_name") orelse "?"}) });
                     continue;
@@ -165,7 +214,9 @@ fn array(o: Obj, key: []const u8) []const Value {
 }
 
 pub fn fromOpenAi(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
-    for (array(root, "messages")) |mv| {
+    const messages = root.get("messages") orelse return Error.InvalidRequest;
+    if (messages != .array or messages.array.items.len == 0) return Error.InvalidRequest;
+    for (messages.array.items) |mv| {
         if (mv != .object) return Error.InvalidRequest;
         const m = mv.object;
         const role_s = str(m, "role") orelse return Error.InvalidRequest;
@@ -199,6 +250,8 @@ fn dropBilling(a: std.mem.Allocator, s: Value) Error!Value {
 }
 
 pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
+    const messages = root.get("messages") orelse return Error.InvalidRequest;
+    if (messages != .array or messages.array.items.len == 0) return Error.InvalidRequest;
     if (root.get("system")) |s0| {
         const s = try dropBilling(a, s0);
         const empty = switch (s) {
@@ -208,7 +261,7 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
         };
         if (!empty) try out.append(a, .{ .role = .system, .parts = try textParts(a, s) });
     }
-    for (array(root, "messages")) |mv| {
+    for (messages.array.items) |mv| {
         if (mv != .object) return Error.InvalidRequest;
         const m = mv.object;
         const role = std.meta.stringToEnum(Role, str(m, "role") orelse return Error.InvalidRequest) orelse return Error.UnsupportedRole;
@@ -244,8 +297,19 @@ pub fn fromAnthropic(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
                     split = true;
                 } else if (std.mem.eql(u8, kind, "tool_result")) {
                     // results go first, as their own tool turns; any text follows as the user turn
-                    try out.append(a, .{ .role = .tool, .call_id = str(b, "tool_use_id"), .parts = try textParts(a, b.get("content")) });
+                    var parts = try textParts(a, b.get("content"));
+                    if (b.get("is_error")) |ie| if (ie == .bool and ie.bool) {
+                        // a failed result renders as an error (the server-tool marker); absent or
+                        // false stays byte-identical, so the prefix cache keeps matching
+                        const marked = try a.alloc(Part, parts.len + 1);
+                        marked[0] = .{ .text = "error: " };
+                        @memcpy(marked[1..], parts);
+                        parts = marked;
+                    };
+                    try out.append(a, .{ .role = .tool, .call_id = str(b, "tool_use_id"), .parts = parts });
                     results += 1;
+                } else if (std.mem.eql(u8, kind, "document")) {
+                    try texts.appendSlice(a, try documentParts(a, b));
                 } else if (!std.mem.eql(u8, kind, "redacted_thinking")) return Error.UnsupportedContent;
             },
             else => return Error.InvalidRequest,

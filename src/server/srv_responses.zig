@@ -88,7 +88,10 @@ pub const Out = struct {
     fn tick(ctx: *anyopaque) anyerror!void {
         const o: *Out = @ptrCast(@alignCast(ctx));
         try http.checkConnection(o.fd);
-        if (!o.stream) return;
+        if (!o.stream) {
+            try http.tickJson(o.fd);
+            return;
+        }
         try o.head();
         try http.writeAll(o.fd, ": keep-alive\n\n");
     }
@@ -97,10 +100,14 @@ pub const Out = struct {
     pub fn end(o: *Out, r: *const loop.Outcome) !void {
         try o.head();
         var out: usize = 0;
-        for (r.gens) |g| out += g.produced;
+        var reasoning: usize = 0;
+        for (r.gens) |g| {
+            out += g.produced;
+            reasoning += g.reasoning;
+        }
         const p = if (r.gens.len > 0) r.gens[0] else loop.Gen{ .prompt = 0, .reused = 0, .produced = 0 };
         o.em.truncated = r.truncated;
-        const final = try o.em.finish(.{ .input = p.prompt, .cached = p.reused, .output = out, .truncated = r.truncated });
+        const final = try o.em.finish(.{ .input = p.prompt, .cached = p.reused, .output = out, .reasoning = reasoning, .truncated = r.truncated });
         if (!o.stream) http.sendHttp(o.fd, "200 OK", "application/json", final);
     }
 };

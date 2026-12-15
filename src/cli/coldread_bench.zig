@@ -7,6 +7,7 @@
 //! in RAM (the syscalls' cost). Uniform random routing (the worst case for reads).
 //!   [--layers 6] [--tokens 14] [--runs 5] [--threads 4] [--gap-us 300] [--file P] [--compressed]
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const bpx = engine.bpx;
 const moe = @import("../engine/moe.zig");
@@ -23,11 +24,12 @@ const H = 2048;
 const I = 512;
 
 const Ahead = enum { none, oracle, p60 };
-const Cell = struct { name: []const u8, note: bool = false, warm: bool = false, ahead: Ahead = .none, floor: bool = false, cached: bool = false };
+const Cell = struct { name: []const u8, note: bool = false, warm: bool = false, ahead: Ahead = .none, floor: bool = false, cached: bool = false, stage: bool = false };
 const cells = [_]Cell{
     .{ .name = "plain faults" },
     .{ .name = "WILLNEED at route (xtier.note)", .note = true },
     .{ .name = "pf_warm helpers", .warm = true },
+    .{ .name = "stager pread fill (B1)", .stage = true },
     .{ .name = "pf_warm + WILLNEED at route", .note = true, .warm = true },
     .{ .name = "pf_warm + next layer, exact", .warm = true, .ahead = .oracle },
     .{ .name = "pf_warm + next layer, 60% + 40% wrong", .warm = true, .ahead = .p60 },
@@ -107,7 +109,7 @@ fn usage(out: *std.Io.Writer) !u8 {
 
 fn scratch(a: std.mem.Allocator) []const u8 {
     if (std.c.getenv("ZINC_SCRATCH")) |s| return std.mem.span(s);
-    return std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{std.mem.span(std.c.getenv("HOME") orelse "/tmp")}) catch ".";
+    return std.fmt.allocPrint(a, "{s}/data/zinc-scratch", .{std.mem.span(libc.getenv("HOME") orelse "/tmp")}) catch ".";
 }
 
 fn mb(b: usize) f64 {
@@ -185,6 +187,7 @@ const Rig = struct {
         const n = o.tokens;
         var r: Rig = .{ .a = a, .io = io, .lay = lay, .fd = fd, .o = o, .pool = pool, .cfg = cfg, .b = undefined, .x = try a.alloc(f32, n * H), .y = try a.alloc(f32, n * H), .logits = try a.alloc([]f32, lay.layers), .masks = try a.alloc(pw.Mask, lay.layers), .guess = try a.alloc(pw.Mask, lay.layers) };
         r.b = try moe.Batch.init(a, &r.cfg, n);
+        r.b.prefill = true; // a short prefill's experts, as prefill runs them (xtier)
         for (r.x) |*v| v.* = rnd.floatNorm(f32);
         for (r.logits, r.masks) |*l, *m| {
             l.* = try a.alloc(f32, n * E);
@@ -225,6 +228,7 @@ const Rig = struct {
     fn cell(r: *Rig, c: Cell) !f64 {
         const size = r.lay.fileBytes();
         if (!c.cached) _ = linux.fadvise(r.fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+        if (c.stage) _ = linux.fadvise(r.fd, 0, @intCast(r.lay.fileBytes()), linux.POSIX_FADV.DONTNEED);
         const m = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, r.fd, 0);
         defer std.posix.munmap(m);
         filemap.add(m, r.fd, 0);
@@ -236,6 +240,12 @@ const Rig = struct {
         if (c.cached) _ = try r.pass(ls, .{}, false, null); // warm every routed page first
         if (!c.cached and resident(m) > 0) std.debug.print("coldread: {d} pages cached before a cold run\n", .{resident(m)});
         if (c.floor) return r.floor(ls, @intFromPtr(m.ptr));
+        if (c.stage) {
+            // truly cold: fadvise(0,0,DONTNEED) left pages resident above, so evict the
+            // whole span the way pkg_cache.py does, then remap the layers over it
+            _ = linux.fadvise(r.fd, 0, @intCast(size), linux.POSIX_FADV.DONTNEED);
+            return r.stage(ls);
+        }
         var t: ?*xtier.Tiers = null;
         if (c.note) {
             t = try xtier.Tiers.create(std.heap.page_allocator, ls, m, 0, false);
@@ -276,6 +286,28 @@ const Rig = struct {
             _ = std.c.nanosleep(&ts, &ts);
         }
         return @as(f64, @floatFromInt(ns)) / 1e6;
+    }
+
+    /// B1's stager fill over every routed expert's ranges, no compute: ms (the pinned-buffer
+    /// memcpy the Stager uploads is the mmap arm of stagePieces, timed elsewhere).
+    fn stage(r: *Rig, ls: []const bpx.Layer) !f64 {
+        const stg = @import("../engine/xpf_stage.zig");
+        var s = stg.Stager{ .gpa = r.a, .io = r.io, .copy = null, .nhelp = 8 };
+        const t0 = os.monoNs();
+        // one seg per layer's whole file span, into a layer-sized sink: the ranges the
+        // Stager uploads, at the layer's scale (8 MB steps are the Stager's business).
+        for (ls) |l| {
+            const first: [*]const u8 = @ptrCast(l.gu[0].data);
+            const last: [*]const u8 = l.dn[l.dn.len - 1].data;
+            const last_len = l.dn[l.dn.len - 1].rows * l.dn[l.dn.len - 1].cols / 2;
+            const src = first[0 .. (@intFromPtr(last) - @intFromPtr(first)) + last_len];
+            const sink = try r.a.alloc(u8, src.len);
+            defer r.a.free(sink);
+            const one = [_]stg.Seg{.{ .src = src, .dst = @intCast(@intFromPtr(sink.ptr)) }};
+            try stg.stagePieces(&s, &one);
+        }
+        const ns_total: f64 = @floatFromInt(os.monoNs() - t0);
+        return ns_total / 1e6;
     }
 
     /// 8 threads pread every routed expert's ranges of every layer, no compute: ms.

@@ -70,10 +70,9 @@ fn run(init: std.process.Init) !u8 {
         return 0;
     }
     if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "help")) {
-        try stderr.print("usage: zn <gen --model DIR --prompt TEXT [--spec N] [--mtp FILE] [--drafter FILE] | chat [--prompt TEXT] | serve --model DIR [--port 8080] [--spec N] [--mtp FILE] | quant | zir build / verify | kld | expert-ladder | alloc | sensitivity | gate | calib | calib-gen | compile | mtp-accept | draft-dump | mtp-tune | qch-train | claude | codex | pi [--persist] | hermes | opencode | status | stop | plan [--vram-free 12G --ram-free 50G] | preflight [--json] [--no-bench] | ple-extract | inspect <pack.qpk> | bench [model] | perf | eval [--quick] | metal-check [--bench]>\n", .{});
-        try stderr.writeAll("gen and serve use indexed prompt lookup at depth 8 by default. --mtp FILE selects MTP at depth 2 by default. --spec 0 disables speculative decoding.\n");
-        try stderr.flush();
-        return @backingInt(zinc.config.ExitCode.usage);
+        try stdout.writeAll(zinc.cli_io.help_text);
+        try stdout.flush();
+        return @backingInt(zinc.config.ExitCode.ok);
     }
 
     const cmd = args[1];
@@ -162,7 +161,7 @@ fn run(init: std.process.Init) !u8 {
         zinc.pull_mtp.pull(io, arena, dest, stdout) catch |e| {
             try stderr.print("zn pull --mtp: {s}\n", .{@errorName(e)});
             try stderr.flush();
-            return 1;
+            return @backingInt(zinc.config.ExitCode.refused_resource);
         };
         try stdout.flush();
         return 0;
@@ -183,7 +182,16 @@ fn run(init: std.process.Init) !u8 {
             } else if (std.mem.eql(u8, args[i], "--run")) {
                 run_now = true;
             } else if (std.mem.startsWith(u8, args[i], "-")) {
+                if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
+                    try stdout.writeAll("usage: zn pull [--repo ID] [--out DIR] [--run]\n");
+                    try stdout.flush();
+                    return @backingInt(zinc.config.ExitCode.ok);
+                }
                 try raw_stderr.print("zn pull: unknown flag '{s}'\nusage: zn pull [--repo ID] [--out DIR] [--run]\n", .{args[i]});
+                try raw_stderr.flush();
+                return @backingInt(zinc.config.ExitCode.usage);
+            } else {
+                try raw_stderr.print("zn pull: unexpected '{s}' (with --run the repository is --repo ID)\n", .{args[i]});
                 try raw_stderr.flush();
                 return @backingInt(zinc.config.ExitCode.usage);
             }
@@ -192,7 +200,7 @@ fn run(init: std.process.Init) !u8 {
             zinc.pull.executePull(io, arena, repo, out_dir, stdout) catch |err| {
                 try stderr.print("zn pull: {s}\n", .{@errorName(err)});
                 try stderr.flush();
-                return @backingInt(zinc.config.ExitCode.usage);
+                return @backingInt(zinc.config.ExitCode.refused_resource);
             };
         } else try zinc.pull.printPullPlan(repo, out_dir, stdout);
         return 0;
@@ -312,6 +320,7 @@ fn run(init: std.process.Init) !u8 {
         if (args.len > 2 and std.mem.eql(u8, args[2], "dma")) return zinc.dma_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "xhot")) return zinc.xhot_bench.run(io, init.gpa, args[3..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "coldread")) return zinc.coldread_bench.run(io, init.gpa, args[3..], stdout);
+        if (args.len > 2 and std.mem.eql(u8, args[2], "rss")) return zinc.rss_check.runBenchRss(io, init.gpa, rest[1..], stdout);
         if (args.len > 2 and std.mem.eql(u8, args[2], "mtp")) {
             if (try zinc.cli_io.badBenchNoArgs("mtp", args[3..], stdout)) |c| return c;
             return zinc.mtp_bench.run(io, init.gpa, stdout);

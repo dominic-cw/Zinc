@@ -51,6 +51,7 @@ pub const pyjson = @import("tok/pyjson.zig");
 pub const ascii = @import("tok/ascii.zig");
 pub const pretok = @import("tok/pretok.zig");
 pub const stream_decoder = @import("tok/stream_decoder.zig");
+pub const tok_ctl = @import("tok/ctl.zig");
 pub const sampler = @import("tok/sampler.zig");
 pub const grammar = @import("tok/grammar.zig");
 pub const grammar_constraint = @import("tok/grammar_constraint.zig");
@@ -128,6 +129,7 @@ pub const coldread_bench = @import("cli/coldread_bench.zig");
 pub const vram_bench = @import("cli/vram_bench.zig");
 pub const xpf_bench = @import("cli/xpf_bench.zig");
 pub const pf_bench = @import("cli/pf_bench.zig");
+pub const rss_check = @import("cli/rss_check.zig");
 pub const share_bench = @import("cli/share_bench.zig");
 pub const long_bench = @import("cli/long_bench.zig");
 pub const mtp_bench = @import("cli/mtp_bench.zig");
@@ -157,4 +159,6 @@ test {
     _ = @import("cli/startup_ui.zig");
     _ = @import("server/reqlog.zig");
     _ = @import("cli/quant_gptq.zig"); // reached from root only through quant.zig's run
+    _ = @import("cli/conv_setup.zig"); // variant's tests
+    _ = @import("server/placement.zig"); // not reached from root: http imports it non-pub
 }

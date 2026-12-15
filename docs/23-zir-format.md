@@ -286,8 +286,15 @@ once). `zn pull` takes the first whose `min_ram_gib` fits the machine's total RA
 overrides. `bytes` is the sum of the variant's manifest shards, so a variant that cannot fit
 alone falls through to a smaller one even when its `need` (after resumed `.part` files) would.
 `min_ram_gib` = experts + half the PLE table + placement's 4 GiB margin (`pull.minRamGib`):
-the experts in RAM as `zn plan` wants them, and half the PLE table cacheable. So a 30 GB
-machine takes `default` and a 16 GB one `lite`.
+the experts in RAM as `zn plan` wants them, and half the PLE table cacheable.
+
+**`lite` is opt-in only (owner decision D3).** The lite package (q4g32 PLE) is not
+picked automatically until a real-model KL measurement says it is fine: `zn pull`,
+`zn setup` (CLI and web) and `zn doctor` never choose it on their own — boxes under
+~24 GiB get the default package with q8g32 PLE, and the exact need check then
+refuses a too-small disk. `lite` is reachable only with an explicit `--variant lite`
+(and in the web setup only as an explicit choice; the wizard offers just the one
+automatic variant today). `pull.choose` skips any variant named `lite`.
 
 **Published variants.** Two are ready to publish (defined in `cli/zir_pull.zig`
 `published_variants`; sizes modelled from the checkpoint headers and the measured macpkg
@@ -304,8 +311,9 @@ GPTQ + Hadamard rotation, per-layer plan: `experts.rot1`/`experts.plan1`), and t
 `lite`'s PLE is the macpkg's table measured: its shards sum to 29,118,646,880 B (27.12 GiB)
 with no vision and no MTP; adding the MTP component (1.60 GiB) gives the 28.72 GiB above.
 A 16 GB machine cannot hold the 12.97 GiB experts plus placement's 4 GiB margin alongside
-any cacheable PLE share, so `lite`'s 22.4 GiB `min_ram_gib` does not gate it in: `zn pull`
-falls through to the smallest variant, and the experts stay file-mapped rather than copied.
+any cacheable PLE share, so `lite`'s 22.4 GiB `min_ram_gib` does not gate it in either;
+with the D3 rule above `zn pull` takes `default` (or refuses on disk) and the experts
+stay file-mapped rather than copied.
 `--no-vision`/`--no-mtp` at pull time shrink either variant further (the `mtp`/`vision`
 shards are simply not fetched; `default` then matches `lite`'s footprint apart from PLE).
 

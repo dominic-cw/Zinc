@@ -170,6 +170,53 @@ test "tools over HTTP: zinc events, approval, the JSON reply, files" {
     try testing.expect(std.mem.indexOf(u8, r2.body, "\"name\":\"src/main.zig\"") != null);
 }
 
+test "keepalive: a slow tool-loop turn has one status line, stream and not" {
+    const alloc = testing.allocator;
+    var tok = try fixture.tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(alloc, &model, null);
+    defer session.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(arena.allocator(), &tmp);
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = alloc }, .max_steps = 2, .env = .{ .store = &store } };
+    defer rt.reg.deinit();
+    try agent_test.registry(&rt.reg);
+    const cfg: http.ServerConfig = .{ .io = testing.io, .loaded_model = &session, .tokenizer = &tok, .max_tokens = 400, .tools = &rt };
+    // every tick is due: as a reply slower than the interval on a slow box
+    http.test_interval_ms = 0;
+    defer http.test_interval_ms = null;
+    http.test_early200 = true; // ZINC_EARLY_200=1: the early 200 is what this test exercises
+    defer http.test_early200 = null;
+    const on = "{\"zinc_tools\":true," ++ agent_test.body[1..];
+    // not streamed: early headers, whitespace, then the JSON body, one status line
+    const req = try request(alloc, "/v1/chat/completions", "", on);
+    defer alloc.free(req);
+    const plain = try exchange(cfg, req, {}, ignore);
+    defer alloc.free(plain);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, plain, "HTTP/1.1 "));
+    const at = (std.mem.indexOf(u8, plain, "\r\n\r\n") orelse return error.MissingHeaders) + 4;
+    const v = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, plain[at..], " \r\n\t"), .{});
+    defer v.deinit();
+    try testing.expect(v.value.object.get("choices") != null);
+    // streamed: SSE headers only, and no line of the stream starts with a space
+    const sreq = try request(alloc, "/v1/chat/completions", "", "{\"stream\":true," ++ on[1..]);
+    defer alloc.free(sreq);
+    const sse = try exchange(cfg, sreq, {}, ignore);
+    defer alloc.free(sse);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, sse, "HTTP/1.1 "));
+    try testing.expect(std.mem.indexOf(u8, sse, "text/event-stream") != null and std.mem.indexOf(u8, sse, "application/json") == null);
+    try testing.expect(std.mem.indexOf(u8, sse, "\n ") == null);
+    try testing.expect(std.mem.endsWith(u8, sse, "data: [DONE]\n\n"));
+}
+
 test "tools on /v1 only by opt-in: zinc_tools true, or a web_search server-tool entry" {
     var rt: tools.Runtime = .{ .reg = .{ .gpa = testing.allocator } };
     defer rt.reg.deinit();

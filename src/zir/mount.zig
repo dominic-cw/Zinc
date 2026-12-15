@@ -177,7 +177,11 @@ const Shards = struct {
     /// size was not 4 KiB — the load-time memory flood on Apple silicon.)
     /// Windows has no FIXED file views: the whole range is copied instead.
     fn experts(s: *Shards, e: *const mf.Entry) ![]const u8 {
-        if (e.parts.len == 1) return s.bytes(e.parts[0]);
+        if (e.parts.len == 1) {
+            const b = try s.bytes(e.parts[0]);
+            @import("../engine/filemap.zig").viewAdvice(@intFromPtr(b.ptr), b.len);
+            return b;
+        }
         var total: usize = 0;
         for (e.parts) |p| total += @intCast(p.bytes);
         const pg = std.heap.pageSize();

@@ -70,6 +70,21 @@ test "quantized experts attach, run, and more bits stay closer to BF16" {
     _ = try xfile.attach(&model, bytes);
 }
 
+test "fingerprint does not panic on a tiny expert tensor" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = xfile.fingerprint(&model);
+    model.layers[0].moe.gate_up.data = &.{};
+    _ = xfile.fingerprint(&model);
+    const tiny32: [32]u8 = @splat(1);
+    model.layers[0].moe.gate_up.data = &tiny32;
+    _ = xfile.fingerprint(&model);
+}
+
 test "calibrated importance lowers the KL of the same format" {
     const gpa = testing.allocator;
     var ckpt = model_zig.Checkpoint.init(gpa);

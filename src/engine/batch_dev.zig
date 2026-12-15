@@ -216,30 +216,42 @@ pub const BatchDev = struct {
         std.debug.print("zn: GPU retired: decode continues on the host\n", .{});
     }
 
-    /// VRAM the mirror planning must leave for one stream's slot, round buffers and
-    /// saves (before they are made): GDN state+history a layer, save copies, and a
-    /// share of the round buffers. Bytes, counted against free VRAM at planning time.
-    pub fn planBytes(b: *const BatchDev, m: *const Model, rows: usize) u64 {
+    /// VRAM a round of n rows has yet to take: round buffers past the current ones and
+    /// prefill's chunk buffers (shared with rounds) past theirs. What is already held
+    /// (stream slots, saves, buffers) is not asked for again (D5: the cache paid twice).
+    pub fn growBytes(b: *const BatchDev, m: *const Model, n: usize) u64 {
         const c = &m.cfg;
-        var gdn: u64 = 0;
-        for (b.d.gdn) |g| gdn += if (g != null) (b.slen + b.hlen) * 4 else 0;
-        const pw = projWidth(c);
+        var need = b.d.pf.growBytes(c, n);
+        if (n <= b.cap) return need;
         const vd = c.num_v_heads * c.v_head_dim;
         const cd = 2 * c.num_k_heads * c.k_head_dim + vd;
-        var bufs: u64 = 0;
-        for (prefill_dev_alloc_bytes(c)) |sz| bufs += 4 * sz;
-        bufs += rows * (pw + c.vocab_size + c.hidden_size) * 4;
-        var gl: u64 = 0;
+        need += 4 * (n * (projWidth(c) + c.vocab_size) + c.hidden_size);
         for (m.layers) |l| if (l.gdn != null) {
-            gl += rows * (cd + vd + 2 * c.num_v_heads) * 4;
+            need += 4 * n * (cd + vd + 2 * c.num_v_heads);
         };
-        return gdn * 2 + bufs + gl + (256 << 20);
+        return need;
     }
 
-    fn prefill_dev_alloc_bytes(c: anytype) [24]u64 {
-        var out: [24]u64 = undefined;
-        for (@import("prefill_dev.zig").Bufs.allocSizes(c), 0..) |sz, i| out[i] = sz;
-        return out;
+    /// VRAM attach(st) will take: a GDN state slot, unless st has one or the free slot
+    /// it would get still holds its own.
+    pub fn attachBytes(b: *const BatchDev, st: *const State) u64 {
+        for (b.slots.items) |s| if (s.st == st) return 0;
+        for (b.slots.items) |s| if (s.st == null) return if (s.gdn.len > 0) 0 else b.gdnBytes();
+        return b.gdnBytes();
+    }
+
+    fn gdnBytes(b: *const BatchDev) u64 {
+        var need: u64 = 0;
+        for (b.d.gdn) |g| need += if (g != null) (b.slen + b.hlen) * 4 else 0;
+        return need;
+    }
+
+    /// Before taking `need` more bytes: the expert cache gives back what free VRAM less
+    /// `margin` cannot cover (the oom_hook, at plan time so nothing fails halfway).
+    pub fn reclaim(b: *const BatchDev, need: u64) void {
+        const free = b.d.gpu.freeVram();
+        if (need == 0 or need +| b.margin <= free) return; // (tests set margin to maxInt: no slot)
+        if (hal.oom_hook) |h| _ = h(@intCast((need +| b.margin) - free));
     }
 
     /// st starts decoding: its host GDN state goes to a VRAM slot, or stays on the host
@@ -283,9 +295,7 @@ pub const BatchDev = struct {
 
     fn makeGdn(b: *BatchDev, s: *Slot) !void {
         const gpu = b.d.gpu;
-        var need: u64 = 0;
-        for (b.d.gdn) |g| need += if (g != null) (b.slen + b.hlen) * 4 else 0;
-        if (!b.room(need)) return error.OutOfMemory;
+        if (!b.room(b.gdnBytes())) return error.OutOfMemory;
         const gdn = try b.gpa.alloc(?GdnDev, b.d.gdn.len);
         @memset(gdn, null);
         s.gdn = gdn;
@@ -484,20 +494,14 @@ pub const BatchDev = struct {
         };
     }
 
-    /// Round buffers for n rows. Before growing them, give the expert cache and
-    /// mirrors back what the new buffers need (shrink before, never after): the
-    /// oom_hook's job, done here at plan time so the round does not fail halfway.
+    /// Round buffers for n rows. Before growing them, the expert cache gives back what
+    /// the new buffers need (shrink before, never after: reclaim).
     pub fn ensure(b: *BatchDev, m: *const Model, n: usize) !void {
         const c = &m.cfg;
-        if (n > b.cap) {
-            const need = b.planBytes(m, n);
-            const free = b.d.gpu.freeVram();
-            if (need > free) {
-                if (hal.oom_hook) |h| _ = h(@intCast(need - free));
-            }
-        }
+        const need = b.growBytes(m, n);
+        b.reclaim(need);
         b.d.pf.ensure(b.d, c, n) catch |e| {
-            hal.noteGrowFail("batch_dev.ensure", @intCast(b.planBytes(m, n)));
+            hal.noteGrowFail("batch_dev.ensure", @intCast(need));
             return e;
         };
         if (n <= b.cap) return;

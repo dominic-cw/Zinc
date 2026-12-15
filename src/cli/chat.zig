@@ -604,6 +604,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     // stream the turn, rendering in the chosen format; the deadline stops the
     // request by hanging up (the server ends the turn, keeps the partial reply)
     var hl: headless_zig.Headless = .{ .fmt = x.o.out_format, .out = x.stdout, .gpa = x.gpa };
+    defer hl.refused.deinit(x.gpa);
     var acc: RemoteAcc = .{ .hl = &hl, .deadline = deadline, .io = io, .port = t.port, .key = t.key };
     acc.a = acc.arena_state.allocator();
     const body = blk: {
@@ -622,6 +623,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     acc.run(fd) catch |e| {
         if (deadline.expired(io)) {
             const usage = headless_zig.Usage{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens };
+            if (hl.refused.items.len > 0) try hl.noteRefused(x.stderr);
             if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, usage, .timeout);
             try x.stderr.writeAll("zn chat: timeout\n");
             return 1;
@@ -632,6 +634,7 @@ fn remoteHeadless(x: Ctx, t: running.Target) !u8 {
     defer acc.deinit();
     const oc: headless_zig.Outcome = if (deadline.expired(io)) .timeout else if (acc.truncated) .truncated else if (acc.failed) .error_reply else .ok;
     const usage = headless_zig.Usage{ .prompt = acc.prompt, .reused = acc.reused, .tokens = acc.tokens, .prefill_ns = acc.prefill_ns, .decode_ns = acc.decode_ns, .truncated = oc == .truncated };
+    if (hl.refused.items.len > 0) try hl.noteRefused(x.stderr);
     if (x.o.out_format != .text) try hl.finish(acc.text.items, acc.reasoning.items, usage, oc);
     return if (oc == .ok) 0 else 1;
 }
@@ -731,6 +734,9 @@ const RemoteAcc = struct {
                         const id = v.object.get("id") orelse .null;
                         const conv = v.object.get("conversation") orelse .null;
                         if (id == .string) r.deny(r, id.string, if (conv == .string) conv.string else "");
+                        // named in `refused` and the stderr note, as a local -p does (B6)
+                        const name = v.object.get("name") orelse .null;
+                        if (name == .string) try r.hl.refused.append(r.hl.gpa, try r.a.dupe(u8, name.string));
                         continue;
                     }
                     if (r.hl.fmt == .stream_json) try r.hl.sink().send(.{ .zinc = d });
@@ -806,6 +812,7 @@ test "remote -p: a tool_approval is denied at once, not left to the server's tim
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     var hl: headless_zig.Headless = .{ .fmt = .text, .out = &w, .gpa = std.testing.allocator };
+    defer hl.refused.deinit(std.testing.allocator);
     var acc: RemoteAcc = .{ .hl = &hl, .deadline = .{}, .io = std.testing.io, .deny = Rec.deny };
     acc.a = acc.arena_state.allocator();
     defer acc.deinit();
@@ -813,6 +820,9 @@ test "remote -p: a tool_approval is denied at once, not left to the server's tim
     try std.testing.expect(!try acc.event("event: zinc\ndata: {\"type\":\"tool_approval\",\"id\":\"t1\",\"name\":\"mcp__x__y\",\"args\":{},\"conversation\":\"c9\"}"));
     try std.testing.expectEqual(@as(usize, 1), Rec.calls);
     try std.testing.expect(Rec.id_ok and Rec.conv_ok);
+    // and it is named, so the json `refused` and the stderr note are not empty (B6)
+    try std.testing.expectEqual(@as(usize, 1), hl.refused.items.len);
+    try std.testing.expectEqualStrings("mcp__x__y", hl.refused.items[0]);
     try std.testing.expect(!acc.failed); // the model sees the refusal; the run goes on
     _ = try acc.event("event: zinc\ndata: {\"type\":\"tool_start\",\"id\":\"t2\"}");
     try std.testing.expectEqual(@as(usize, 1), Rec.calls); // only approvals are answered
@@ -849,6 +859,7 @@ test {
     _ = @import("chat/convo.zig");
     _ = @import("chat/saved.zig");
     _ = @import("chat/chat_test.zig");
+    _ = @import("chat/ctl_chat_test.zig");
     _ = @import("chat/remote.zig");
     _ = @import("running.zig");
     _ = @import("hclient.zig");

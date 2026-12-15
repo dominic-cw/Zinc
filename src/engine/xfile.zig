@@ -79,6 +79,10 @@ pub fn fingerprint(model: *const Model) u64 {
     for ([_]usize{ c.numLayers(), c.num_experts, c.hidden_size, c.moe_inter }) |v| h.update(std.mem.asBytes(&@as(u64, v)));
     for (model.layers) |*l| {
         for ([_][]const u8{ l.moe.gate_up.data, l.moe.down.data }) |d| {
+            if (d.len < 64) {
+                h.update(std.mem.asBytes(&d.len));
+                continue;
+            }
             for (0..8) |i| {
                 const at = (d.len - 64) / 7 * i;
                 h.update(d[at..][0..64]);

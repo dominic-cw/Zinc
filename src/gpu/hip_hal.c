@@ -63,6 +63,12 @@ static struct {
     hipError_t (*ModUnload)(void *);
     hipError_t (*ModFunc)(void **, void *, const char *);
     hipError_t (*Launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
+    hipError_t (*StreamBeginCapture)(void *, int);
+    hipError_t (*StreamEndCapture)(void *, void **);
+    hipError_t (*GraphInstantiate)(void **, void *, void **, char *, size_t);
+    hipError_t (*GraphLaunch)(void *, void *);
+    hipError_t (*GraphDestroy)(void *);
+    hipError_t (*GraphExecDestroy)(void *);
     hipError_t (*RtcCreate)(void **, const char *, const char *, int, const char **, const char **);
     hipError_t (*RtcCompile)(void *, int, const char **);
     hipError_t (*RtcLogSize)(void *, size_t *);
@@ -115,6 +121,9 @@ static bool load_libs(void) {
     S(HostRegister, "hipHostRegister"); S(HostUnregister, "hipHostUnregister"); S(HostMalloc, "hipHostMalloc");
     S(HostFree, "hipHostFree"); S(HostDevPtr, "hipHostGetDevicePointer"); S(ModLoad, "hipModuleLoadData");
     S(ModUnload, "hipModuleUnload"); S(ModFunc, "hipModuleGetFunction"); S(Launch, "hipModuleLaunchKernel");
+    S(StreamBeginCapture, "hipStreamBeginCapture"); S(StreamEndCapture, "hipStreamEndCapture");
+    S(GraphInstantiate, "hipGraphInstantiate"); S(GraphLaunch, "hipGraphLaunch");
+    S(GraphDestroy, "hipGraphDestroy"); S(GraphExecDestroy, "hipGraphExecDestroy");
 #undef S
     if (!G.Init || !G.GetDeviceCount || !G.SetDevice || !G.GetProps || !G.MemGetInfo || !G.Malloc || !G.Launch || !G.ModLoad) {
         dlclose(l);
@@ -198,8 +207,8 @@ bool zinc_hip_dev_info(ZincDevInfo *out) {
     out->sm_count = G.cus;
     out->cc_major = atoi(G.arch + 3) / 100; // gfx1100 -> 11 (gfx1030 -> 10)
     out->cc_minor = atoi(G.arch + 3) % 100;
-    out->has_int8_dot = true; // the portable dot is exact on any target
-    out->has_fp16_mma = false;
+    out->has_int8_dot = true;
+    out->has_fp16_mma = out->cc_major >= 11;
     return true;
 }
 
@@ -381,9 +390,9 @@ static char *compile(const char *src, int nh, const char **names, const char **t
     if (G.RtcCreate(&p, src, "zinc.cu", nh, texts, names) != 0) return NULL;
     char arch[96];
     snprintf(arch, sizeof arch, "--offload-arch=%s", G.arch);
-    const char *opts[] = {arch, "-O3", "-DZINC_HIP=1"};
+    const char *opts[] = {arch, "-O3", "-DZINC_HIP=1", "-DOCML_BASIC_ROUNDED_OPERATIONS=1"};
     char *code = NULL;
-    if (G.RtcCompile(p, 3, opts) == 0 && G.RtcCodeSize(p, n) == 0 && (code = malloc(*n)) && G.RtcCode(p, code) != 0) free(code), code = NULL;
+    if (G.RtcCompile(p, 4, opts) == 0 && G.RtcCodeSize(p, n) == 0 && (code = malloc(*n)) && G.RtcCode(p, code) != 0) free(code), code = NULL;
     if (!code && G.RtcLogSize) {
         size_t ls = 0;
         G.RtcLogSize(p, &ls);
@@ -401,7 +410,7 @@ ZincModule zinc_hip_load_source(const char *src, int nh, const char **names, con
     void *mod = NULL;
     if (!G.ready || !src) return NULL;
     uint64_t key = fnv(0xcbf29ce484222325ull, G.arch);
-    key = fnv(key, "hipRTC-O3-1");
+    key = fnv(key, "hipRTC-O3-3");
     key = fnv(key, src);
     for (int i = 0; i < nh; i++) key = fnv(fnv(key, names[i]), texts[i]);
     char path[1024];
@@ -442,12 +451,38 @@ bool zinc_hip_launch(ZincFunc fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_
     return G.ready && fn && G.Launch(fn, gx, gy, gz, bx, by, bz, smem, s, params, NULL) == 0;
 }
 
-// Not offered on HIP yet: graphs, virtual memory (the engine runs without both).
-bool zinc_hip_graphs_available(void) { return false; }
-bool zinc_hip_capture_begin(ZincStream s) { (void)s; return false; }
-bool zinc_hip_capture_end(ZincStream s, void **e) { (void)s; *e = NULL; return false; }
-bool zinc_hip_graph_launch(void *e, ZincStream s) { (void)e; (void)s; return false; }
-void zinc_hip_graph_destroy(void *e) { (void)e; }
+// HIP graphs: record a stream's launches once, replay them with one call.
+bool zinc_hip_graphs_available(void) {
+    bind();
+    const char *ng = getenv("ZINC_HIP_NO_GRAPHS");
+    if (ng && *ng && strcmp(ng, "0") != 0) return false;
+    return G.ready && G.StreamBeginCapture && G.StreamEndCapture && G.GraphInstantiate && G.GraphLaunch && G.GraphDestroy && G.GraphExecDestroy;
+}
+bool zinc_hip_capture_begin(ZincStream s) {
+    bind();
+    return zinc_hip_graphs_available() && G.StreamBeginCapture(s, 2 /* hipStreamCaptureModeRelaxed */) == 0;
+}
+bool zinc_hip_capture_end(ZincStream s, void **e) {
+    bind();
+    *e = NULL;
+    void *graph = NULL;
+    if (!zinc_hip_graphs_available() || G.StreamEndCapture(s, &graph) != 0 || !graph) return false;
+    bool ok = G.GraphInstantiate(e, graph, NULL, NULL, 0) == 0;
+    G.GraphDestroy(graph);
+    return ok;
+}
+bool zinc_hip_graph_launch(void *e, ZincStream s) {
+    bind();
+    if (!G.ready || !e || !G.GraphLaunch) return false;
+    hipError_t r = G.GraphLaunch(e, s);
+    if (r != 0) note_err("graph_launch", r);
+    return r == 0;
+}
+void zinc_hip_graph_destroy(void *e) {
+    bind();
+    if (G.ready && e && G.GraphExecDestroy) G.GraphExecDestroy(e);
+}
+// Not offered on HIP yet: virtual memory (the engine runs without it).
 size_t zinc_hip_vmm_granularity(void) { return 0; }
 ZincDevPtr zinc_hip_va_reserve(size_t n) { (void)n; return 0; }
 void zinc_hip_va_free(ZincDevPtr p, size_t n) { (void)p; (void)n; }

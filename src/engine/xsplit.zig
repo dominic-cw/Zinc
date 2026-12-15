@@ -66,3 +66,76 @@ test "conversion on the pool: never upload; raw copies: one of seven" {
     const j = lap.pick(8);
     try t.expect(j >= 2 and j <= 3 and lap.gain(8) > 0.1);
 }
+
+/// The audit's §2 rule for the wired split (docs/36 §1, k_tl_gu): k of m misses get their
+/// gate_up from the GPU reading pinned RAM over PCIe, the rest (and every down) on the CPU.
+/// time = max((m-k)c + k d, k(u_gu+g)): the CPU does m-k full experts plus the k downs (d,
+/// gate_up's share c-d stays with the GPU); the GPU streams k gate_ups (u_gu at the PCIe rate,
+/// g of kernel time). No clock is read here: c is measured (`zn bench experts`), u_gu from
+/// the measured DMA rate; k is picked, 0 always allowed.
+pub const TlCost = struct {
+    cpu_us: f64, // c: one miss on the CPU (gate_up + down)
+    down_share: f64 = 0.41, // d = down_share * c (measured on the codes' reads: docs/36)
+    pcie_us: f64, // u_gu + g: one gate_up over PCIe plus its kernel time
+
+    pub fn time(t: TlCost, m: usize, k: usize) f64 {
+        const fm: f64 = @floatFromInt(m - k);
+        const fk: f64 = @floatFromInt(k);
+        return @max(fm * t.cpu_us + fk * t.down_share * t.cpu_us, fk * t.pcie_us);
+    }
+
+    /// gate_ups to send to the GPU (0: all CPU). Takes the smallest k at the minimum, so a tie
+    /// keeps the CPU's work (and the failure-free path) as long as it can.
+    pub fn pickGu(t: TlCost, m: usize) usize {
+        var best: usize = 0;
+        for (1..m + 1) |k| if (t.time(m, k) < t.time(m, best)) {
+            best = k;
+        };
+        return best;
+    }
+
+    pub fn gain(t: TlCost, m: usize) f64 {
+        if (m == 0) return 0;
+        return 1 - t.time(m, t.pickGu(m)) / t.time(m, 0);
+    }
+};
+
+test "k_tl_gu split: the audit's table (u_gu+g = 136 us, d = 0.41c)" {
+    const t = std.testing;
+    // m=5, c=300: k=5, max(615, 680) vs 1500 (-55%)
+    const a: TlCost = .{ .cpu_us = 300, .pcie_us = 136 };
+    try t.expectEqual(@as(usize, 5), a.pickGu(5));
+    try t.expect(a.gain(5) > 0.54 and a.gain(5) < 0.56);
+    // m=5, c=150: k=3 (-35%)
+    const b: TlCost = .{ .cpu_us = 150, .pcie_us = 136 };
+    try t.expectEqual(@as(usize, 3), b.pickGu(5));
+    try t.expect(b.gain(5) > 0.34 and b.gain(5) < 0.36);
+    // m=5, c=60: k=1 (-12%)
+    const cc: TlCost = .{ .cpu_us = 60, .pcie_us = 136 };
+    try t.expectEqual(@as(usize, 1), cc.pickGu(5));
+    try t.expect(cc.gain(5) > 0.11 and cc.gain(5) < 0.13);
+    // m=3, c=300: k=3 (max(369, 408) vs 900, -55%)
+    try t.expectEqual(@as(usize, 3), a.pickGu(3));
+    try t.expect(a.gain(3) > 0.54 and a.gain(3) < 0.56);
+    // m=3, c=150: k=2 (max(273, 272) vs 450, -39%)
+    try t.expectEqual(@as(usize, 2), b.pickGu(3));
+    try t.expect(b.gain(3) > 0.38 and b.gain(3) < 0.40);
+}
+
+test "k_tl_gu split: few misses or a fast CPU: little or none goes" {
+    const t = std.testing;
+    // PCIe 3.0 x8 (136 us a gate_up) against a 40 us CPU expert: at most one goes, and
+    // only when enough misses share the stream; one miss alone never splits.
+    const slow: TlCost = .{ .cpu_us = 40, .pcie_us = 136 };
+    try t.expectEqual(@as(usize, 0), slow.pickGu(1));
+    try t.expectEqual(@as(usize, 0), slow.pickGu(2));
+    try t.expectEqual(@as(usize, 1), slow.pickGu(5));
+    try t.expectEqual(@as(usize, 0), slow.pickGu(0));
+    // the owner's box (PCIe 4.0 x16, ~68 us a gate_up, 23 us CPU expert): two of seven
+    // (docs/36's bench optimum was three; the model is within one expert of it)
+    const own: TlCost = .{ .cpu_us = 23, .pcie_us = 68 };
+    try t.expectEqual(@as(usize, 2), own.pickGu(7));
+    try t.expect(own.gain(7) > 0.14 and own.gain(7) < 0.17);
+    // a slow CPU expert against one miss: the GPU's gate_up beside the CPU's down still wins
+    try t.expectEqual(@as(usize, 1), (TlCost{ .cpu_us = 300, .pcie_us = 136 }).pickGu(1));
+}

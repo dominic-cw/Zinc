@@ -70,6 +70,26 @@ pub const Ctl = struct {
     }
 };
 
+/// The pool as the ledger sees it (mem.zig): `outside` is what the HAL never handed out
+/// (other programs, the driver), `other` zn's VRAM besides the cache, `plans` what zn's
+/// accounts are still to take (a mirror's room, the MTP head), `held` the cache's, `cap` the
+/// most the cache may hold (the operator's --expert-cache-max).
+pub const Pool = struct { total: u64, outside: u64, other: u64, plans: u64 = 0, held: u64, keep: u64, cap: u64 = std.math.maxInt(u64) };
+
+/// The cache's budget (null: leave it). Ctl moves the grant `g` (all of zn) on outside
+/// pressure only; the cache grows into the grant less `other` and `plans`. Our own
+/// allocations take the band (and plans' room) first, then the cache byte for byte:
+/// free never under `keep`. A grant Ctl cut (`shrank`) applies whole: its margin is for
+/// the other program. Never past `cap`; a cache above it goes down to it.
+pub fn cacheBudget(p: Pool, g: u64, shrank: bool) ?u64 {
+    const most = @min(p.cap, p.total -| p.outside -| p.keep -| p.other); // free stays at keep
+    const share = @min(p.cap, g -| p.other -| p.plans); // of the grant
+    if (shrank) return @min(most, share);
+    if (p.held > most) return most;
+    if (share > p.held) return @min(most, share);
+    return null;
+}
+
 const t = std.testing;
 
 /// Drive a controller with a held-bytes model that applies each budget at once.
@@ -180,4 +200,90 @@ test "a game taking 3 GiB in steps gets >= 1 GiB back within 1 s (250 ms polls)"
         }
     }
     try t.expect(given >= 1024 * MiB);
+}
+
+test "own allocations take the band, then the cache byte for byte; outside goes through Ctl" {
+    const G: u64 = 1024 * MiB;
+    // 8 GiB, 1 GiB outside, zn's other accounts 4 GiB, keep 512: the cache may hold 2.5 GiB;
+    // the grant (Ctl's, outside only) leaves the 128 MiB band: the cache fills 2432 MiB
+    var p: Pool = .{ .total = 8 * G, .outside = G, .other = 4 * G, .held = 0, .keep = 512 * MiB };
+    const g: u64 = 8 * G - G - 512 * MiB - 128 * MiB;
+    try t.expectEqual(@as(?u64, 2432 * MiB), cacheBudget(p, g, false));
+    p.held = 2432 * MiB;
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+    // four streams take 100 MiB: inside the band, the cache holds
+    p.other += 100 * MiB;
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+    // 300 MiB more: 272 MiB past keep, the cache gives exactly that (no margin)
+    p.other += 300 * MiB;
+    try t.expectEqual(@as(?u64, 2160 * MiB), cacheBudget(p, g, false));
+    p.held = 2160 * MiB;
+    // they end: the cache takes it back at once (no calm: it was ours)
+    p.other -= 400 * MiB;
+    try t.expectEqual(@as(?u64, 2432 * MiB), cacheBudget(p, g, false));
+    p.held = 2432 * MiB;
+    // another program takes 64 MiB: in the band, nothing (Ctl would not cut either)
+    p.outside += 64 * MiB;
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+    // Ctl cuts the grant on outside pressure: applied whole, with its margin
+    try t.expectEqual(@as(?u64, 2432 * MiB - 384 * MiB), cacheBudget(p, g - 384 * MiB, true));
+}
+
+test "the cache stays put when a ring takes the band down to keep, and in the band after" {
+    const G: u64 = 1024 * MiB;
+    var p: Pool = .{ .total = 8 * G, .outside = G, .other = 4 * G, .held = 2432 * MiB, .keep = 512 * MiB };
+    const g: u64 = 4 * G + 2432 * MiB;
+    p.other += 128 * MiB; // a prefill ring sized to leave keep free
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+    p.other -= 128 * MiB;
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+    // a small outside rise once our own took the band: exact, and no regrowth when it goes
+    p.other += 128 * MiB;
+    p.outside += 32 * MiB;
+    try t.expectEqual(@as(?u64, 2400 * MiB), cacheBudget(p, g, false));
+    p.held = 2400 * MiB;
+    p.outside -= 32 * MiB;
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+}
+
+test "plans hold growth back; our own taking their room meanwhile costs the cache nothing" {
+    const G: u64 = 1024 * MiB;
+    // a mirror plan of 300 MiB not built yet: growth leaves it
+    var p: Pool = .{ .total = 8 * G, .outside = G, .other = 4 * G, .plans = 300 * MiB, .held = 0, .keep = 512 * MiB };
+    const g: u64 = 8 * G - G - 512 * MiB - 128 * MiB;
+    try t.expectEqual(@as(?u64, 2132 * MiB), cacheBudget(p, g, false));
+    p.held = 2132 * MiB;
+    // a prefill ring borrows the plan's room and the band, down to keep: nothing moves
+    p.other += 428 * MiB;
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+    p.other -= 428 * MiB;
+    // the mirror is built into its plan: nothing moves either
+    p.other += 300 * MiB;
+    p.plans = 0;
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+}
+
+test "the operator's cap: growth stops at it, a cache above it goes down to it, cuts still apply" {
+    const G: u64 = 1024 * MiB;
+    // the first test's card: 2432 MiB of room, capped at 1000
+    var p: Pool = .{ .total = 8 * G, .outside = G, .other = 4 * G, .held = 0, .keep = 512 * MiB, .cap = 1000 * MiB };
+    const g: u64 = 8 * G - G - 512 * MiB - 128 * MiB;
+    try t.expectEqual(@as(?u64, 1000 * MiB), cacheBudget(p, g, false));
+    p.held = 1000 * MiB;
+    try t.expectEqual(@as(?u64, null), cacheBudget(p, g, false));
+    // our own come and go: back at once, but only to the cap
+    p.other += 1600 * MiB;
+    try t.expectEqual(@as(?u64, 960 * MiB), cacheBudget(p, g, false));
+    p.held = 960 * MiB;
+    p.other -= 1600 * MiB;
+    try t.expectEqual(@as(?u64, 1000 * MiB), cacheBudget(p, g, false));
+    // built above the cap (a start before it was set): down to it
+    p.held = 2000 * MiB;
+    try t.expectEqual(@as(?u64, 1000 * MiB), cacheBudget(p, g, false));
+    // a Ctl cut under the cap applies whole
+    p.held = 1000 * MiB;
+    try t.expectEqual(@as(?u64, 2432 * MiB - 2048 * MiB), cacheBudget(p, g - 2048 * MiB, true));
+    // 0: no cache at all
+    p.cap = 0;
+    try t.expectEqual(@as(?u64, 0), cacheBudget(p, g, false));
 }

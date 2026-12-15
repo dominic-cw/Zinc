@@ -40,7 +40,7 @@ typedef struct { HDR; VkBool32 f[15]; } VkPhysicalDeviceVulkan13Features;
 enum { F13_subgroupSizeControl = 7, F13_computeFullSubgroups = 8, F13_shaderIntegerDotProduct = 13 };
 typedef struct { HDR; VkBool32 f[2]; } VkPhysicalDeviceCooperativeMatrixFeaturesKHR;
 typedef struct { HDR; uint32_t MSize, NSize, KSize, AType, BType, CType, ResultType; VkBool32 saturatingAccumulation; uint32_t scope; } VkCooperativeMatrixPropertiesKHR;
-enum { COMPONENT_SINT8 = 3, COMPONENT_SINT32 = 5, SCOPE_SUBGROUP = 3 };
+enum { COMPONENT_FLOAT16 = 0, COMPONENT_FLOAT32 = 1, COMPONENT_SINT8 = 3, COMPONENT_SINT32 = 5, SCOPE_SUBGROUP = 3 };
 
 typedef struct { uint32_t propertyFlags, heapIndex; } VkMemoryType;
 typedef struct { uint64_t size; uint32_t flags; } VkMemoryHeap;
@@ -87,6 +87,13 @@ typedef struct { HDR; uint32_t semaphoreType; uint64_t initialValue; } VkSemapho
 typedef struct { HDR; uint32_t flags; } VkSemaphoreCreateInfo;
 typedef struct { HDR; uint32_t flags, semaphoreCount; const VkSemaphore *pSemaphores; const uint64_t *pValues; } VkSemaphoreWaitInfo;
 typedef struct { HDR; uint32_t flags, queryType, queryCount, pipelineStatistics; } VkQueryPoolCreateInfo;
+/* VK_KHR_pipeline_executable_properties (only when ZINC_VK_ISA=<dir> asks for it) */
+typedef struct { HDR; VkBool32 pipelineExecutableInfo; } VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR;
+typedef struct { HDR; VkPipeline pipeline; } VkPipelineInfoKHR;
+typedef struct { HDR; uint32_t stages; char name[256], description[256]; uint32_t subgroupSize; } VkPipelineExecutablePropertiesKHR;
+typedef struct { HDR; VkPipeline pipeline; uint32_t executableIndex; } VkPipelineExecutableInfoKHR;
+typedef struct { HDR; char name[256], description[256]; int32_t format; union { VkBool32 b32; int64_t i64; uint64_t u64; double f64; } value; } VkPipelineExecutableStatisticKHR;
+typedef struct { HDR; char name[256], description[256]; VkBool32 isText; size_t dataSize; void *pData; } VkPipelineExecutableInternalRepresentationKHR;
 
 enum { /* sType */
     ST_APPLICATION_INFO = 0, ST_INSTANCE_CREATE_INFO = 1, ST_DEVICE_QUEUE_CREATE_INFO = 2, ST_DEVICE_CREATE_INFO = 3, ST_SUBMIT_INFO = 4,
@@ -102,17 +109,20 @@ enum { /* sType */
     ST_SEMAPHORE_WAIT_INFO = 1000207004, ST_SUBGROUP_SIZE_CONTROL_PROPERTIES = 1000225000,
     ST_REQUIRED_SUBGROUP_SIZE_CREATE_INFO = 1000225001, ST_MEMORY_BUDGET_PROPERTIES = 1000237000,
     ST_BUFFER_DEVICE_ADDRESS_INFO = 1000244001, ST_COOPERATIVE_MATRIX_FEATURES = 1000506000, ST_COOPERATIVE_MATRIX_PROPERTIES = 1000506001,
+    ST_PEXEC_FEATURES = 1000269000, ST_PIPELINE_INFO = 1000269001, ST_PEXEC_PROPERTIES = 1000269002, ST_PEXEC_INFO = 1000269003,
+    ST_PEXEC_STATISTIC = 1000269004, ST_PEXEC_INTERNAL_REPRESENTATION = 1000269005,
 };
 
 enum {
     MEM_DEVICE_LOCAL = 1, MEM_HOST_VISIBLE = 2, MEM_HOST_COHERENT = 4, MEM_HOST_CACHED = 8, HEAP_DEVICE_LOCAL = 1,
-    QUEUE_GRAPHICS = 1, QUEUE_COMPUTE = 2, USAGE_TRANSFER_SRC = 1, USAGE_TRANSFER_DST = 2, USAGE_STORAGE = 0x20,
+    QUEUE_GRAPHICS = 1, QUEUE_COMPUTE = 2, QUEUE_TRANSFER = 4, USAGE_TRANSFER_SRC = 1, USAGE_TRANSFER_DST = 2, USAGE_STORAGE = 0x20,
     USAGE_DEVICE_ADDRESS = 0x20000, ALLOC_DEVICE_ADDRESS = 2, HOST_ALLOCATION_HANDLE = 0x80,
     STAGE_COMPUTE_SHADER = 0x800, STAGE_TRANSFER = 0x1000, STAGE_BOTTOM = 0x2000, STAGE_HOST = 0x4000, STAGE_ALL = 0x10000,
     ACCESS_SHADER_READ = 0x20, ACCESS_SHADER_WRITE = 0x40, ACCESS_TRANSFER_READ = 0x800, ACCESS_TRANSFER_WRITE = 0x1000,
     ACCESS_HOST_READ = 0x2000, ACCESS_HOST_WRITE = 0x4000, SHADER_STAGE_COMPUTE = 0x20, BIND_COMPUTE = 1,
     POOL_RESET_COMMAND_BUFFER = 2, CB_ONE_TIME = 1, SEMAPHORE_TIMELINE = 1, QUERY_TIMESTAMP = 2, QUERY_RESULT_64 = 1,
     QUERY_RESULT_WAIT = 2, DEVICE_DISCRETE = 2, DEVICE_INTEGRATED = 1, VK_TIMEOUT = 2,
+    PIPE_CREATE_CAPTURE_STATISTICS = 0x40, PIPE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS = 0x80,
 };
 #define VK_API(maj, min) (((uint32_t)(maj) << 22) | ((uint32_t)(min) << 12))
 #undef HDR

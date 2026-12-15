@@ -116,12 +116,14 @@ test "chat turns on the tiny model reuse the prefix; retry, undo, stop, save and
     try std.testing.expect(try c.line("more"));
     try std.testing.expect(eng.last.reused >= goon.prompt);
 
-    // without saved states a retry prefills everything again
+    // without saved marks a retry still reuses the session's own end-of-prompt
+    // snapshot whole (the exact-retry reuse), not a re-prefill
     eng.dropMarks();
     eng.keep = 0;
     try std.testing.expect(try c.line("one more"));
+    const before_retry_prompt = eng.last.prompt;
     try std.testing.expect(try c.line("/retry"));
-    try std.testing.expectEqual(@as(usize, 0), eng.last.reused);
+    try std.testing.expectEqual(before_retry_prompt, eng.last.reused);
 
     try std.testing.expect(try c.line("/image x.png")); // no vision encoder: refused, no crash
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "no vision encoder") != null);

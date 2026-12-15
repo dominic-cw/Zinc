@@ -27,8 +27,7 @@ const Emit = tool.Ctx.Emit;
 pub const Limits = sb.Limits;
 pub const Result = sb.Result;
 pub const max_live = 4;
-pub const idle_ms: i64 = 10 * 60 * 1000;
-
+pub const idle_ms: i64 = 10 * 60 * 1000; // Pool.idle_ms default (kept for callers/tests)
 pub const Stats = struct {
     live: usize = 0,
     spare: bool = false,
@@ -56,6 +55,18 @@ const Shell = struct {
     busy: bool = false,
     reaped: bool = false,
     last_used_ms: i64 = 0,
+    /// CPU (cgroup usec, else inner-pid ticks) sampled at the end of a command
+    /// that left the shell clean, paired with `idle_since_ms`: growth since then
+    /// means something worked while idle (C2). Not refreshed by a use that
+    /// found the shell already over budget, nor by a shell with no sample yet
+    /// (spare / just-spawned): see execShell and idleCpuGrew.
+    idle_cpu0: ?u64 = null,
+    /// `nowMs` when `idle_cpu0` was sampled (end of last command, or last
+    /// idle observation). Gap CPU is accumulated in `idle_cpu_accum` across
+    /// uses, so probing a zombie every 0.6 s cannot renew it past 1 s.
+    idle_since_ms: i64 = 0,
+    /// Idle-gap CPU (usec) since the last conclusively clean gap (C2 review).
+    idle_cpu_accum: u64 = 0,
 };
 
 /// One spawn queued on the pool's spawner thread. `key`/`work` are the pool's dupes;
@@ -82,6 +93,7 @@ pub const Pool = struct {
     spawns: u64 = 0,
     runs: u64 = 0,
     hits: u64 = 0,
+    idle_ms: i64 = 10 * 60 * 1000,
     // the spawner thread (spawns every shell; see the header)
     spawn_thread: ?std.Thread = null,
     spawn_queue: std.ArrayList(*SpawnReq) = .empty,
@@ -102,8 +114,14 @@ pub const Pool = struct {
         p.mutex.lockUncancelable(p.io);
         defer p.mutex.unlock(p.io);
         while (true) {
-            while (p.spawn_queue.items.len == 0 and !p.spawner_stop)
-                p.cond.waitUncancelable(p.io, &p.mutex);
+            while (p.spawn_queue.items.len == 0 and !p.spawner_stop) {
+                // timed wake every 60 s so idle shells close on time (C5);
+                // reap only on a genuine timeout, not on a queue wake
+                p.cond.waitTimeout(p.io, &p.mutex, .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(60_000), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => if (!p.spawner_stop) p.reapIdleLocked(p.nowMs()),
+                    error.Canceled => {},
+                };
+            }
             if (p.spawn_queue.items.len == 0) break; // stop requested
             const req = p.spawn_queue.swapRemove(0);
             p.mutex.unlock(p.io);
@@ -287,31 +305,37 @@ pub const Pool = struct {
         s.last_used_ms = p.nowMs();
     }
 
-    /// Close shells idle past `idle_ms` as of `now` (the spare too) and dead shells.
-    pub fn reapIdleAt(p: *Pool, now: i64) void {
-        p.mutex.lockUncancelable(p.io);
-        defer p.mutex.unlock(p.io);
+    /// Close shells idle past `p.idle_ms` as of `now` (the spare too) and dead shells.
+    /// Lock held.
+    fn reapIdleLocked(p: *Pool, now: i64) void {
         _ = p.dropDeadLocked();
         var i: usize = 0;
         while (i < p.shells.items.len) {
             const s = p.shells.items[i];
-            if (!s.busy and now - s.last_used_ms > idle_ms) {
+            if (!s.busy and (now - s.last_used_ms > p.idle_ms or p.idleCpuGrew(s))) {
                 destroyShell(p, s);
                 _ = p.shells.swapRemove(i);
                 continue;
             }
             i += 1;
         }
-        if (p.spare) |s| if (now - s.last_used_ms > idle_ms) {
+        if (p.spare) |s| if (!s.busy and (now - s.last_used_ms > p.idle_ms or p.idleCpuGrew(s))) {
             destroyShell(p, s);
             p.spare = null;
         };
+    }
+
+    pub fn reapIdleAt(p: *Pool, now: i64) void {
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        p.reapIdleLocked(now);
     }
 
     /// Make a bash shell for `key` at `work` ready ahead of its first run_code (a
     /// tool-capable turn calls this at its start). Best effort.
     pub fn prepare(p: *Pool, key: []const u8, work: []const u8, limits: Limits) void {
         if (builtin.os.tag != .linux) return;
+        p.reapIdleAt(p.nowMs()); // locks itself; before taking the mutex below
         p.mutex.lockUncancelable(p.io);
         defer p.mutex.unlock(p.io);
         _ = p.dropDeadLocked();
@@ -321,7 +345,7 @@ pub const Pool = struct {
         }
         var promoted = false;
         if (p.shells.items.len < max_live) {
-            if (p.spare) |sp| if (p.shellAlive(sp) and p.sameWork(work, sp.work)) {
+            if (p.spare) |sp| if (!sp.busy and p.shellAlive(sp) and !p.idleCpuGrew(sp) and p.sameWork(work, sp.work)) {
                 p.spare = null;
                 p.shells.append(p.gpa, sp) catch {
                     p.spare = sp;
@@ -372,6 +396,11 @@ pub const Pool = struct {
         var promoted = false;
         p.mutex.lockUncancelable(p.io);
         _ = p.dropDeadLocked();
+        if (p.find(key, kind)) |s| if (!s.busy and p.idleCpuGrew(s)) {
+            _ = p.removeShellLocked(s);
+            destroyShell(p, s);
+            _ = p.dropDeadLocked();
+        };
         const listed = p.find(key, kind) != null;
         if (p.find(key, kind)) |s| if (!s.busy) {
             sh = s;
@@ -380,9 +409,9 @@ pub const Pool = struct {
             p.mutex.unlock(p.io);
             return null;
         }
-        if (sh == null and kind == .bash and p.spare != null and p.shells.items.len < max_live) {
+        if (sh == null and kind == .bash and p.spare != null and !p.spare.?.busy and p.shells.items.len < max_live) {
             const sp = p.spare.?;
-            if (p.shellAlive(sp) and p.sameWork(work, sp.work)) {
+            if (p.shellAlive(sp) and !p.idleCpuGrew(sp) and p.sameWork(work, sp.work)) {
                 p.spare = null;
                 p.shells.append(p.gpa, sp) catch {
                     p.spare = sp;
@@ -535,19 +564,32 @@ pub const Pool = struct {
         if (s.cg) |cg| {
             var path_buf: [512]u8 = undefined;
             const path = bufPrintZ(&path_buf, "{s}/cgroup.procs", .{cg}) orelse return;
-            const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-            if (fd < 0) return;
-            defer _ = libc.close(fd);
-            var buf: [4096]u8 = undefined;
-            const n = libc.read(fd, &buf, buf.len);
-            if (n <= 0) return;
-            var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], '\n');
-            while (it.next()) |t| {
-                const c = std.fmt.parseInt(i32, std.mem.trim(u8, t, " \t\r"), 10) catch continue;
-                if (c == s.child.id orelse -1) continue;
-                if (c == s.mid_pid) continue;
-                if (c == s.inner_pid) continue;
-                _ = libc.kill(c, std.posix.SIG.KILL);
+            // repeat: a job that forks and exits between passes must not survive;
+            // read to EOF (4 KiB holds ~570 pids) and loop again if it filled,
+            // so a stranger past the buffer is still seen (C2 review)
+            for (0..10) |_| {
+                const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+                if (fd < 0) break;
+                var buf: [4096]u8 = undefined;
+                var len: usize = 0;
+                while (len < buf.len) {
+                    const n = libc.read(fd, buf[len..].ptr, buf.len - len);
+                    if (n <= 0) break;
+                    len += @intCast(n);
+                }
+                _ = libc.close(fd);
+                if (len == 0) break;
+                var found = len == buf.len; // truncated: re-read next pass
+                var it = std.mem.tokenizeScalar(u8, buf[0..len], '\n');
+                while (it.next()) |t| {
+                    const c = std.fmt.parseInt(i32, std.mem.trim(u8, t, " \t\r"), 10) catch continue;
+                    if (c == s.child.id orelse -1) continue;
+                    if (c == s.mid_pid) continue;
+                    if (c == s.inner_pid) continue;
+                    found = true;
+                    _ = libc.kill(c, std.posix.SIG.KILL);
+                }
+                if (!found) break;
             }
         }
         // always also reap the interpreter's own children: a job whose cgroup join
@@ -562,15 +604,61 @@ pub const Pool = struct {
         const fd = libc.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
         if (fd < 0) return;
         defer _ = libc.close(fd);
-        var buf: [256]u8 = undefined;
-        const n = libc.read(fd, &buf, buf.len);
-        if (n <= 0) return;
-        var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        while (len < buf.len) {
+            const n = libc.read(fd, buf[len..].ptr, buf.len - len);
+            if (n <= 0) break;
+            len += @intCast(n);
+        }
+        if (len == 0) return;
+        var it = std.mem.tokenizeScalar(u8, buf[0..len], ' ');
         while (it.next()) |t| {
             const c = std.fmt.parseInt(i32, t, 10) catch continue;
             killChildrenOf(c);
             _ = libc.kill(c, std.posix.SIG.KILL);
         }
+    }
+
+    /// The shell's CPU in usec (cgroup, else inner-pid ticks normalised), so
+    /// a baseline taken from one source compares against the other. (C2 review)
+    fn shellCpu0(s: *Shell) ?u64 {
+        if (s.cg) |cg| if (Pool.cgCpuUsec(cg)) |u| return u;
+        const tk = cpuTicks(s.inner_pid) orelse return null;
+        return @intFromFloat(@as(f64, @floatFromInt(tk)) * 1e6 / ticksPerSec());
+    }
+
+    /// Observe the idle gap since the last sample and report the shell
+    /// suspect. Consumes the gap: advances the baseline to now and folds the
+    /// gap CPU into `idle_cpu_accum`, resetting the accumulator only on a
+    /// conclusively clean gap (>=250 ms wall, CPU < wall/10: a busy-loop
+    /// zombie burns ~all of any gap, a clean shell ~none). A zombie probed
+    /// every 0.6 s therefore crosses 1 s accumulated idle CPU instead of
+    /// renewing its baseline on every use. No baseline (never sampled, or
+    /// the probe sample failed) is suspect, not clean. (C2 review)
+    fn idleCpuGrew(p: *Pool, s: *Shell) bool {
+        const base = s.idle_cpu0 orelse return true;
+        const now_cpu = Pool.shellCpu0(s) orelse return false;
+        const now = p.nowMs();
+        const wall_ms: u64 = @intCast(@max(0, now - s.idle_since_ms));
+        const delta = now_cpu -| base;
+        s.idle_cpu0 = now_cpu;
+        s.idle_since_ms = now;
+        if (delta > 1_000_000) return true;
+        if (wall_ms >= 250 and delta * 10 < wall_ms * 1000) {
+            s.idle_cpu_accum = 0;
+        } else {
+            s.idle_cpu_accum +|= delta;
+        }
+        return s.idle_cpu_accum > 1_000_000;
+    }
+
+    /// Baseline at the end of a healthy command. Preserves the accumulator:
+    /// the claim-time observation already judged the preceding gap. (C2 review)
+    fn noteIdleCpu(p: *Pool, s: *Shell) void {
+        if (s.idle_cpu0 == null) s.idle_cpu_accum = 0; // first sample: no prior gap to judge
+        s.idle_cpu0 = Pool.shellCpu0(s);
+        s.idle_since_ms = p.nowMs();
     }
 
     /// CPU charge (usec) of the shell's cgroup from cpu.stat; null without one.
@@ -1092,7 +1180,7 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
         }
         // a brace group with stdin from /dev/null: cwd, env and functions persist,
         // but nothing inside can eat the command stream; $? is the group's code.
-        framed.print(a, "ulimit -f {d} 2>/dev/null; {{\n{s}\n}} </dev/null\n__zinc_rc=$?\nprintf '\\n%s%d\\n' '{s}' \"$__zinc_rc\"\n", .{
+        framed.print(a, "ulimit -S -f {d} 2>/dev/null; {{\n{s}\n}} </dev/null\n__zinc_rc=$?\nprintf '\\n%s%d\\n' '{s}' \"$__zinc_rc\"\n", .{
             (fsize + 1023) / 1024, code, marker,
         }) catch return failed(a);
     } else {
@@ -1187,7 +1275,8 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
                     defer qa.deinit();
                     var c2 = false;
                     if (ws.snapshotCut(qa.allocator(), io, s.work, &c2) catch null) |snap| {
-                        if (ws.usage(snap, c2) >= limits.quota_bytes) {
+                        const u = ws.usage(snap, c2);
+                        if (u >= limits.quota_bytes and u > used) {
                             quota_hit = true;
                             break :pump;
                         }
@@ -1247,6 +1336,7 @@ fn execShell(p: *Pool, s: *Shell, a: std.mem.Allocator, code: []const u8, limits
         // healthy shell, but background jobs belong to this command: kill leftovers
         // now so they cannot eat the next call or escape the charge (see Pool.killLeftovers).
         Pool.killLeftovers(p, s);
+        p.noteIdleCpu(s);
         // a healthy shell: give stderr a brief grace to land, then we are done
         var grace = p.nowMs() + 2;
         while (p.nowMs() < grace) {
@@ -1363,7 +1453,7 @@ const py_driver =
     \\def _one(marker, data, gg, null_in, saved_in, fsize):
     \\    # the whole run; marker is a parameter, so __main__ has no marker attribute
     \\    try:
-    \\        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+    \\        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
     \\    except (ValueError, OSError):
     \\        pass
     \\    os.dup2(null_in, 0)

@@ -54,6 +54,9 @@ pub const SavedConfig = struct {
     /// Caps on the RAM and VRAM serve plans with, MiB (0: what is free).
     ram_mib: u64 = 0,
     vram_mib: u64 = 0,
+    /// serve's VRAM knobs for a shared card, MiB (vram_knobs.zig; null: unset).
+    vram_keep_mib: ?u64 = null,
+    expert_cache_max_mib: ?u64 = null,
     /// Opt-in error reports (cli/telemetry.zig): off unless explicitly turned on.
     telemetry: Telemetry = .off,
     /// `zn setup` asked the telemetry question once and remembers the answer.
@@ -151,6 +154,9 @@ pub fn parseConfig(raw: []const u8) SavedConfig {
     inline for (.{ "ram_mib", "vram_mib" }) |k| if (o.get(k)) |x| if (x == .integer) {
         @field(cfg, k) = std.math.cast(u64, x.integer) orelse 0;
     };
+    inline for (.{ "vram_keep_mib", "expert_cache_max_mib" }) |k| if (o.get(k)) |x| if (x == .integer) {
+        @field(cfg, k) = std.math.cast(u64, x.integer);
+    };
     cfg.cpu_only = cfg.mode == .cpu;
     if (cfg.n_ordinals > 0) cfg.gpu_ordinal = cfg.ordinals[0];
     return cfg;
@@ -167,7 +173,10 @@ pub fn formatConfig(buf: []u8, cfg: SavedConfig) ![]u8 {
     }
     try w.print(",\n  \"ascii_only\": {},\n  \"ctx\": {d},\n  \"host\": \"{d}.{d}.{d}.{d}\",\n  \"tailscale\": {},\n  \"experts\": ", .{ cfg.ascii_only, cfg.ctx, cfg.host[0], cfg.host[1], cfg.host[2], cfg.host[3], cfg.tailscale });
     try std.json.Stringify.value(cfg.experts(), .{}, &w);
-    try w.print(",\n  \"mtp\": \"{t}\",\n  \"ram_mib\": {d},\n  \"vram_mib\": {d},\n  \"telemetry\": \"{t}\",\n  \"telemetry_asked\": {}\n}}\n", .{ cfg.mtp, cfg.ram_mib, cfg.vram_mib, cfg.telemetry, cfg.telemetry_asked });
+    try w.print(",\n  \"mtp\": \"{t}\",\n  \"ram_mib\": {d},\n  \"vram_mib\": {d},\n", .{ cfg.mtp, cfg.ram_mib, cfg.vram_mib });
+    // null when unset, so a merge drops an old value (mergeJson keeps keys not written)
+    inline for (.{ "vram_keep_mib", "expert_cache_max_mib" }) |k| if (@field(cfg, k)) |v| try w.print("  \"" ++ k ++ "\": {d},\n", .{v}) else try w.writeAll("  \"" ++ k ++ "\": null,\n");
+    try w.print("  \"telemetry\": \"{t}\",\n  \"telemetry_asked\": {}\n}}\n", .{ cfg.telemetry, cfg.telemetry_asked });
     return w.buffered();
 }
 
@@ -242,10 +251,16 @@ pub fn parseChoice(raw: []const u8, n_gpus: usize) ?SavedConfig {
 pub fn badSetupArg(cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !?u8 {
     var u: [128]u8 = undefined;
     const usage = try std.fmt.bufPrint(&u, "usage: zn {s} [--yes] [--list] [--web [--port N]]\n", .{cmd});
+    var web = false;
+    for (args) |a| if (std.mem.eql(u8, a, "--web")) {
+        web = true;
+    };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--port")) {
+            if (!web or i + 1 >= args.len or std.fmt.parseInt(u16, args[i + 1], 10) catch null == null)
+                return @as(?u8, try @import("cli_io.zig").badFlag(out, cmd, a, usage));
             i += 1;
             continue;
         }
@@ -356,6 +371,8 @@ fn keepServeChoices(cfg: *SavedConfig, old: SavedConfig) void {
     cfg.mtp = old.mtp;
     cfg.ram_mib = old.ram_mib;
     cfg.vram_mib = old.vram_mib;
+    cfg.vram_keep_mib = old.vram_keep_mib;
+    cfg.expert_cache_max_mib = old.expert_cache_max_mib;
     cfg.telemetry = old.telemetry;
     cfg.telemetry_asked = old.telemetry_asked;
 }
@@ -409,6 +426,11 @@ test "config: current format round trip" {
     const more = parseConfig(try formatConfig(&buf, cfg));
     try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, more.host);
     try std.testing.expect(more.tailscale and more.mtp == .off and more.ram_mib == 24576 and more.vram_mib == 0);
+    try std.testing.expect(more.vram_keep_mib == null and more.expert_cache_max_mib == null);
+    cfg.vram_keep_mib = 3072;
+    cfg.expert_cache_max_mib = 0; // no VRAM expert cache at all: a value, not unset
+    const knobs = parseConfig(try formatConfig(&buf, cfg));
+    try std.testing.expect(knobs.vram_keep_mib.? == 3072 and knobs.expert_cache_max_mib.? == 0);
     try std.testing.expectEqualStrings("/x/\"e\".q4x", more.experts());
     try std.testing.expectEqual(Telemetry.on, more.telemetry);
     try std.testing.expect(more.telemetry_asked);
@@ -471,4 +493,9 @@ test "setup/wizard/devices: an unknown flag names the flag, shows usage, exits n
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try testing.expect(try badSetupArg("setup", &.{ "--yes", "--web", "--port", "9090" }, &out.writer) == null);
+    // --port without --web is a usage error
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    const c2 = try badSetupArg("setup", &.{ "--port", "9000" }, &out2.writer);
+    try testing.expectEqual(@as(usize, @backingInt(@import("../config.zig").ExitCode.usage)), c2.?);
 }

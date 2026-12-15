@@ -72,6 +72,8 @@ pub const Agent = struct {
     project_instructions: bool = false,
     /// grpc-style outcome of the last turn, for stats and the exit code.
     last: GenStats = .{},
+    /// Resumed conversation id naming the workspace; null: a fresh nonce per run.
+    conversation: ?[]const u8 = null,
 
     pub fn wantStop(a: Agent) bool {
         const f = a.stop_requested orelse return false;
@@ -131,7 +133,7 @@ pub const Agent = struct {
         const tok: *const bpe.Tokenizer = if (a.eng_is_stub) undefined else a.eng.tok;
         // A harness path (local zn chat -p): the doom guard and the session
         // repeat guard are on, as for every other harness turn.
-        return .{ .tok = tok, .gen = .{ .ctx = gen orelse &.{}, .step = Gen.step }, .reg = a.reg, .tenv = &a.tenv, .mode = mode, .max_steps = max_steps, .doom_guard = true };
+        return .{ .tok = tok, .gen = .{ .ctx = gen orelse &.{}, .step = Gen.step }, .reg = a.reg, .tenv = &a.tenv, .mode = mode, .max_steps = max_steps, .doom_guard = true, .harness = true };
     }
 
     /// `max_steps` 0: the registry's default (8).
@@ -149,7 +151,7 @@ pub const Agent = struct {
         gen.cap = if (prep.thinking) think_level.budget(convo.think, if (last) |m| m.content else "") else null;
         gen.seed = a.eng.seed;
         const env = a.loopEnv(arena, &gen, tools_val, if (max_steps > 0) max_steps else 8);
-        const conv_id = try std.fmt.allocPrint(arena, "chat-{x:0>12}", .{convNonce()});
+        const conv_id: []const u8 = if (a.conversation) |cid| cid else try std.fmt.allocPrint(arena, "chat-{x:0>12}", .{convNonce()});
         var o: loop.Outcome = .{ .arena = .init(a.gpa) };
         errdefer o.deinit();
         try loop.runInto(&o, env, .{ .prompt = prep.ids, .thinking = prep.thinking, .tools = tools_val, .conversation = conv_id, .project_instructions = a.project_instructions }, sink);
@@ -238,6 +240,10 @@ const Gen = struct {
         defer live.ids.deinit(g.a.gpa);
         defer live.out.deinit(g.a.gpa);
         defer live.think.deinit(g.a.gpa);
+        defer {
+            for (live.calls.items) |c| g.a.gpa.free(c);
+            live.calls.deinit(g.a.gpa);
+        }
         s.images = images;
         // harness turn: the repeat guard may end a looping reply
         const saved_guard = s.guard_repeat;
@@ -282,8 +288,10 @@ const Gen = struct {
         for (live.calls.items, out_calls) |c, *o| o.* = try arena.dupe(u8, c);
         return .{
             .ids = out_ids,
+            .reasoning = live.reasoning,
             .calls = out_calls,
             .truncated = cut or live.dec.cut_tool,
+            .dropped_call = live.dec.tool_in_think,
             .reused = s.reused_tokens,
             .prompt_ns = usage.prompt_ns,
             .work_ns = usage.work_ns,
@@ -299,6 +307,7 @@ const Live = struct {
     dec: sd.StreamDecoder,
     sink: loop.Sink,
     ids: std.ArrayList(u32) = .empty,
+    reasoning: usize = 0,
     calls: std.ArrayList([]const u8) = .empty,
     out: std.ArrayList(u8) = .empty,
     think: std.ArrayList(u8) = .empty,
@@ -310,11 +319,12 @@ const Live = struct {
             l.stopped = true;
             return error.StopSequence;
         }
+        if (l.g.thinking and e.tok.special_to_id.get("</think>") != id) l.reasoning += 1;
         try l.ids.append(l.g.a.gpa, id);
         if (e.tok.special_to_id.get("</think>") == id) l.g.thinking = false;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(l.g.a.gpa);
-        try e.tok.appendDecodedToken(l.g.a.gpa, &buf, id);
+        try e.tok.appendDecodedTokenMarked(l.g.a.gpa, &buf, id);
         try l.dec.feed(buf.items, l, onEvent);
     }
 
@@ -432,4 +442,61 @@ test "prepare frees the previous last_images (#5)" {
     // prepare replaced last_images with a fresh empty copy; the old one is
     // freed by prepare, the new one by eng.deinit above
     try std.testing.expectEqual(@as(usize, 0), eng.last_images.len);
+}
+
+test "B7: Agent.conversation names the loop workspace instead of a nonce" {
+    // Scripted generator (chat_test.zig's pattern) driving the real loop
+    // with conversation="c1": the run_code handler must see "c1".
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tok = try @import("chat_test.zig").tinyTokenizer(a);
+    defer tok.deinit();
+    var reg: tools_mod.tool.Registry = .{ .gpa = gpa };
+    defer reg.deinit();
+    const Rec = struct {
+        var seen: []const u8 = "";
+        fn call(_: *const tools_mod.tool.Tool, c: *tools_mod.tool.Ctx, args: std.json.ObjectMap) anyerror!tools_mod.tool.Result {
+            _ = args;
+            seen = c.arena.dupe(u8, c.conversation) catch c.conversation;
+            return .{ .text = "ok", .summary = "Ran" };
+        }
+    };
+    try reg.add(.{ .name = "run_code", .description = "run", .schema = "{}", .call = Rec.call });
+    // The choice runMax makes (conversation ?? nonce), then the loop with it.
+    const ag_dummy: Agent = .{ .gpa = gpa, .io = std.testing.io, .eng = undefined, .reg = &reg, .tenv = .{}, .conversation = "c1" };
+    const conv_id: []const u8 = if (ag_dummy.conversation) |cid| cid else try std.fmt.allocPrint(a, "chat-{x:0>12}", .{convNonce()});
+    const Script = struct {
+        tok: *const @import("../../tok/bpe.zig").Tokenizer,
+        replies: []const []const u8,
+        n: usize = 0,
+        fn step(ctx: *anyopaque, alloc: std.mem.Allocator, prompt: []const u32, _: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
+            _ = prompt;
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const text = s.replies[@min(s.n, s.replies.len - 1)];
+            s.n += 1;
+            var calls: std.ArrayList([]const u8) = .empty;
+            var rest = text;
+            while (std.mem.indexOf(u8, rest, "<tool_call>")) |at| {
+                const end = std.mem.indexOf(u8, rest, "</tool_call>").?;
+                try calls.append(alloc, rest[at + "<tool_call>".len .. end]);
+                rest = rest[end + "</tool_call>".len ..];
+            }
+            if (std.mem.indexOf(u8, text, "<tool_call>") != 0) try sink.send(.{ .content = std.mem.sliceTo(text, '<') });
+            return .{ .ids = try s.tok.encode(alloc, text), .calls = calls.items };
+        }
+    };
+    const Sink = struct {
+        fn f(_: *anyopaque, _: loop.Event) anyerror!void {}
+    };
+    var sink: Sink = .{};
+    var script: Script = .{ .tok = &tok, .replies = &.{ "<tool_call>\n<function=run_code>\n<parameter=code>\nprint(1)\n</parameter>\n</function>\n</tool_call>", "done" } };
+    const tenv: tools_mod.tool.Env = .{};
+    var o: loop.Outcome = .{ .arena = .init(gpa) };
+    defer o.deinit();
+    const prompt = try tok.encode(a, "run it");
+    try loop.runInto(&o, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 8 }, .{ .prompt = prompt, .thinking = false, .conversation = conv_id }, .{ .ctx = &sink, .f = Sink.f });
+    try std.testing.expectEqualStrings("c1", Rec.seen);
+    try std.testing.expectEqual(@as(usize, 1), o.steps.len);
 }

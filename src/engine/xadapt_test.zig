@@ -2,6 +2,7 @@
 const std = @import("std");
 const t = std.testing;
 const hal = @import("../gpu/hal.zig");
+const mem = @import("../mem/mem.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const qwen4 = @import("model.zig");
 const offload = @import("offload.zig");
@@ -169,14 +170,23 @@ test "adaptive VRAM: a refused allocation shrinks on the step thread and retries
     defer hal.oom_hook = null;
     try t.expectError(error.GpuOom, hal.Backend.alloc(1 << 50));
     try t.expectEqual(@as(u32, 1), H.calls);
-    // growth leaves the attention mirror's planned room
+    // zn's other VRAM counts the attention mirror's planned room, past what it holds
     const old = placement.current;
     defer placement.current = old;
+    placement.current = null;
+    const without = xadapt.Adapt.others(x.heldBytes());
     placement.current = .{ .attn_bytes = 100 << 20 };
-    try t.expectEqual(@as(u64, (100 << 20) + placement.mtp_pending), a.reserve());
+    const mirror = mem.vram.getPtrConst(.mirror).get();
+    try t.expectEqual(without.plans + ((100 << 20) -| mirror), xadapt.Adapt.others(x.heldBytes()).plans);
 }
 
-test "adaptive VRAM: mocked free VRAM drives grow/shrink/hysteresis (owner incident)" {
+/// A mocked card the ledger fills: free is what zn's accounts and `outside` leave of `total`.
+fn card(total: u64, outside: u64) xadapt.Vram {
+    const all = mem.vramHeld() + mem.kernels.load(.monotonic);
+    return .{ .total = total, .free = total -| outside -| all };
+}
+
+test "adaptive VRAM: the ledger's pool: our own VRAM takes the band, then the cache; outside goes through Ctl" {
     const gpa = t.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
@@ -186,71 +196,85 @@ test "adaptive VRAM: mocked free VRAM drives grow/shrink/hysteresis (owner incid
     defer w.deinit();
     const m = &w.model;
     const c = &m.cfg;
-    // the tiny model (5 layers x 8 experts) is all-resident at any budget, so size the
-    // policy as the real model (40 x 256): budget -> slots, cache-first
-    const slotBytes: usize = 1359872; // the real model's slot (~1.3 MB): 320 MiB -> a few slots a layer
-    const sz: placement.Sizes = .{ .trunk = .{ 0, 0, 0 }, .mirror_tok = 0, .mtp_dense = 0, .mtp_tok = 0, .slot = slotBytes, .layers = 40, .experts = 256, .experts_file = 0, .conv_tok = 0, .conv_fixed = 0 };
-    const slotsPolicy = struct {
-        var s: placement.Sizes = undefined;
-        fn f(_: placement.Sizes, b: u64, want: placement.Want) placement.Split {
-            return placement.split(s, b, want);
-        }
-    };
-    slotsPolicy.s = sz;
-    xadapt.policy = slotsPolicy.f;
-    defer xadapt.policy = placement.split;
-    xcache.slot_stride = 419328;
+    xcache.slot_stride = 8 << 20; // 40 MiB a slot a layer (5 layers), up to 8 slots
     xcache.slab_bytes = 2 << 20;
     defer xcache.slot_stride = null;
     defer xcache.slab_bytes = 64 << 20;
     const x = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{})).?;
     defer x.deinit();
+    const Lin = struct {
+        var per: u64 = 0;
+        fn f(_: placement.Sizes, b: u64, _: placement.Want) placement.Split {
+            return .{ .slots = @intCast(@min(8, b / per)) };
+        }
+    };
+    Lin.per = x.layers * x.stride;
+    xadapt.policy = Lin.f;
+    defer xadapt.policy = placement.split;
+    const saved_plan = placement.current;
+    defer placement.current = saved_plan;
+    placement.current = null;
     const a = try xadapt.Adapt.create(gpa, x, m, 0, .{});
     defer a.destroy();
-    a.z = sz;
-    a.max_layers = 0; // slots only, as on the real model at this budget scale
+    a.max_layers = 0;
     a.setCap(0);
-    // create() has no VRAM-dependent side effect: no budget yet, calm already elapsed
-    // (the first decide grows through Ctl.step, with ceiling/reserve/busy applied)
-    try t.expectEqual(xadapt.none, a.budget.load(.acquire));
+    try t.expectEqual(xadapt.none, a.budget.load(.acquire)); // no budget before a poll
+    const own = mem.vram.getPtr(.streams); // stands in for streams' slots (ledger only)
+    const saved_own = own.*;
+    defer own.* = saved_own;
+    const all0 = mem.vramHeld() + mem.kernels.load(.monotonic);
+    const total = all0 + (1 << 30) + (400 << 20);
+    var out: u64 = 1 << 30;
     const now0 = @import("../gov/governor.zig").nowMs();
     a.ctl.calm_since = now0; // this test drives its own clock from here
-    // mocked free-VRAM source: pretend only 400 MiB is free, then ~1 GiB, then a taker
-    a.decide(now0, 400 << 20);
-    _ = a.work(true);
-    try t.expectEqual(@as(usize, 0), x.quota); // 0 slots at low free VRAM (the incident's start)
-    // free VRAM rises: after the calm, slots grow (no flapping first)
-    var now = now0 + 250;
-    a.decide(now, 1004 << 20);
-    _ = a.work(true);
-    try t.expectEqual(@as(usize, 0), x.quota); // still calm: not yet
-    now += 6000;
-    a.decide(now, 1004 << 20);
+    // 400 MiB free at the start: under keep (512), nothing to grow (the owner's incident)
+    a.decide(now0, card(total, out));
     while (a.work(true)) {}
-    try t.expect(x.quota > 0); // grew as VRAM freed
+    try t.expectEqual(@as(usize, 0), x.quota);
+    // another program leaves: ~1 GiB free; growth waits for the calm, then leaves keep + band
+    out -= 664 << 20;
+    var now = now0 + 250;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expectEqual(@as(usize, 0), x.quota);
+    now += 6000;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
     const grown = x.quota;
-    const held_before_xpf = x.heldBytes();
-    // our own prefill ring grant is not pressure: free drops by the grant (1004-300=704
-    // still above headroom in the old math only if the ring is small; use a big ring so
-    // raw free falls below the 512 headroom - the cache must NOT shrink)
-    a.xpf_held.store(512 << 20, .release);
+    try t.expectEqual(@as(usize, 8), grown); // all of them: 320 of ~380 MiB granted
+    const shrinks = a.ctl.shrinks;
+    const held = x.heldBytes();
+    const keep: u64 = 512 << 20;
+    try t.expectEqual(@as(u64, 232 << 20), card(total, out).free - keep); // the band
+    // our own 60 MiB: inside the band, the cache holds
+    own.take(60 << 20);
     now += 250;
-    a.decide(now, (1004 - 512) << 20); // raw free 492 MiB (< headroom), effective 1004 MiB
-    _ = a.work(true);
-    try t.expectEqual(grown, x.quota); // the ring did not shrink the cache
-    try t.expectEqual(held_before_xpf, x.heldBytes());
-    a.xpf_held.store(0, .release);
-    // free hovering in the hysteresis band: no change, no flap
-    now += 250;
-    a.decide(now, 560 << 20);
-    _ = a.work(true);
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
     try t.expectEqual(grown, x.quota);
-    // another process takes VRAM: free falls below headroom, shrink promptly
+    // 200 MiB more of ours, 28 past keep: the cache gives that, no margin, no Ctl cut
+    own.take(200 << 20);
+    const short = keep - card(total, out).free;
     now += 250;
-    a.decide(now, 200 << 20);
-    _ = a.work(true);
-    try t.expect(x.quota < grown);
-    try t.expect(a.report().shrinks >= 1);
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expect(x.quota < grown and held - x.heldBytes() < short + Lin.per);
+    try t.expect(card(total, out).free >= keep);
+    try t.expectEqual(shrinks, a.ctl.shrinks);
+    // ours freed: back at once, no calm to wait for
+    own.give(200 << 20);
+    own.give(60 << 20);
+    now += 250;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expectEqual(grown, x.quota);
+    // another program takes 300 MiB: Ctl cuts at once, with its margin
+    out += 300 << 20;
+    now += 250;
+    a.decide(now, card(total, out));
+    while (a.work(true)) {}
+    try t.expect(x.quota < grown and a.ctl.shrinks == shrinks + 1);
+    try t.expect(card(total, out).free >= (512 + 128) << 20);
 }
 
 /// Every slot the cache holds, and every expert of a resident layer, as uploaded bytes

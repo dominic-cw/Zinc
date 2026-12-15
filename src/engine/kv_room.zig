@@ -162,19 +162,23 @@ pub fn reach(model: *const Model, st: *const State, total: usize, as: Choice) us
     return n.held +| @as(usize, @intCast(@min(grow, std.math.maxInt(usize))));
 }
 
+/// KV and index-key bytes st holds, as check() counts them against a --ram share.
+pub fn heldBytes(model: *const Model, st: *const State) u64 {
+    return @as(u64, st.pos) * heldTok(model, st.kv_codec);
+}
+
+/// heldBytes a token in `codec` (int8 counted as NVFP4, as check() counts it).
+pub fn heldTok(model: *const Model, codec: KvCodec) u64 {
+    return tokenBytes(model, if (codec == .bf16) .bf16 else .nvfp4) + groupBytes(model) / @max(1, model.cfg.idx_group);
+}
+
 /// What check() weighs for st growing to `total` tokens.
 fn need(model: *const Model, st: *const State, total: usize) Need {
     const nv_ok = model.cfg.head_dim % nvfp4.blk == 0;
     // the warm start's experts copy will still take its share, and past the working context
     // prefill's gathered K/V its pageable staging
     var free = if (avail()) |a| (a -| @import("warm.zig").pendingBytes() -| gatherRam(model, st, total)) -| margin else null;
-    var room: ?u64 = null;
-    if (@import("ram_budget.zig").current) |b| {
-        const cap = b.kv +| b.sessions;
-        const cur = if (st.kv_codec == .bf16) @as(u64, st.pos) * tokenBytes(model, .bf16) else @as(u64, st.pos) * tokenBytes(model, .nvfp4);
-        room = cap -| cur -| (@as(u64, st.pos) * (groupBytes(model) / @max(1, model.cfg.idx_group)));
-    }
-    if (room) |r| free = if (free) |f| @min(f, r) else r;
+    if (shareRoom(model, st)) |r| free = if (free) |f| @min(f, r) else r;
     return .{
         .held = st.pos,
         .total = total,
@@ -187,6 +191,33 @@ fn need(model: *const Model, st: *const State, total: usize) Need {
         .after = if (nv_ok) nvfp4_after else std.math.maxInt(usize),
         .margin = 0,
     };
+}
+
+/// The --ram/--lite share (KV + other conversations) left for st to grow into: less its
+/// own KV and index keys, and less what other requests hold or reserve (st.charge, 0
+/// outside the scheduler). Null: no budget.
+pub fn shareRoom(model: *const Model, st: *const State) ?u64 {
+    const b = @import("ram_budget.zig").current orelse return null;
+    return (b.kv +| b.sessions) -| heldBytes(model, st) -| st.charge;
+}
+
+/// Whether st growing to `total` tokens fits shareRoom in its codec as it is (true without
+/// a budget). Free RAM is not read: that stays check()'s.
+pub fn shareFits(model: *const Model, st: *const State, total: usize) bool {
+    if (st.kv_f32) return true;
+    const room = shareRoom(model, st) orelse return true;
+    return @as(u64, total -| st.pos) * tokenCost(model, st.kv_codec) <= room;
+}
+
+/// KV bytes a token adds in `codec`, its index keys included, as decide() costs growth
+/// (int8 rows where tracked; heldTok counts held int8 as NVFP4).
+pub fn tokenCost(model: *const Model, codec: KvCodec) usize {
+    const tok = switch (codec) {
+        .bf16 => tokenBytes(model, .bf16),
+        .nvfp4 => tokenBytes(model, .nvfp4),
+        .int8 => tokenBytes(model, if (model.cfg.head_dim % int8kv.blk == 0) .int8 else .nvfp4),
+    };
+    return tok + groupBytes(model) / @max(1, model.cfg.idx_group);
 }
 
 /// Tokens one conversation reaches in --ram/--lite's KV + other-conversations shares, in

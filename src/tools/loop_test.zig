@@ -22,6 +22,9 @@ const Script = struct {
     /// set during the first step (the "answer now" race in tests)
     flag: ?*std.atomic.Value(bool) = null,
     truncated: bool = false,
+    /// the reply never closes its thinking (every token is reasoning)
+    open_think: bool = false,
+    dropped_first: []const u8 = "",
 
     fn step(ctx: *anyopaque, a: std.mem.Allocator, prompt: []const u32, choice: loop.Choice, sink: loop.Sink) anyerror!loop.StepOut {
         const s: *Script = @ptrCast(@alignCast(ctx));
@@ -33,7 +36,7 @@ const Script = struct {
         var calls: std.ArrayList([]const u8) = .empty;
         var rest = text;
         while (std.mem.indexOf(u8, rest, "<tool_call>")) |at| {
-            const end = std.mem.indexOf(u8, rest, "</tool_call>").?;
+            const end = std.mem.indexOf(u8, rest, "</tool_call>") orelse break; // a call the cut left open
             try calls.append(a, rest[at + "<tool_call>".len .. end]);
             rest = rest[end + "</tool_call>".len ..];
         }
@@ -41,7 +44,7 @@ const Script = struct {
         const reused = if (s.last.len > 0 and std.mem.startsWith(u32, prompt, s.last)) s.last.len else 0;
         const ids = try s.tok.encode(a, text);
         s.last = try std.mem.concat(a, u32, &.{ prompt, ids });
-        return .{ .ids = ids, .calls = calls.items, .reused = reused, .truncated = s.truncated };
+        return .{ .ids = ids, .calls = calls.items, .reused = reused, .truncated = s.truncated, .reasoning = if (s.open_think) ids.len else 0, .dropped_call = if (s.prompts.items.len == 1) s.dropped_first else "" };
     }
 };
 
@@ -155,6 +158,47 @@ const Rec = struct {
 };
 
 const slow_call = "<tool_call>\n<function=slow>\n</function>\n</tool_call>";
+
+/// 39 digits + " rest...": byte 39 is a space, exactly the last shown byte at
+/// max_result 40, so the clip note's newline joins it in one pre-token piece.
+fn clipFull(a: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..39) |i| try out.append(a, @intCast('0' + i % 10));
+    try out.appendSlice(a, " rest of the page and more text\n");
+    return out.items;
+}
+
+const ClipSpace = struct {
+    fn call(_: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
+        const full = try clipFull(c.arena);
+        c.send(full[0..40]); // emit exactly the shown prefix, as run_code does via capEmit
+        return .{ .text = full, .summary = "Clipped" };
+    }
+};
+
+/// Byte-level (GPT-2 unicode) tokenizer minimal for B6: printable ASCII +
+/// newline, plus merges: id 0 = \u{120} (space), 95 = \u{10a} (newline),
+/// 96 = their merge (space+newline one token, as in the real vocabulary).
+fn b6Tokenizer(gpa: std.mem.Allocator) !@import("../tok/bpe.zig").Tokenizer {
+    var vocab: std.ArrayList([]const u8) = .empty;
+    defer vocab.deinit(gpa);
+    errdefer for (vocab.items) |t| gpa.free(t);
+    for (0x20..0x7f) |ci| {
+        const tok: []const u8 = if (ci == ' ') "\u{120}" else &.{@intCast(ci)};
+        try vocab.append(gpa, try gpa.dupe(u8, tok));
+    }
+    try vocab.append(gpa, try gpa.dupe(u8, "\u{10a}")); // 95: newline
+    try vocab.append(gpa, try gpa.dupe(u8, "\u{120}\u{10a}")); // 96: space+newline
+    for ([_][]const u8{ "<|im_end|>", "<|im_start|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|endoftext|>" }) |s|
+        try vocab.append(gpa, try gpa.dupe(u8, s)); // 97..103
+    const t = try @import("../tok/bpe.zig").Tokenizer.init(gpa, vocab.items, &.{.{ 0, 95, 96 }}, &.{
+        .{ "<|im_end|>", 97 },     .{ "<|im_start|>", 98 }, .{ "<think>", 99 },
+        .{ "</think>", 100 },      .{ "<tool_call>", 101 }, .{ "</tool_call>", 102 },
+        .{ "<|endoftext|>", 103 },
+    });
+    for (vocab.items) |v| gpa.free(v); // init duped them
+    return t;
+}
 const die_call = "<tool_call>\n<function=die>\n</function>\n</tool_call>";
 
 test "streamed tool result: fed tokens prefix the final text; a dying tool rolls back" {
@@ -215,6 +259,7 @@ test "streamed prefill: driver failure rolls back; cap stops streaming; parallel
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
     try reg.add(.{ .name = "slow", .description = "s", .schema = "{}", .call = StreamSlow.callSlow });
+    try reg.add(.{ .name = "clipsp", .description = "c", .schema = "{}", .call = ClipSpace.call });
     // item 5: OOM/failure before finish: the worker is joined and rolled back
     {
         var rec: Rec = .{ .fail_at = 5 };
@@ -245,6 +290,24 @@ test "streamed prefill: driver failure rolls back; cap stops streaming; parallel
         const fed_text = try tok.decode(a, rec.fed.items);
         try testing.expect(fed_text.len <= 40 + 8); // a token can straddle by <1 piece
         try testing.expect(std.mem.indexOf(u8, o.steps[0].text, "[... cut:") != null);
+    }
+    // B6: a space exactly at the cap joins the clip note's newline into one
+    // token; the streamed tail + note must equal the one-segment encoding
+    {
+        var rec: Rec = .{};
+        defer rec.deinit();
+        var btok = try b6Tokenizer(testing.allocator);
+        defer btok.deinit();
+        var script: Script = .{ .tok = &btok, .replies = &.{ "<tool_call>\n<function=clipsp>\n</function>\n</tool_call>", "done" } };
+        var ev: Events = .{ .a = a };
+        const tenv: tool.Env = .{ .max_result = 40 };
+        var o = try loop.run(testing.allocator, .{ .tok = &btok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .prefill = rec.prefiller() }, .{ .prompt = try btok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 0), rec.rollbacks);
+        try testing.expectEqual(@as(usize, 1), rec.finishes);
+        const segs = [_]loop.Seg{.{ .text = o.steps[0].text, .special = false }};
+        const want = try btok.encodeSegments(a, &segs);
+        try std.testing.expectEqualSlices(u32, want, rec.fed.items);
     }
     // item 8 (corrected): a parallel env still streams a single-call round
     // (serial); only a multi-call parallel round never streams.
@@ -439,8 +502,10 @@ test "updates: content with tool_calls in one round, two rounds, second-only, no
         var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 1 }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
         defer o.deinit();
         try testing.expectEqual(@as(usize, 1), o.content_parts.len);
-        try testing.expectEqualStrings("", o.content_parts[0]);
-        try testing.expectEqualStrings("", o.content);
+        // the only step is also the last: its call did not run, and B5 says so, in its part too
+        try testing.expect(std.mem.indexOf(u8, o.content, "[Stopped: the step limit was reached") != null);
+        try testing.expectEqualStrings(o.content, o.content_parts[0]);
+        try testing.expectEqualStrings("length", o.finish());
     }
 }
 
@@ -470,10 +535,83 @@ test "a client tool ends the turn; the step limit ends it without tools" {
         var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 3 }, .{ .prompt = prompt, .thinking = true }, .{ .ctx = &ev, .f = Events.f });
         defer o.deinit();
         try testing.expectEqual(@as(usize, 3), o.gens.len);
-        try testing.expectEqual(@as(usize, 2), o.steps.len);
+        try testing.expectEqual(@as(usize, 3), o.steps.len); // the last one did not run
+        try testing.expectEqualStrings("Not run (step limit)", o.steps[2].summary);
         try testing.expectEqual(loop.Choice.none, script.choices.items[2]);
         const p1 = try tok.decode(a, script.prompts.items[1]);
         try testing.expect(std.mem.endsWith(u8, p1, "<|im_start|>assistant\n<think>"));
+    }
+}
+
+test "B5: a tool call on the last step is not dropped silently (finish length, note)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    var script: Script = .{ .tok = &tok, .replies = &.{call_rf} };
+    var ev: Events = .{ .a = a };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 2 }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqualStrings("length", o.finish());
+    try testing.expect(std.mem.endsWith(u8, o.content, "\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]"));
+    // a stored conversation rebuilds its text from the parts (conv_tools.run): the note is there too
+    try testing.expect(std.mem.endsWith(u8, o.content_parts[o.content_parts.len - 1], "[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]"));
+    // the call that ran, then the last step's call as a step that says it did not run
+    try testing.expectEqual(@as(usize, 2), o.steps.len);
+    try testing.expect(o.steps[0].ok);
+    try testing.expectEqualStrings("Not run (step limit)", o.steps[1].summary);
+    try testing.expectEqual(@as(usize, 1), o.steps[1].round);
+    try testing.expectEqual(@as(usize, 2), script.prompts.items.len); // nothing generated after
+    // the stored ids answer both calls, then the note (they extend the session's tokens)
+    try testing.expect(!o.kv_ahead);
+    try testing.expectEqualStrings(call_rf ++ tool_turn ++ call_rf ++ "<|im_end|>\n<|im_start|>tool\nNot run: the step limit was reached before this call ran.\n<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]", try tok.decode(a, o.ids[prompt.len..]));
+}
+
+/// The tool turn after call_rf, up to the next reply's open (thinking off).
+const tool_turn = "<|im_end|>\n<|im_start|>tool\npage for a\n<|im_end|>\n<|im_start|>assistant\n<think></think>";
+
+test "a turn that ends with no reply to its calls: the ids hold their results, never an open call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const half = "<tool_call>\n<function=read_file>\n<parameter=path>\n";
+    // ahead: the ids leave out what the session processed (the open call), so the
+    // conversation primes the stored history back before the next turn (conv_turn)
+    const cases = [_]struct { reply: []const u8, thinking: bool, steps: usize, want: []const u8, open: bool = false, ahead: bool = false }{
+        // cut (a time cap, max_tokens) after a complete call: it ran; an empty answer follows
+        .{ .reply = call_rf, .thinking = false, .steps = 1, .want = call_rf ++ tool_turn },
+        .{ .reply = call_rf, .thinking = true, .steps = 1, .want = call_rf ++ "<|im_end|>\n<|im_start|>tool\npage for a\n<|im_end|>\n<|im_start|>assistant\n<think></think>" },
+        // cut inside a call: what was written of it never ran, so the ids end before it
+        .{ .reply = "Let me look." ++ half, .thinking = false, .steps = 0, .want = "Let me look.", .ahead = true },
+        // a call ran, the next was cut mid-way: the first keeps its result, the second goes
+        .{ .reply = call_rf ++ half, .thinking = false, .steps = 1, .want = call_rf ++ tool_turn, .ahead = true },
+        // cut in its thinking: the ids close it, as the stored reasoning renders
+        .{ .reply = "Hmm, let me", .thinking = true, .steps = 0, .want = "Hmm, let me</think>", .open = true },
+    };
+    for (cases) |c| {
+        const prompt = try tok.encode(a, "hi");
+        var script: Script = .{ .tok = &tok, .replies = &.{c.reply}, .truncated = true, .open_think = c.open };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = c.thinking }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqualStrings("length", o.finish());
+        try testing.expectEqual(c.steps, o.steps.len);
+        try testing.expectEqual(@as(usize, 1), script.prompts.items.len); // nothing generated after
+        try testing.expectEqualStrings(c.want, try tok.decode(a, o.ids[prompt.len..]));
+        try testing.expectEqual(c.steps > 0, o.ids_steps); // a stored reply splices them as "steps"
+        try testing.expectEqual(c.ahead, o.kv_ahead);
     }
 }
 
@@ -599,6 +737,40 @@ test "manual mode: a denied call reaches the model as denied" {
     try testing.expect(!o.steps[0].ok);
     const p1 = try tok.decode(a, script.prompts.items[1]);
     try testing.expect(std.mem.indexOf(u8, p1, "The user denied this tool call.") != null);
+}
+
+test "manual mode: a decision sent the instant tool_approval arrives finds its call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    var script: Script = .{ .tok = &tok, .replies = &.{ call_rf, "done" } };
+    // a scripted approver: allows the call from inside the send of its tool_approval
+    const Sync = struct {
+        log: Events,
+        found: bool = false,
+        fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            try Events.f(&d.log, ev);
+            if (ev != .zinc or std.mem.indexOf(u8, ev.zinc, "\"type\":\"tool_approval\"") == null) return;
+            const at = std.mem.indexOf(u8, ev.zinc, "\"id\":\"").?;
+            d.found = approvals.decide(std.mem.sliceTo(ev.zinc[at + 6 ..], '"'), "c10", .allow);
+        }
+    };
+    var sync: Sync = .{ .log = .{ .a = a } };
+    const t0 = @import("../sys/os.zig").monoNs();
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .mode = .manual, .approval_timeout_ms = 3000 }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false, .conversation = "c10" }, .{ .ctx = &sync, .f = Sync.f });
+    defer o.deinit();
+    const ms = (@import("../sys/os.zig").monoNs() - t0) / std.time.ns_per_ms;
+    try testing.expect(sync.found); // before: 404, "no such call is waiting"
+    try testing.expect(ms < 1000); // before: the wait ran to its timeout, then denied
+    try testing.expect(o.steps.len == 1 and o.steps[0].ok);
+    try testing.expect(std.mem.indexOf(u8, sync.log.log.items, "\"type\":\"tool_start\"") != null);
 }
 
 test "auto mode: an MCP tool runs without asking until untrusted content taints the turn" {
@@ -1229,4 +1401,380 @@ test "streamed prefill: after a call that did not stream, the rest of the step d
     try testing.expectEqual(@as(usize, 2), o.steps.len);
     try testing.expectEqual(@as(usize, 0), rec.begins);
     try testing.expect(o.steps[0].ok and o.steps[1].ok);
+}
+
+/// A sink whose stop flag the test (or a tool) sets: what Tap.stopped reads in a conversation.
+const Stopper = struct {
+    log: Events,
+    flag: std.atomic.Value(bool) = .init(false),
+    /// set the flag when this zinc event type goes out (the user presses Stop then)
+    on: ?[]const u8 = null,
+    fn f(ctx: *anyopaque, ev: loop.Event) anyerror!void {
+        const s: *Stopper = @ptrCast(@alignCast(ctx));
+        try Events.f(&s.log, ev);
+        if (s.on) |w| if (ev == .zinc and std.mem.indexOf(u8, ev.zinc, w) != null) s.flag.store(true, .release);
+    }
+    fn stopped(ctx: *anyopaque) bool {
+        const s: *Stopper = @ptrCast(@alignCast(ctx));
+        return s.flag.load(.acquire);
+    }
+    fn sink(s: *Stopper) loop.Sink {
+        return .{ .ctx = s, .f = f, .stopped = stopped };
+    }
+};
+
+/// A tool that presses Stop while it runs (its ctx: the flag).
+fn pressStop(t: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
+    const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(t.ctx.?));
+    flag.store(true, .release);
+    return .{ .text = try c.arena.dupe(u8, "ran"), .summary = "Ran" };
+}
+
+const call_stop = "<tool_call>\n<function=stopper>\n</function>\n</tool_call>";
+
+test "stop: while a call runs the rest are cancelled, nothing more is generated, the ids answer every call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    const tenv: tool.Env = .{};
+    // serial (/v1) and parallel (harness; the tools run alone, in order, as run_code does)
+    for ([_]bool{ false, true }) |parallel| {
+        var st: Stopper = .{ .log = .{ .a = a } };
+        var reg: tool.Registry = .{ .gpa = testing.allocator };
+        defer reg.deinit();
+        try setup(&reg);
+        try reg.add(.{ .name = "stopper", .description = "s", .schema = "{}", .verb = "Running", .serial = true, .ctx = &st.flag, .call = pressStop });
+        const prompt = try tok.encode(a, "hi");
+        var script: Script = .{ .tok = &tok, .replies = &.{ call_stop ++ call_rf, "done" } };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .parallel = parallel }, .{ .prompt = prompt, .thinking = false }, st.sink());
+        defer o.deinit();
+        try testing.expect(o.stopped);
+        try testing.expectEqualStrings("stop", o.finish());
+        try testing.expectEqual(@as(usize, 1), script.prompts.items.len); // no step after the stop
+        try testing.expectEqual(@as(usize, 2), o.steps.len);
+        try testing.expect(o.steps[0].ok);
+        try testing.expectEqualStrings("Stopped by the user", o.steps[1].summary);
+        try testing.expectEqualStrings("Stopped by the user: the call was not run.", o.steps[1].text);
+        try testing.expect(o.ids_steps);
+        try testing.expectEqualStrings(call_stop ++ call_rf ++ "<|im_end|>\n<|im_start|>tool\nran\n<|im_end|>\n<|im_start|>tool\nStopped by the user: the call was not run.\n<|im_end|>\n<|im_start|>assistant\n<think></think>", try tok.decode(a, o.ids[prompt.len..]));
+        // the cancelled call never started; if it had (parallel: tool_start in phase 1), its end has the same id
+        if (std.mem.indexOf(u8, st.log.log.items, "\"name\":\"read_file\"")) |_| {
+            const want = try std.fmt.allocPrint(a, "\"type\":\"tool_end\",\"id\":\"{s}\"", .{o.steps[1].id});
+            try testing.expect(std.mem.indexOf(u8, st.log.log.items, want) != null);
+        }
+    }
+}
+
+test "stop: during the generation its calls are cancelled, never run; before it nothing is generated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    {
+        var st: Stopper = .{ .log = .{ .a = a } };
+        var script: Script = .{ .tok = &tok, .replies = &.{ "Looking." ++ call_rf, "done" }, .flag = &st.flag }; // pressed mid-step
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = true }, st.sink());
+        defer o.deinit();
+        try testing.expect(o.stopped);
+        try testing.expectEqual(@as(usize, 1), script.prompts.items.len);
+        try testing.expectEqual(@as(usize, 1), o.steps.len);
+        try testing.expectEqualStrings("Stopped by the user", o.steps[0].summary);
+        try testing.expect(std.mem.indexOf(u8, st.log.log.items, "tool_start") == null); // never ran
+        try testing.expectEqualStrings("Looking." ++ call_rf ++ "<|im_end|>\n<|im_start|>tool\nStopped by the user: the call was not run.\n<|im_end|>\n<|im_start|>assistant\n<think></think>", try tok.decode(a, o.ids[prompt.len..]));
+    }
+    {
+        // stopped in its thinking: the ids close it, as the stored reasoning renders
+        var st: Stopper = .{ .log = .{ .a = a } };
+        var script: Script = .{ .tok = &tok, .replies = &.{"Hmm, let me"}, .flag = &st.flag, .open_think = true };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = true }, st.sink());
+        defer o.deinit();
+        try testing.expect(o.stopped);
+        try testing.expectEqualStrings("Hmm, let me</think>", try tok.decode(a, o.ids[prompt.len..]));
+    }
+    {
+        var st: Stopper = .{ .log = .{ .a = a } };
+        st.flag.store(true, .release); // stopped while pasted URLs were fetched
+        var script: Script = .{ .tok = &tok, .replies = &.{"done"} };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = prompt, .thinking = false }, st.sink());
+        defer o.deinit();
+        try testing.expect(o.stopped);
+        try testing.expectEqual(@as(usize, 0), script.prompts.items.len);
+        try testing.expectEqual(@as(usize, 0), o.gens.len);
+    }
+}
+
+test "stop: an approval wait ends at once, the call stopped, not denied" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    var st: Stopper = .{ .log = .{ .a = a }, .on = "\"type\":\"tool_approval\"" };
+    var script: Script = .{ .tok = &tok, .replies = &.{ call_rf, "done" } };
+    const t0 = @import("../sys/os.zig").monoNs();
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .mode = .manual, .approval_timeout_ms = 5000 }, .{ .prompt = prompt, .thinking = false, .conversation = "c11" }, st.sink());
+    defer o.deinit();
+    try testing.expect((@import("../sys/os.zig").monoNs() - t0) / std.time.ns_per_ms < 1000);
+    try testing.expect(o.stopped);
+    try testing.expectEqual(@as(usize, 1), script.prompts.items.len);
+    try testing.expectEqualStrings("Stopped by the user", o.steps[0].summary);
+    try testing.expectEqualStrings(call_rf ++ "<|im_end|>\n<|im_start|>tool\nStopped by the user: the call was not run.\n<|im_end|>\n<|im_start|>assistant\n<think></think>", try tok.decode(a, o.ids[prompt.len..]));
+}
+
+test "a cut reply's repeated calls and a doom stop: the ids answer every call they hold" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    {
+        // one call written three times by a looping reply cut by a cap: run once, one card,
+        // but each repeat gets a tool turn (before: 3 calls, 1 result)
+        var reg: tool.Registry = .{ .gpa = testing.allocator };
+        defer reg.deinit();
+        try setup(&reg);
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf ++ call_rf ++ call_rf}, .truncated = true };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .parallel = true }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 1), o.steps.len);
+        const ids = try tok.decode(a, o.ids[prompt.len..]);
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ids, "<tool_call>"));
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ids, "<|im_start|>tool\n"));
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, ids, "the same call came earlier in this reply"));
+    }
+    {
+        // the doom guard's stop: the third failure's result is in the ids, then the note
+        // (before: the ids ended in that call, unanswered, and the note was not in them)
+        const Fail = struct {
+            fn call(_: *const tool.Tool, c: *tool.Ctx, _: std.json.ObjectMap) anyerror!tool.Result {
+                return .{ .ok = false, .text = try c.arena.dupe(u8, "nope"), .summary = "failed" };
+            }
+        };
+        var reg: tool.Registry = .{ .gpa = testing.allocator };
+        defer reg.deinit();
+        try reg.add(.{ .name = "read_file", .description = "read", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}", .verb = "Reading", .subject = "path", .call = Fail.call });
+        var script: Script = .{ .tok = &tok, .replies = &.{call_rf} };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .max_steps = 6, .doom_guard = true }, .{ .prompt = prompt, .thinking = true }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expectEqual(@as(usize, 3), o.steps.len);
+        try testing.expect(o.ids_steps);
+        const ids = try tok.decode(a, o.ids[prompt.len..]);
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ids, "<tool_call>"));
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, ids, "<|im_start|>tool\n"));
+        try testing.expect(std.mem.endsWith(u8, ids, "<|im_start|>assistant\n<think></think>\n\n[Stopped: the same tool call kept failing in a loop. Try a different approach.]"));
+        // the note rides the last reply's part too (a stored conversation renders from it)
+        try testing.expect(std.mem.endsWith(u8, o.content_parts[o.content_parts.len - 1], "Try a different approach.]"));
+    }
+}
+test "harness: unknown tool is counted, fed back as a tool error, and the turn continues" {
+    const tf = @import("../server/tool_fail.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const bad = "<tool_call>\n<function=reed_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
+    var script: Script = .{ .tok = &tok, .replies = &.{ bad, "fixed" } };
+    var ev: Events = .{ .a = a };
+    const before = tf.counts();
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .harness = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqualStrings("fixed", o.content);
+    try std.testing.expectEqual(@as(usize, 0), o.client_calls.len);
+    try std.testing.expectEqual(@as(u64, before[1] + 1), tf.counts()[1]);
+    const p1 = try tok.decode(a, script.prompts.items[1]);
+    try testing.expect(std.mem.indexOf(u8, p1, "no tool named 'reed_file'") != null);
+    try testing.expect(std.mem.indexOf(u8, p1, "available: read_file") != null);
+}
+
+test "harness: schema mismatch is counted, fed back, and the tool never runs" {
+    const tf = @import("../server/tool_fail.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    // path is declared string; the model sends it as an integer via JSON form
+    var script: Script = .{ .tok = &tok, .replies = &.{ "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":42}}</tool_call>", "done" } };
+    var ev: Events = .{ .a = a };
+    const before = tf.counts();
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .harness = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqualStrings("done", o.content);
+    try std.testing.expectEqual(@as(u64, before[2] + 1), tf.counts()[2]);
+    try std.testing.expectEqual(@as(usize, 1), o.steps.len);
+    try testing.expect(!o.steps[0].ok);
+    try testing.expect(std.mem.indexOf(u8, o.steps[0].text, "expected string") != null);
+}
+
+test "harness: a dropped builtin parameter is counted and fed back, never run" {
+    const tf = @import("../server/tool_fail.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const bad = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n<parameter=x>\n1\n</function>\n</tool_call>";
+    var script: Script = .{ .tok = &tok, .replies = &.{ bad, "recovered" } };
+    var ev: Events = .{ .a = a };
+    const before = tf.counts();
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .harness = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqualStrings("recovered", o.content);
+    try testing.expectEqual(@as(usize, 0), o.steps.len);
+    try testing.expectEqual(@as(u64, before[0] + 1), tf.counts()[0]);
+    const p1 = try tok.decode(a, script.prompts.items[1]);
+    try testing.expect(std.mem.indexOf(u8, p1, "could not be parsed") != null);
+}
+
+test "harness: in-thinking and truncated drops are fed back as tool errors" {
+    const tf = @import("../server/tool_fail.zig");
+    for ([_]struct { dropped: []const u8, want: []const u8, kind: usize }{ .{ .dropped = "in_thinking", .want = "inside <think>", .kind = 4 }, .{ .dropped = "truncated", .want = "cut off", .kind = 3 } }) |tc| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tok = try fixture.tokenizer(testing.allocator);
+        defer tok.deinit();
+        var reg: tool.Registry = .{ .gpa = testing.allocator };
+        defer reg.deinit();
+        try setup(&reg);
+        const tenv: tool.Env = .{};
+        var script: Script = .{ .tok = &tok, .replies = &.{ "thinking", "answered" }, .dropped_first = tc.dropped };
+        var ev: Events = .{ .a = a };
+        var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .harness = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+        defer o.deinit();
+        try testing.expect(std.mem.endsWith(u8, o.content, "answered")); // first reply's text precedes it
+        _ = tf;
+        const p1 = try tok.decode(a, script.prompts.items[1]);
+        try testing.expect(std.mem.indexOf(u8, p1, tc.want) != null);
+    }
+}
+
+test "api turn: an unknown name still routes to the client, uncounted" {
+    const tf = @import("../server/tool_fail.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    var script: Script = .{ .tok = &tok, .replies = &.{"<tool_call>\n<function=mine>\n</function>\n</tool_call>"} };
+    var ev: Events = .{ .a = a };
+    const before = tf.counts();
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 1), o.client_calls.len);
+    try std.testing.expectEqual(@as(u64, before[1]), tf.counts()[1]);
+}
+
+test "harness review: bad call + offered client tool never leaks the pseudo-call; the client call stands" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const offered = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"type\":\"function\",\"function\":{\"name\":\"mine\"}}]", .{});
+    var script: Script = .{ .tok = &tok, .replies = &.{"<tool_call>\n<function=reed_file>\n</function>\n</tool_call><tool_call>\n<function=mine>\n</function>\n</tool_call>"} };
+    var ev: Events = .{ .a = a };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .harness = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false, .tools = offered }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 1), o.client_calls.len);
+    try testing.expectEqualStrings("mine", o.client_calls[0].name);
+    try testing.expect(std.mem.indexOf(u8, ev.log.items, "__tool_error__") == null);
+}
+
+test "harness review: bad call on the last step is answered in the ids and nothing more generates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    var script: Script = .{ .tok = &tok, .replies = &.{ "<tool_call>\n<function=reed_file>\n</function>\n</tool_call>", "more" } };
+    var ev: Events = .{ .a = a };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .harness = true, .max_steps = 1 }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 1), script.prompts.items.len);
+    try testing.expectEqual(@as(usize, 0), o.client_calls.len);
+    const ids = try tok.decode(a, o.ids[prompt.len..]);
+    try testing.expect(std.mem.indexOf(u8, ids, "no tool named 'reed_file'") != null);
+    try testing.expect(std.mem.indexOf(u8, ev.log.items, "__tool_error__") == null);
+}
+
+test "harness review: schema accepts nullable, untyped and union-typed arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try reg.add(.{ .name = "maybe", .description = "m", .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":[\"string\",\"null\"]},\"n\":{}}}", .call = Echo.call });
+    const tenv: tool.Env = .{};
+    var script: Script = .{ .tok = &tok, .replies = &.{ "<tool_call>{\"name\":\"maybe\",\"arguments\":{\"path\":null,\"n\":42}}</tool_call>", "done" } };
+    var ev: Events = .{ .a = a };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .harness = true }, .{ .prompt = try tok.encode(a, "hi"), .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 1), o.steps.len);
+    try testing.expect(o.steps[0].ok);
+}
+
+test "harness review: a truncated step feeds its drop back once, then ends (no extra generation)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try fixture.tokenizer(testing.allocator);
+    defer tok.deinit();
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try setup(&reg);
+    const tenv: tool.Env = .{};
+    const prompt = try tok.encode(a, "hi");
+    var script: Script = .{ .tok = &tok, .replies = &.{ "thinking", "answered" }, .dropped_first = "truncated", .truncated = true };
+    var ev: Events = .{ .a = a };
+    var o = try loop.run(testing.allocator, .{ .tok = &tok, .gen = .{ .ctx = &script, .step = Script.step }, .reg = &reg, .tenv = &tenv, .harness = true }, .{ .prompt = prompt, .thinking = false }, .{ .ctx = &ev, .f = Events.f });
+    defer o.deinit();
+    try testing.expectEqual(@as(usize, 1), script.prompts.items.len);
+    const ids = try tok.decode(a, o.ids[prompt.len..]);
+    try testing.expect(std.mem.indexOf(u8, ids, "cut off before it finished") != null);
 }

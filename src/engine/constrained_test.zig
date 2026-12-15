@@ -79,7 +79,7 @@ test "constrained greedy: forced runs fed in a batch equal one step a token, and
         try testing.expectEqualSlices(u32, stepped.ids, batched.ids);
         try testing.expectEqualSlices(u32, stepped.ids, drafted.ids);
         try testing.expect(batched.forced > 10);
-        const text = try tok.decode(gpa, batched.ids);
+        const text = try tok.decodeMarked(gpa, batched.ids); // the grammar's call tags are marked
         defer gpa.free(text);
         try testing.expect(valid(case[0], case[2], text, batched.truncated));
         if (case[1] == .json) try testing.expect(!batched.truncated);

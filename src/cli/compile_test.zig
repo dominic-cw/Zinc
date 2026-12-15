@@ -99,13 +99,13 @@ test "compile plan: steps, the sensitivity branch, and the comparison" {
             return s.items;
         }
     }.f;
-    try testing.expectEqualStrings("errors reference plan final kl-new kl-current ", try names(a, try compile.plan(a, o, p, true, true, "/x/old.q4x"))); // gen only with the built-in text now (mix default carries chat)
-    try testing.expectEqualStrings("errors plan final ", try names(a, try compile.plan(a, o, p, false, false, "/x/old.q4x")));
+    try testing.expectEqualStrings("errors reference reference-code plan final kl-new kl-current kl-new-code kl-current-code ", try names(a, try compile.plan(a, o, p, true, true, true, "/x/old.q4x"))); // gen only with the built-in text now (mix default carries chat)
+    try testing.expectEqualStrings("errors plan final ", try names(a, try compile.plan(a, o, p, false, false, false, "/x/old.q4x")));
     o.sens = true;
     o.refine = true;
     const p2 = try compile.Paths.init(a, o);
     try testing.expect(!std.mem.eql(u8, p.final, p2.final)); // other options: another file
-    const l = try compile.plan(a, o, p2, false, true, null);
+    const l = try compile.plan(a, o, p2, false, true, false, null);
     try testing.expectEqualStrings("base reference sensitivity plan final kl-new ", try names(a, l));
     var has_refine = false;
     for (l[4].argv) |x| has_refine = has_refine or std.mem.eql(u8, x, "--refine");
@@ -137,7 +137,7 @@ test "plan() does not depend on the cwd's calib/mix" {
     // plan() with explicit texts: steps are built from options only
     const o: compile.Options = .{ .model = "/m", .experts = "/x/experts.q4x", .work = "/w", .texts = &.{"/t.txt"} };
     const p = try compile.Paths.init(a, o);
-    const l = try compile.plan(a, o, p, false, false, null);
+    const l = try compile.plan(a, o, p, false, false, false, null);
     try testing.expect(l.len >= 1);
     var saw_stream = false;
     for (l[0].argv) |x| if (std.mem.eql(u8, x, "--stream")) {
@@ -204,12 +204,31 @@ test "compile report: no KL, better, worse and --no-switch" {
     v = try report.finish(io, a, o, p, o.experts, true, 1);
     try testing.expectEqualStrings("kept", v.verdict);
     try testing.expectEqualStrings("old", try cwd.readFile(io, o.experts, &rb));
+    try testing.expect(std.mem.indexOf(u8, v.note, "prose-only") != null); // code KL missing: fallback said
+    // both sets measured, prose better but code regresses past +0.005: kept (D4)
+    try cwd.writeFile(io, .{ .sub_path = p.kl_new, .data = "{\"kl\":0.05}" });
+    try cwd.writeFile(io, .{ .sub_path = p.kl_cur_code, .data = "{\"kl\":0.05}" });
+    try cwd.writeFile(io, .{ .sub_path = p.kl_new_code, .data = "{\"kl\":0.062}" });
+    v = try report.finish(io, a, o, p, o.experts, true, 1);
+    try testing.expectEqualStrings("kept", v.verdict);
+    try testing.expectEqualStrings("old", try cwd.readFile(io, o.experts, &rb));
+    // code within +0.005 and the pooled mean improving: switched, report has both sets
+    try cwd.writeFile(io, .{ .sub_path = p.kl_new_code, .data = "{\"kl\":0.052}" });
+    v = try report.finish(io, a, o, p, o.experts, true, 1);
+    try testing.expectEqualStrings("switched", v.verdict);
+    try testing.expectEqualStrings("new", try cwd.readFile(io, o.experts, &rb));
+    const rep2 = try cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}.json", .{p.final}), a, .limited(1 << 16));
+    try testing.expect(std.mem.indexOf(u8, rep2, "\"kl_code\"") != null);
+    try cwd.deleteFile(io, o.experts);
+    try cwd.writeFile(io, .{ .sub_path = o.experts, .data = "old" });
     // no KL for the current file (its run failed): kept
     try cwd.deleteFile(io, p.kl_cur);
     v = try report.finish(io, a, o, p, o.experts, true, 1);
     try testing.expectEqualStrings("kept", v.verdict);
     try cwd.writeFile(io, .{ .sub_path = p.kl_cur, .data = "{\"kl\":0.06}" });
     try cwd.writeFile(io, .{ .sub_path = p.kl_new, .data = "{\"kl\":0.05}" });
+    try cwd.deleteFile(io, p.kl_new_code);
+    try cwd.deleteFile(io, p.kl_cur_code);
     o.switch_ = false;
     v = try report.finish(io, a, o, p, o.experts, true, 1);
     try testing.expectEqualStrings("better", v.verdict);
@@ -225,12 +244,23 @@ test "compile switch: only a measured improvement, the old file kept, a link swa
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expect(report.better(.{ .kl = 0.05 }, .{ .kl = 0.06 }, true));
-    try testing.expect(!report.better(.{ .kl = 0.07 }, .{ .kl = 0.06 }, true));
-    try testing.expect(!report.better(.{ .kl = 0.05 }, null, true)); // unmeasured current
-    try testing.expect(report.better(.{ .kl = 0.05 }, null, false));
-    try testing.expect(report.better(null, null, false)); // nothing to keep
-    try testing.expect(!report.better(null, .{ .kl = 0.06 }, true));
+    // owner D4 pooled rule (prose, code pairs): switch only if the mean improves
+    // by more than 0.002 and neither set regresses by more than 0.005
+    const cp = struct {
+        fn K(v: f64) report.Kl {
+            return .{ .kl = v };
+        }
+    }.K;
+    try testing.expect(!report.better(cp(0.09), cp(0.10), cp(0.06), cp(0.05), true)); // prose -0.010, code +0.010: kept
+    try testing.expect(report.better(cp(0.09), cp(0.10), cp(0.051), cp(0.05), true)); // prose -0.010, code +0.001: switched
+    try testing.expect(!report.better(cp(0.099), cp(0.10), cp(0.05), cp(0.05), true)); // prose -0.001, code 0: under the margin, kept
+    try testing.expect(report.better(null, null, null, null, false)); // no current file: switched
+    try testing.expect(report.better(cp(0.05), null, null, null, false));
+    // missing code KL: today's prose-only rule (strict improvement, no margin)
+    try testing.expect(report.better(cp(0.05), cp(0.06), null, null, true));
+    try testing.expect(!report.better(cp(0.07), cp(0.06), null, null, true));
+    try testing.expect(!report.better(cp(0.05), null, null, null, true)); // unmeasured current
+    try testing.expect(!report.better(null, cp(0.06), null, null, true));
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;

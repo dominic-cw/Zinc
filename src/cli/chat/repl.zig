@@ -104,6 +104,8 @@ pub const Chat = struct {
     cut: bool = false,
     /// engine diagnostics from stderr (diag.zig), shown above the prompt; off until started
     diag: diag.Capture = .{},
+    /// headless -p: the Headless collector textSink records refused steps into (null off -p)
+    headless_refused: ?*@import("headless.zig").Headless = null,
 
     /// The system prompt as sent: the user's part, then the project instructions.
     pub fn setSystemText(c: *Chat, user: []const u8) !void {
@@ -207,6 +209,7 @@ pub const Chat = struct {
     }
 
     fn reply(c: *Chat, more: bool) !void {
+        if (c.eng == .remote) c.eng.remote.resumed_conv_id = c.conv_id;
         c.cut = false;
         // seed the status-line context meter from the last reply's usage
         c.disp.seedMeters(c.eng.last().context, c.eng.limit());

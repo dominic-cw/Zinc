@@ -163,11 +163,11 @@ pub fn runN(w: *Wide, gpu: ?*Gpu, pool: ?*Pool, slots: usize, stats: ?*[2]u64, n
         if (slots > 0) try testing.expectEqual(slots, d.xc.?.quota);
         if (resident_mask != 0) {
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
-            for (m.layers, 0..) |*l, li| if (resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?);
+            for (m.layers, 0..) |*l, li| if (resident_mask >> @intCast(li) & 1 != 0) try d.xc.?.makeResident(li, l.moe.bp.?, .experts);
         }
         if (all_resident) {
             d.xc = try xcache.XCache.init(gpa, g, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
-            for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?);
+            for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try d.xc.?.makeResident(li, l.moe.bp.?, .experts);
         }
         if (d.xc) |x| if (m.layers[0].moe.bp.?.rot != null) {
             x.rot = try @import("xrot.zig").XRot.init(gpa, g, c.hidden_size, c.moe_inter) orelse return error.SkipZigTest;

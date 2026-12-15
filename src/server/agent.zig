@@ -125,7 +125,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     if (root_v != .object) return error.InvalidRequest;
     var root = root_v.object;
     const conv = if (req.conversation.len > 0) req.conversation else try freshId(a, cfg.io);
-    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness, .doom_guard = turn_mode.features(.{ .mode = req.mode }).doom_guard };
+    var env: loop.Env = .{ .tok = tok, .gen = undefined, .reg = &rt.reg, .tenv = &rt.env, .mode = tools.settings.get().mode, .max_steps = rt.max_steps, .parallel = req.mode == .harness, .doom_guard = turn_mode.features(.{ .mode = req.mode }).doom_guard, .harness = turn_mode.features(.{ .mode = req.mode }).harness };
     var list: []Value = undefined;
     if (req.api == .openai) {
         // harness only: an API turn renders exactly what the client sent (no prefetch)
@@ -171,7 +171,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     const feats = turn_mode.features(.{ .mode = req.mode, .tools = req.tools_opt });
     gp.sample = http.applySample(gp.sample, cfg.default_sample, prompt.thinking, true, feats);
     var stop_buf: [stops.max_stops][]const u8 = undefined;
-    gp.stops = stops.parse(root, &stop_buf);
+    gp.stops = try stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
     var gen: Gen = .{ .gpa = alloc, .cfg = cfg, .tok = tok, .root = root, .api = req.api, .tools = list, .head_tools = list.len, .images = if (vis) |v| v.images else &.{}, .gp = gp, .fd = req.fd, .thinking = prompt.thinking, .seed = gp.seed orelse cfg.fresh_seed(cfg.io), .reg = env.reg, .turn = .{ .mode = req.mode, .api = req.api, .think_auto = req.think_auto }, .guard_repeat = feats.repeat_guard };
     defer gen.releaseHeld();
@@ -563,6 +563,7 @@ const Gen = struct {
         };
         defer if (fresh) http.doneWith(g.cfg);
         defer lm.images = &.{};
+        lm.limit = g.cfg.gen_limit; // a held session too (sessionFor sets a fresh one's)
         lm.prng = .init(g.seed +% g.n);
         g.n += 1;
         var root = try g.root.clone(a);
@@ -581,6 +582,7 @@ const Gen = struct {
         }
         // keep-alives between prefill chunks: the sink's tick (it also sees a client that left)
         var hook_sink = sink;
+        if (g.fd) |f| http.armWire(f); // not reset after: sent early headers commit the status
         if (sink.tick != null) lm.st.chunk_hook = .{ .ctx = @ptrCast(&hook_sink), .f = Live.ping };
         defer lm.st.chunk_hook = null;
         var usage: engine.Session.GenerationUsage = .{ .begin_ns = engine.Session.monoNs() }; // (ttft: from the step's start)
@@ -590,7 +592,7 @@ const Gen = struct {
         if (sink.answer_now != null and think != null) think.?.answer_now = sink.answer_now;
         lm.think = if (think) |*b| b else null;
         defer lm.think = null;
-        var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops } };
+        var live: Live = .{ .a = a, .tok = g.tok, .dec = .initWithThinking(a, g.thinking), .sink = sink, .fd = g.fd, .filt = .{ .stops = g.gp.stops }, .end_think = if (g.thinking) g.tok.special_to_id.get("</think>") else null };
         // the repeat guard may end a looping reply (harness and API turns, turn_mode)
         lm.guard_repeat = g.guard_repeat;
         lm.guard_skip = repeat_guard.toolSpan(g.tok); // a tool call's body is never cut
@@ -608,7 +610,7 @@ const Gen = struct {
         if (asked) live.calls.clearRetainingCapacity(); // the bridge closed the thinking: this reply is the answer
         const reused_out = lm.reused_tokens -| g.stream_fed;
         g.stream_fed = 0;
-        return .{ .ids = live.ids.items, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool or (lm.looping and g.turn.mode == .api), .answered_now = asked, .stop = live.filt.hit, .reused = reused_out, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
+        return .{ .ids = live.ids.items, .reasoning = live.reasoning, .calls = live.calls.items, .truncated = lm.truncated or live.dec.cut_tool or (lm.looping and g.turn.mode == .api), .dropped_call = live.dec.tool_in_think, .answered_now = asked, .stop = live.filt.hit, .reused = reused_out, .prompt_ns = usage.prompt_ns, .work_ns = usage.work_ns, .ttft_ns = usage.ttftNs() };
     }
 };
 
@@ -623,6 +625,8 @@ const Live = struct {
     text: std.ArrayList(u8) = .empty,
     filt: stops.StopFilter,
     safe: std.ArrayList(u8) = .empty,
+    end_think: ?u32 = null,
+    reasoning: usize = 0,
     stopped: bool = false, // the server is shutting down
 
     fn ping(ctx: *anyopaque) anyerror!void {
@@ -631,9 +635,16 @@ const Live = struct {
     }
 
     fn onToken(l: *Live, id: u32) !void {
+        if (l.end_think) |e| {
+            if (id == e) l.end_think = null else l.reasoning += 1;
+        }
+        // a silent stretch (a tool-call body is held until it ends): the sink's own tick,
+        // at most once an interval -- a comment or ping on a stream, early headers then
+        // whitespace for a buffered reply (Out.tick); never http.tickJson on a stream
+        if (l.fd) |f| if (l.sink.tick != null and http.wireDue(f)) try ping(@ptrCast(&l.sink));
         try l.ids.append(l.a, id);
         l.text.clearRetainingCapacity();
-        try l.tok.appendDecodedToken(l.a, &l.text, id);
+        try l.tok.appendDecodedTokenMarked(l.a, &l.text, id);
         try l.filt.push(l.a, l.text.items, &l.safe);
         try l.dec.feed(l.safe.items, l, onEvent);
         if (l.filt.hit != null) return error.StopSequence;
@@ -642,6 +653,7 @@ const Live = struct {
             l.stopped = true;
             return error.StopSequence;
         }
+        if (l.sink.isStopped()) return error.StopSequence; // /stop: the loop cancels what follows
         if (l.fd) |f| try http.checkConnection(f);
     }
 
@@ -788,7 +800,10 @@ const Out = struct {
     fn tick(ctx: *anyopaque) anyerror!void {
         const o: *Out = @ptrCast(@alignCast(ctx));
         try http.checkConnection(o.fd);
-        if (!o.stream) return;
+        if (!o.stream) {
+            try http.tickJson(o.fd);
+            return;
+        }
         try o.head();
         try http.writeAll(o.fd, ": keep-alive\n\n");
     }
@@ -799,7 +814,9 @@ const Out = struct {
         try o.closeThink();
         const t = timingsOf(r);
         if (o.timings) {
-            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .created = http.created_at, .model = http.model_id, .choices = [0]u32{}, .timings = t }, .{});
+            const rid = try std.fmt.allocPrint(o.alloc, "chatcmpl-zinc-{x}", .{http.reply_id});
+            defer o.alloc.free(rid);
+            const rec = try std.json.Stringify.valueAlloc(o.alloc, .{ .id = rid, .object = "chat.completion.chunk", .created = http.created_at, .model = http.model_id, .choices = [0]u32{}, .timings = t }, .{});
             defer o.alloc.free(rec);
             try http.writeAll(o.fd, "data: ");
             try http.writeAll(o.fd, rec);
@@ -836,8 +853,10 @@ const Out = struct {
             .reasoning_content = if (r.reasoning.len > 0 and !o.raw) r.reasoning else null,
             .tool_calls = if (calls.items.len > 0) calls.items else null,
         };
+        const rid2 = try std.fmt.allocPrint(a, "chatcmpl-zinc-{x}", .{http.reply_id});
+        defer a.free(rid2);
         const doc = try std.json.Stringify.valueAlloc(a, .{
-            .id = "chatcmpl-zinc",
+            .id = rid2,
             .object = "chat.completion",
             .created = http.created_at,
             .model = http.model_id,

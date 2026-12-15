@@ -179,7 +179,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
 }
 
 pub fn evalsDir(io: std.Io, a: std.mem.Allocator) ![]const u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     return std.fmt.allocPrint(a, "{s}/{s}/evals", .{ home, config.dataDirName(io, home) });
 }
 
@@ -250,8 +250,10 @@ pub const Local = struct {
         defer log.close(io);
         try out.print("zn eval: starting zn serve on port {d} (log {s}/serve.log)\n", .{ port, dir });
         try out.flush();
-        var cenv = try @import("../sys/child.zig").environ(a); // it dies with us, even on a SIGKILL
-        var s: Local = .{ .child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = &cenv, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } }), .port = port };
+        // Windows: pc.c.environ is empty there, so no environ_map (the child
+        // inherits ours); ZINC_PARENT_PID is unused (dieWithParent is Linux).
+        var cenv: ?std.process.Environ.Map = if (builtin.os.tag == .windows) null else try @import("../sys/child.zig").environ(a); // it dies with us, even on a SIGKILL
+        var s: Local = .{ .child = try std.process.spawn(io, .{ .argv = argv.items, .environ_map = if (cenv) |*e| e else null, .stdin = .ignore, .stdout = .{ .file = log }, .stderr = .{ .file = log } }), .port = port };
         // the real model takes minutes to load
         var i: usize = 0;
         while (running.probe(a, port) == null) : (i += 1) {

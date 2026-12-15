@@ -74,6 +74,10 @@ pub const Suite = struct {
             fn on(_: *u8, _: u32) anyerror!void {}
         };
         var nop_ctx: u8 = 0; // a pointer context: the batching runner type-erases it
+        // cold: each repeat measures a true prefill, never an exact-retry reuse of
+        // the previous repeat's prompt (Session reuses an identical prompt whole)
+        s.session.forget();
+        s.session.reused_tokens = 0;
         const got = try s.session.generateStream(s.arena, ids, n, null, .{}, &nop_ctx, Nop.on);
         if (s.session.reused_tokens != 0) try s.problems.append(s.arena, "a repeat reused the previous prefill");
         if (got < n) try s.problems.append(s.arena, try std.fmt.allocPrint(s.arena, "a run stopped at {d} of {d} tokens", .{ got, n }));

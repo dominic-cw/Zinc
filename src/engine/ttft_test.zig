@@ -1,9 +1,21 @@
-//! ZINC_TTFT_PROF's breakdown on the tiny model, GPU-resident trunk (skipped without a GPU).
+//! ZINC_TTFT_PROF's breakdown on the tiny model: the CPU prefill path (backend-neutral,
+//! no GPU needed) and the GPU-resident trunk (skipped without one).
 const std = @import("std");
 const testing = std.testing;
 const mz = @import("model.zig");
 const tiny = @import("testdata.zig");
 const ttft = @import("ttft.zig");
+
+test "TTFT lookup phase measures the prefix lookup, not prefill" {
+    const was = ttft.enabled;
+    defer ttft.enabled = was;
+    ttft.enabled = true;
+    ttft.begin();
+    try std.Io.sleep(testing.io, .fromMilliseconds(20), .awake);
+    ttft.add(.lookup, ttft.lookupStart());
+    try std.Io.sleep(testing.io, .fromMilliseconds(20), .awake);
+    try testing.expect(ttft.acc[@backingInt(ttft.Phase.lookup)] < 40 * std.time.ns_per_ms);
+}
 
 test "TTFT phases on the tiny model: a short turn, then one that reuses it" {
     const gpa = testing.allocator;

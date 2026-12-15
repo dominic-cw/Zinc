@@ -140,7 +140,7 @@ pub const Resident = struct {
         var total = mergerSet(v).bytes();
         for (v.blocks) |*b| total += layerSet(b).bytes();
         if (g.freeVram() < total + vramBytes(v, vision.max_patches, true) + margin + spare) return null;
-        const buf = try B.alloc(total);
+        const buf = try B.allocFor(.vision, total);
         errdefer B.free(buf);
         const layers = try a.alloc(Dev, v.blocks.len);
         errdefer a.free(layers);
@@ -239,9 +239,9 @@ const Run = struct {
         r.cs = B.createStream() orelse return error.NoStream;
         for (&r.ev) |*e| e.* = B.createEvent() orelse return error.NoEvent;
         const sizes = [6]usize{ @max(n * H, n / 4 * c.out) * 4, n * @max(H, K8) * 2, 3 * n * H * 2, @min(n, chunk) * @max(3 * H * 4, c.inter * 2), n * 8, fixedBytes(c) };
-        for (sizes, 0..) |sz, i| r.bufs[i] = try B.alloc(sz);
+        for (sizes, 0..) |sz, i| r.bufs[i] = try B.allocFor(.vision, sz);
         const sb = slotBytes(v);
-        if (o.resident == null) r.bufs[6] = try B.alloc(2 * sb);
+        if (o.resident == null) r.bufs[6] = try B.allocFor(.vision, 2 * sb);
         const x, const h, const q, const scr, const tok, const fixed = r.bufs[0..6].*;
         const pos = fixed;
         const pbias = pos + al(c.pos_side * c.pos_side * H * 4);

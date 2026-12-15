@@ -22,6 +22,7 @@ const spec_sel = @import("spec_sel.zig");
 const think_budget = @import("think_budget.zig");
 const predict_trace = @import("predict_trace.zig");
 const repeat_guard = @import("../tok/repeat_guard.zig");
+const gen_limit = @import("gen_limit.zig");
 
 /// One conversation's worth of model state, plus the generation loop.
 /// An image in a prompt: its pad tokens start at `start`, h x w merged patches, the vision
@@ -143,6 +144,9 @@ pub const Session = struct {
     guard: ?*repeat_guard.Guard = null,
     guard_owned: ?repeat_guard.Guard = null,
     looping: bool = false,
+    /// Time caps on each generation (serve's --gen-timeout / --gen-idle), set by the caller;
+    /// off by default. A cut ends the reply as at max_tokens, `limit.cut` saying why.
+    limit: gen_limit.Limit = .{},
     /// The prompt continues a reply (think_budget): the end-of-prompt snapshot stays put.
     mid_reply: bool = false,
     /// Hashes of the images in the state, in order (st.spans): pad tokens are the same for
@@ -273,15 +277,15 @@ pub const Session = struct {
     /// Where `prompt` starts after reusing this state, its snapshot, the shared prefix
     /// cache or the disk cache (the rest is to prefill); the prompt's new images go into
     /// the state. kept: the state is the last one, or the snapshot's (not rebuilt).
-    pub fn reuse(self: *Session, prompt: []const u32) !struct { start: usize, kept: bool } {
+    pub fn reuse(self: *Session, prompt: []const u32) !struct { start: usize, kept: bool, hit: bool = false } {
         const images = self.images;
         var start: usize = 0;
         var kept = true;
         var src: prefix_cache.Source = .slot;
-        var own = if (extends(self.history.items, prompt) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
+        var own = if ((extends(self.history.items, prompt) or (prompt.len > 0 and std.mem.eql(u32, self.history.items, prompt))) and self.imagesMatch(self.history.items.len)) self.history.items.len else 0;
         // not one a switched conversation left (kv_room): this one starts in its own codec
         const shared = if (self.prefixes) |pc| (if (pc.match(prompt, images)) |e| (if (e.snap.codec == self.kv_base) e else null) else null) else null;
-        var snap_len = if (self.snap != null and extends(self.snap_tokens.items, prompt)) self.snap_tokens.items.len else 0;
+        var snap_len = if (self.snap != null and self.snap.?.intact() and (extends(self.snap_tokens.items, prompt) or (prompt.len > 0 and std.mem.eql(u32, self.snap_tokens.items, prompt)))) self.snap_tokens.items.len else 0;
         self.restored_tokens = 0;
         self.restore_ns = 0;
         self.reuse_src = null;
@@ -337,7 +341,10 @@ pub const Session = struct {
             try self.st.addImage(img.start, img.h, img.w, img.emb);
             try self.img_hashes.append(self.gpa, img.hash);
         }
-        return .{ .start = start, .kept = kept };
+        // an exact retry: the state already holds every token, so the first token
+        // comes from the head over its last hidden state (nothing new to feed).
+        // hit is set by the callers that prefill; the serial path reads it here.
+        return .{ .start = start, .kept = kept, .hit = start == prompt.len and prompt.len > 0 };
     }
 
     /// Prefill prompt[start..], leaving prefix-cache entries at its marks and every
@@ -621,6 +628,7 @@ pub const Session = struct {
         ctx: anytype,
         comptime on_token: fn (@TypeOf(ctx), u32) anyerror!void,
     ) !usize {
+        self.limit.begin(); // one clock for both of think_budget's legs
         if (self.think) |b| return think_budget.run(self, b, alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
         return self.streamPlain(alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
     }
@@ -678,7 +686,23 @@ pub const Session = struct {
             self.counts = null;
             fresh.deinit(self.gpa);
         };
-        return try self.streamGenerate(alloc, prompt, max_tokens, stop_id, params, ctx, on_token);
+        // the time caps, checked before each token (one instantiation: always wrapped)
+        const W = struct {
+            s: *Session,
+            inner: @TypeOf(ctx),
+            fn on(w: *@This(), id: u32) anyerror!void {
+                if (w.s.limit.over()) return error.StopSequence; // a clean end, marked below
+                try on_token(w.inner, id);
+                w.s.limit.token();
+            }
+        };
+        var w: W = .{ .s = self, .inner = ctx };
+        const n = try self.streamGenerate(alloc, prompt, max_tokens, stop_id, params, &w, W.on);
+        if (self.limit.cut != null) {
+            self.truncated = true;
+            self.limit.note(n);
+        }
+        return n;
     }
 
     fn streamGenerate(
@@ -705,8 +729,7 @@ pub const Session = struct {
             // traces nothing rather than interleaving records into its file.
             try predict_trace.beginGen(self.gpa, routers[0..L], c.top_k, c.hc_count, c.vocab_size, c.moe_inter, c.shared_inter, self.speculative != null);
         }
-        ttft.ensure();
-        const lookup_start = ttft.now();
+        const lookup_start = ttft.lookupStart();
         // prefill runs on the CPU state; the device step is for decode only (set below)
         const saved_dev = self.st.dev;
         self.st.dev = null;
@@ -737,7 +760,8 @@ pub const Session = struct {
         ttft.add(.lookup, lookup_start);
         ttft.note(prompt.len - start, start, 0, "");
         const prompt_start = self.usageNow();
-        var logits = (self.prefillMarked(prompt, start, part, sink) catch |e| {
+        // exact retry: nothing to feed, the head over the restored state samples
+        var logits: []const f32 = if (r.hit) self.model.headLogits(&self.st, self.output) else (self.prefillMarked(prompt, start, part, sink) catch |e| {
             if (e == error.ClientDisconnected or e == error.SocketWriteFailed) {
                 // every finished chunk left a consistent state: keep it, so the client's retry
                 // (agents retry long requests) resumes instead of starting over
@@ -753,6 +777,7 @@ pub const Session = struct {
             return e;
         }).?;
         if (self.generation_usage) |usage| usage.prompt_ns = self.generationNow() - prompt_start;
+        self.limit.touch(); // a long prefill is progress: the idle cap counts from its end
         if (std.c.getenv("ZINC_LOGITS_OUT")) |p| dumpLogits(p, logits);
         const snap_start = ttft.now();
         try self.endPrompt(prompt, start);
@@ -795,6 +820,12 @@ pub const Session = struct {
         while (produced < budget) {
             const sample_start = self.st.decodeNow();
             const index = if (next_id) |id| id else blk: {
+                // compact (restricted-output) row: penalties by token id, in place;
+                // head() refills o.logits next step, so no restore (as verifyIds)
+                if (self.output) |o| {
+                    if (self.counts) |c| sampler.applyPenaltyIds(@constCast(logits), o.ids, params, c);
+                    break :blk if (params.temperature <= 0) sampler.argmax(logits) else try sampler.samplePenalised(alloc, logits, params, self.prng.random());
+                }
                 // greedy with penalties: argmaxPenalised over the row (never the
                 // raw argmax, and never a device argmax that ignores penalties)
                 if (params.temperature <= 0 and params.hasPenalties()) break :blk sampler.argmaxPenalised(logits, params, self.counts);
@@ -876,7 +907,11 @@ pub const Session = struct {
     /// penalties nothing is written (sampleC is a pass-through).
     fn sampleFirst(self: *Session, alloc: std.mem.Allocator, logits: []f32, params: sampler.SampleParams, stop_id: ?u32) !u32 {
         const c = self.constraint orelse {
-            const index = try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
+            // compact row: penalise by id in place (head() refills it; no restore)
+            const index = if (self.output) |o| blk: {
+                if (self.counts) |cnt| sampler.applyPenaltyIds(logits, o.ids, params, cnt);
+                break :blk if (params.temperature <= 0) sampler.argmax(logits) else try sampler.samplePenalised(alloc, logits, params, self.prng.random());
+            } else try sampler.sampleC(alloc, logits, params, self.counts, self.prng.random());
             const id = if (self.output) |o| o.ids[index] else index;
             if (self.counts) |ct| try ct.add(self.gpa, id);
             return id;
@@ -885,7 +920,11 @@ pub const Session = struct {
         defer alloc.free(row);
         const ids = if (self.output) |o| o.ids else null;
         if (c.apply(row, ids) == 0) return stop_id orelse self.model.cfg.eos_token_id;
-        const index = try sampler.sampleC(alloc, row, params, self.counts, self.prng.random());
+        // compact row: penalise by id (row is a scratch copy, no restore needed)
+        const index = if (ids) |l| blk: {
+            if (self.counts) |cnt| sampler.applyPenaltyIds(row, l, params, cnt);
+            break :blk try sampler.samplePenalised(alloc, row, params, self.prng.random());
+        } else try sampler.sampleC(alloc, row, params, self.counts, self.prng.random());
         const id = if (ids) |l| l[index] else index;
         if (self.counts) |ct| try ct.add(self.gpa, id);
         c.advance(id);
@@ -1652,6 +1691,87 @@ test "Session: greedy output is the argmax chain, and an extended prompt reuses 
         s.max_context = 8;
         break :blk s.generate(gpa, &longer, 4, null, .{});
     });
+    s.max_context = 1 << 20;
+    // an exact retry of the last prompt (an agent resending after a timeout or a
+    // dropped connection) reuses the snapshot whole instead of re-prefilling it;
+    // the reply is the one a fresh session gives
+    const r = try s.generate(gpa, &next, 4, null, .{});
+    defer gpa.free(r);
+    try testing.expectEqual(@as(usize, next.len), s.reused_tokens);
+    try testing.expectEqualSlices(u32, e, r);
+}
+
+test "Session: an exact retry with a qch head does not apply the correction twice" {
+    // headLogits applies qch in place on st.x; the snapshot saved at endPrompt holds the
+    // raw x, so a retry that restores it and samples the head must give the fresh reply.
+    // Without the guard the restored x is corrected again and the reply can drift.
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const H = model.cfg.hidden_size;
+    const r = 4;
+    const ab = try gpa.alloc(f32, 2 * r * H);
+    defer gpa.free(ab);
+    for (ab, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.03 - 0.09;
+    model.qch = .{ .H = H, .r = r, .act = false, .a = ab[0 .. r * H], .b = ab[r * H ..] };
+    defer model.qch = null;
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 7, 99, 3, 141, 59, 26, 5, 35, 89, 79, 250, 17 };
+    var s = try tinySession(gpa, &model);
+    defer s.deinit();
+    const want = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(want);
+    // exact retry: the state is restored from the snapshot (it holds the raw x)
+    const got = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqual(@as(usize, prompt.len), s.reused_tokens);
+    try testing.expectEqualSlices(u32, want, got);
+    // and a third retry: each head call must still see the raw x
+    const got2 = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(got2);
+    try testing.expectEqualSlices(u32, want, got2);
+    // logits level: the head over the snapshot-restored x equals the fresh prefill's
+    var fresh = try model_zig.State.init(gpa, &model);
+    defer fresh.deinit();
+    const want_logits = (try model.prefill(&fresh, &prompt, true, null)).?;
+    const saved = try gpa.alloc(f32, want_logits.len);
+    defer gpa.free(saved);
+    @memcpy(saved, want_logits);
+    var st2 = try model_zig.State.init(gpa, &model);
+    defer st2.deinit();
+    // as in a real turn: the head runs (correcting st.x in place), then endPrompt saves
+    _ = try model.prefill(&st2, &prompt, true, null);
+    var snap = try Snapshot.init(gpa, &st2);
+    defer snap.deinit();
+    try snap.save(&st2);
+    try snap.restore(&st2);
+    try testing.expectEqualSlices(f32, saved, model.headLogits(&st2, null));
+    // restoring again must still give the same row (no compounding correction)
+    try snap.restore(&st2);
+    try testing.expectEqualSlices(f32, saved, model.headLogits(&st2, null));
+}
+
+test "Session: a released snapshot is not reused whole" {
+    // toNvfp4Now/forget release the snapshot's KV pages but keep snap_tokens;
+    // an exact retry must not trust that husk (its x no longer matches pos).
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    var s = try tinySession(gpa, &model);
+    defer s.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 7, 99, 3 };
+    const want = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(want);
+    try testing.expect(s.snap != null);
+    s.snap.?.release(); // as toNvfp4Now does, leaving snap_tokens behind
+    const got = try s.generate(gpa, &prompt, 6, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, want, got);
 }
 
 test "Session: forgetting a conversation frees its KV pages, the snapshot's too" {
@@ -1734,6 +1854,65 @@ test "restricted tiny model matches full logits and masked greedy generation" {
         _ = try model.step(&full, id, true);
     }
     try testing.expectEqualSlices(f32, full.logits, session.st.logits);
+}
+
+test "restricted output: penalties hit tokens by id (plain decode and sampleFirst)" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+
+    // restricted to every tiny-vocab id except EOS (7), ascending
+    var ids: [319]u32 = undefined;
+    var n: usize = 0;
+    for (0..320) |i| {
+        if (i == model.cfg.eos_token_id) continue;
+        ids[n] = @intCast(i);
+        n += 1;
+    }
+    var compact: [319]f32 = undefined;
+    const output: model_zig.RestrictedOutput = .{ .ids = ids[0..n], .logits = compact[0..n] };
+
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    const gen = struct {
+        fn run(g: std.mem.Allocator, m: *const model_zig.Model, out: model_zig.RestrictedOutput, params: sampler.SampleParams) ![]u32 {
+            var s = try Session.init(g, m, null);
+            defer s.deinit();
+            s.output = out;
+            return s.generate(g, &prompt, 24, null, params);
+        }
+    };
+    const off = try gen.run(gpa, &model, output, .{ .temperature = 0 });
+    defer gpa.free(off);
+    try testing.expectEqual(@as(usize, 24), off.len);
+    const on = try gen.run(gpa, &model, output, .{ .temperature = 0, .presence_penalty = 100 });
+    defer gpa.free(on);
+    try testing.expectEqual(@as(usize, 24), on.len);
+    // penalties by id: the first pick is context-free, later picks never repeat a seen token
+    try testing.expectEqual(off[0], on[0]);
+    for (on, 0..) |tok, i| for (on[0..i]) |prev| try testing.expect(tok != prev);
+    try testing.expect(!std.mem.eql(u32, off, on));
+
+    // sampleFirst (the speculative entry) with a pre-filled counts map:
+    // greedy presence 10 on {1,5,4} over ids {3,7,9} picks token 9, restored row
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    var cids = [_]u32{ 3, 7, 9 };
+    var clogits = [_]f32{ 1.0, 5.0, 4.0 };
+    s.output = .{ .ids = &cids, .logits = &clogits };
+    var counts: sampler.Counts = .{};
+    defer counts.deinit(gpa);
+    try counts.add(gpa, 7);
+    s.counts = &counts;
+    const picked = try s.sampleFirst(gpa, &clogits, .{ .temperature = 0, .presence_penalty = 10 }, null);
+    try testing.expectEqual(@as(u32, 9), picked);
+    try testing.expectEqual(@as(u32, 1), counts.map.get(9).?);
+    // counts now {7:1, 9:1}; presence 100 leaves only token 3 unpenalised
+    var clog2 = [_]f32{ 1.0, 5.0, 4.0 };
+    const picked_hot = try s.sampleFirst(gpa, &clog2, .{ .temperature = 1, .top_p = 1, .presence_penalty = 100 }, null);
+    try testing.expectEqual(@as(u32, 3), picked_hot);
 }
 
 const TestDrafter = struct {

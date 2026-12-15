@@ -1,6 +1,7 @@
 //! `zn pull [REPO|URL]` of a ZIR package (docs/23 stage 3). `zn pull --run` (the raw
 //! checkpoint) and `zn pull --mtp` stay as they were.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const zir = @import("../zir/zir.zig");
 const config = @import("../config.zig");
 const diag = @import("../engine/diag.zig");
@@ -10,6 +11,8 @@ const preflight = @import("../preflight.zig");
 /// (and the release key is in zir/sign.zig); until then `zn pull` with no repository and
 /// `zn setup` keep to the raw checkpoint. The staging name waits for the owner's rename
 /// decision: bybrooklyn/<name>-Qwen4-35B-A3B, published --private first (docs/23).
+/// (D3) lite (q4g32 PLE) is opt-in only until a real-model KL measurement clears it:
+/// automatic picks (zn pull / setup / doctor advice) always take default (q8g32 PLE).
 pub const official_repo = "Zinc-Inference-Runtime/Zinc-Qwen4-35B-A3B";
 
 /// A package variant offered for publication (docs/23, "Published variants"). `bytes`
@@ -34,6 +37,20 @@ pub const published_variants = [_]PublishedVariant{
     .{ .name = "lite", .path = "lite", .ple_codec = "q4g32", .vision = false, .mtp = true, .bytes = 30_836_023_716, .min_ram_gib = zir.pull.minRamGib(experts_bytes, ple_lite_bytes) },
 };
 
+test "published variants: lite is opt-in only, never the automatic pick (D3)" {
+    // the automatic choice (zir.pull.choose) skips lite at any RAM/disk; only an
+    // explicit --variant lite reaches it. Default is first and always the offer.
+    const vs = [_]zir.pull.Variant{
+        .{ .name = "default", .path = "default", .bytes = published_variants[0].bytes, .min_ram_gib = published_variants[0].min_ram_gib },
+        .{ .name = "lite", .path = "lite", .bytes = published_variants[1].bytes, .min_ram_gib = published_variants[1].min_ram_gib },
+    };
+    for ([_]f64{ 8, 16, 24, 64 }) |ram| {
+        for ([_]u64{ 1 << 30, 35 << 30, 1 << 40 }) |free| {
+            try std.testing.expectEqualStrings("default", zir.pull.choose(&vs, ram, free, 0).?.name);
+        }
+    }
+}
+
 test "published variants: default first, lite smaller and lighter" {
     try std.testing.expectEqualStrings("default", published_variants[0].name);
     try std.testing.expectEqualStrings("lite", published_variants[1].name);
@@ -48,7 +65,9 @@ const usage =
     \\               [--no-vision] [--no-mtp] [--jobs N] [--allow-unsigned]
     \\  a ZIR package from Hugging Face (owner/name), a URL or a mirror directory; resumable,
     \\  every shard checked against the signed manifest. Default --out ~/.zinc/models/zir.
-    \\  With several variants: --variant NAME (default|lite), else the best the RAM and disk allow.
+    \\  With several variants: --variant NAME (default|lite), else the best the RAM and disk allow
+    \\    (lite, the q4g32 PLE package, is opt-in only until a real-model KL measurement clears
+    \\    it: never picked automatically, so boxes under ~24 GiB get default with q8g32 PLE).
     \\  zn pull --run: the raw BF16 checkpoint instead; zn pull --mtp: the MTP head only.
     \\
 ;
@@ -63,7 +82,7 @@ pub fn wanted(args: []const []const u8) bool {
 }
 
 pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
+    const home = std.mem.span(libc.getenv("HOME") orelse "/tmp");
     var repo: []const u8 = official_repo;
     var rev: []const u8 = "main";
     var from: ?[]const u8 = null;
@@ -110,6 +129,15 @@ fn bad(out: *std.Io.Writer) !u8 {
 
 fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
     return @import("cli_io.zig").badFlag(out, "pull", flag, usage);
+}
+
+test "zir_pull: --help prints usage and returns 0" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.io, std.testing.allocator, arena.allocator(), &.{"--help"}, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn pull ") != null);
 }
 
 test "pull arguments: package or raw checkpoint" {

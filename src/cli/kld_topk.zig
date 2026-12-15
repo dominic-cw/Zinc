@@ -94,6 +94,21 @@ pub const Acc = struct {
     }
 };
 
+/// Per-row KL and top-1 for one candidate, with the window sums the block
+/// bootstrap resamples. Paired mode keeps both candidates' rows aligned.
+pub const Rows = struct {
+    kl: std.ArrayList(f64) = .empty,
+    top1: std.ArrayList(f64) = .empty, // 1 where the candidate's top token is the reference's
+    win_sum: std.ArrayList(f64) = .empty, // per window: summed KL
+    win_top1_sum: std.ArrayList(f64) = .empty,
+    win_n: std.ArrayList(usize) = .empty,
+    mass: f64 = 0, // summed reference probability inside the top k
+
+    pub fn deinit(r: *Rows, gpa: std.mem.Allocator) void {
+        inline for (.{ &r.kl, &r.top1, &r.win_sum, &r.win_top1_sum, &r.win_n }) |l| l.deinit(gpa);
+    }
+};
+
 pub fn header(ref: []const u8) ?Header {
     if (ref.len < @sizeOf(Header)) return null;
     const h = std.mem.bytesToValue(Header, ref[0..@sizeOf(Header)]);
@@ -104,6 +119,10 @@ pub fn header(ref: []const u8) ?Header {
 
 /// Compare the model with one window file; add to `acc`.
 pub fn compareWindow(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, batch: usize, acc: *Acc) !void {
+    return fillRows(gpa, model, st, ref, fp, batch, acc, null);
+}
+
+fn fillRows(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, batch: usize, acc: *Acc, rows: ?*Rows) !void {
     const V = model.cfg.vocab_size;
     const h = header(ref) orelse return error.BadRef;
     if (h.vocab != V or h.fingerprint != fp) return error.BadRef;
@@ -118,13 +137,18 @@ pub fn compareWindow(gpa: std.mem.Allocator, model: *const engine.Model, st: *en
     var w_top1: usize = 0;
     var w_ref: f64 = 0;
     var w_got: f64 = 0;
-    while (try ch.next(model, st)) |rows| {
+    while (try ch.next(model, st)) |rows_f| {
         try shutdown.check();
-        for (0..rows.len / V) |i| {
-            const t = ch.pos - rows.len / V + i;
+        for (0..rows_f.len / V) |i| {
+            const t = ch.pos - rows_f.len / V + i;
             const r = ref[base + t * recBytes(k) ..][0..recBytes(k)];
-            const p = position(r, k, rows[i * V ..][0..V], ids[t + 1]);
+            const p = position(r, k, rows_f[i * V ..][0..V], ids[t + 1]);
             try acc.kls.append(gpa, p.kl);
+            if (rows) |rw| {
+                try rw.kl.append(gpa, p.kl);
+                try rw.top1.append(gpa, if (p.top1) 1 else 0);
+                rw.mass += p.mass;
+            }
             w_kl += p.kl;
             w_top1 += @intFromBool(p.top1);
             w_ref += p.nll_ref;
@@ -133,6 +157,11 @@ pub fn compareWindow(gpa: std.mem.Allocator, model: *const engine.Model, st: *en
         }
     }
     const m: f64 = @floatFromInt(n - 1);
+    if (rows) |rw| {
+        try rw.win_sum.append(gpa, w_kl);
+        try rw.win_top1_sum.append(gpa, @floatFromInt(w_top1));
+        try rw.win_n.append(gpa, n - 1);
+    }
     acc.top1 += w_top1;
     acc.nll_ref += w_ref;
     acc.nll += w_got;
@@ -140,6 +169,13 @@ pub fn compareWindow(gpa: std.mem.Allocator, model: *const engine.Model, st: *en
     try acc.win_top1.append(gpa, @as(f64, @floatFromInt(w_top1)) / m);
     try acc.win_nll_ref.append(gpa, w_ref / m);
     try acc.win_nll.append(gpa, w_got / m);
+}
+
+/// Compare the model with one window file, keeping the per-row figures.
+pub fn compareWindowRows(gpa: std.mem.Allocator, model: *const engine.Model, st: *engine.State, ref: []const u8, fp: u64, batch: usize, rows: *Rows) !void {
+    var acc: Acc = .{};
+    defer acc.deinit(gpa);
+    try fillRows(gpa, model, st, ref, fp, batch, &acc, rows);
 }
 
 pub const Pos = struct { kl: f64, top1: bool, nll_ref: f64, nll: f64, mass: f64 };

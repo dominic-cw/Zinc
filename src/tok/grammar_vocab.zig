@@ -3,6 +3,7 @@
 //! under it is plain string (or raw tool) text in a state that accepts all such text.
 const std = @import("std");
 const bpe = @import("bpe.zig");
+const ctl = @import("ctl.zig");
 const grammar = @import("grammar.zig");
 const Grammar = @import("grammar_schema.zig").Grammar;
 
@@ -43,10 +44,14 @@ pub const Vocab = struct {
             offs[i] = @intCast(buf.items.len);
             if (i >= n) continue;
             const id: u32 = @intCast(i);
+            // a call tag's control token carries ctl.mark (grammar_schema.fixed has it too)
+            if (tok.isCtl(id)) try buf.appendSlice(gpa, ctl.mark);
             try tok.appendDecodedToken(gpa, &buf, id);
             const raw = tok.tokenBytes(id);
             if (buf.items.len == offs[i]) continue;
             if (tok.special_to_id.contains(raw) and !isTextSpecial(raw)) continue;
+            // a raw 0xFF byte no grammar text accepts could only start a forged mark
+            if (!tok.isCtl(id) and std.mem.indexOfScalar(u8, buf.items[offs[i]..], 0xff) != null) continue;
             try ids.append(gpa, id);
         }
         offs[rows] = @intCast(buf.items.len);

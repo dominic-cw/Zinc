@@ -1,6 +1,7 @@
 //! API-spec conformance of the OpenAI, Responses and Anthropic replies.
 const std = @import("std");
 const http = @import("http.zig");
+const ctl = @import("../tok/ctl.zig");
 const responses = @import("responses.zig");
 const pull_mtp = @import("../cli/pull_mtp.zig");
 const seccomp = @import("../tools/seccomp.zig");
@@ -10,6 +11,8 @@ const conv_turn = @import("conv_turn.zig");
 const settings_api = @import("settings_api.zig");
 const stream_decoder = @import("../tok/stream_decoder.zig");
 const testing = std.testing;
+const bpe = @import("../tok/bpe.zig");
+const engine = @import("../engine/model.zig");
 
 fn has(s: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, s, needle) != null;
@@ -17,11 +20,11 @@ fn has(s: []const u8, needle: []const u8) bool {
 
 test "OpenAI chat: created on the reply and every chunk, the role first, no bogus call from a cut one" {
     const a = testing.allocator;
-    const full = try http.formatOpenAiResponse(a, "hi<|im_end|>");
+    const full = try http.formatOpenAiResponse(a, ctl.marked("hi<|im_end|>"));
     defer a.free(full);
     try testing.expect(has(full, "\"created\":"));
 
-    const sse = try http.formatOpenAiSse(a, "hi<|im_end|>");
+    const sse = try http.formatOpenAiSse(a, ctl.marked("hi<|im_end|>"));
     defer a.free(sse);
     try testing.expect(std.mem.startsWith(u8, sse, "data: {"));
     const first = sse[6..std.mem.indexOf(u8, sse, "\n\n").?];
@@ -34,7 +37,7 @@ test "OpenAI chat: created on the reply and every chunk, the role first, no bogu
     }
 
     // the model's output ends inside a <tool_call>: finish_reason length, no call
-    const cut = "ok<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/ma";
+    const cut = ctl.marked("ok<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/ma");
     const r = try http.formatOpenAiResponse(a, cut);
     defer a.free(r);
     try testing.expect(has(r, "\"finish_reason\":\"length\"") and !has(r, "tool_calls"));
@@ -48,7 +51,7 @@ test "OpenAI chat: created on the reply and every chunk, the role first, no bogu
 
 test "a tool call in JSON form reaches its tool" {
     const a = testing.allocator;
-    const r = try http.formatOpenAiResponse(a, "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.zig\"}}\n</tool_call>");
+    const r = try http.formatOpenAiResponse(a, ctl.marked("<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.zig\"}}\n</tool_call>"));
     defer a.free(r);
     try testing.expect(has(r, "\"name\":\"read_file\"") and has(r, "\"finish_reason\":\"tool_calls\""));
     try testing.expect(has(r, "{\\\"path\\\":\\\"a.zig\\\"}") and !has(r, "unknown_tool"));
@@ -56,7 +59,7 @@ test "a tool call in JSON form reaches its tool" {
 
 test "Anthropic buffered SSE carries usage in message_start and message_delta" {
     const a = testing.allocator;
-    const s = try http.formatAnthropicSse(a, "hi<|im_end|>");
+    const s = try http.formatAnthropicSse(a, ctl.marked("hi<|im_end|>"));
     defer a.free(s);
     try testing.expect(has(s, "\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}"));
     try testing.expect(has(s, "},\"usage\":{\"input_tokens\":"));
@@ -65,16 +68,98 @@ test "Anthropic buffered SSE carries usage in message_start and message_delta" {
 test "chat completions: n above 1 and max_tokens of 0 or less are 400" {
     const a = testing.allocator;
     const head = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    inline for ([_][]const u8{ "{\"n\":2,\"messages\":[]}", "{\"max_tokens\":0,\"messages\":[]}", "{\"max_completion_tokens\":-5,\"messages\":[]}" }) |body| {
+    const msg = ",\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]";
+    inline for ([_][]const u8{ "{\"n\":2" ++ msg ++ "}", "{\"n\":2.5" ++ msg ++ "}", "{\"max_tokens\":0" ++ msg ++ "}", "{\"max_completion_tokens\":-5" ++ msg ++ "}", "{\"temperature\":\"hot\"" ++ msg ++ "}" }) |body| {
         const r = try http.handleRequest(a, .{}, head ++ body);
         defer a.free(r.body);
         try testing.expectEqualStrings("400 Bad Request", r.status);
         try testing.expect(has(r.body, "\"type\":\"invalid_request_error\""));
     }
     // n of 1 and llama.cpp's -1 (no limit) pass the check (then: no model)
-    const ok = try http.handleRequest(a, .{}, head ++ "{\"n\":1,\"max_tokens\":-1,\"messages\":[]}");
+    const ok = try http.handleRequest(a, .{}, head ++ "{\"n\":1,\"max_tokens\":-1" ++ msg ++ "}");
     defer a.free(ok.body);
     try testing.expectEqualStrings("503 Service Unavailable", ok.status);
+}
+
+test "request checks: previous_response_id, parameters on every API, and a required conversation" {
+    const a = testing.allocator;
+    var tok = try bpe.Tokenizer.loadHuggingFaceJson(a,
+        \\{"added_tokens":[{"id":4,"content":"<|im_end|>","special":true}], "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"hi":3},"merges":[]}}
+    );
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(a);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(a, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var session = try engine.Session.init(a, &model, null);
+    defer session.deinit();
+    const cfg: http.ServerConfig = .{ .model_path = "fixture", .loaded_model = &session, .tokenizer = &tok, .max_tokens = 3, .default_sample = .{ .temperature = 0, .given = 1 } };
+    // B4: previous_response_id with a string is a 400 naming the reason; null is fine.
+    {
+        const head = "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const r = try http.handleRequest(a, cfg, head ++ "{\"previous_response_id\":\"resp_x\",\"input\":\"abc\"}");
+        defer a.free(r.body);
+        try testing.expectEqualStrings("400 Bad Request", r.status);
+        try testing.expect(has(r.body, "previous_response_id is not supported: Zinc keeps no response state; send the whole conversation in input"));
+        const ok = try http.handleRequest(a, cfg, head ++ "{\"previous_response_id\":null,\"input\":\"abc\"}");
+        defer a.free(ok.body);
+        try testing.expectEqualStrings("200 OK", ok.status);
+    }
+    // B6: invalid length/sampling fields are 400 on every API.
+    const bad = [_][2][]const u8{
+        .{ "/v1/responses", "{\"max_output_tokens\":0,\"input\":\"abc\"}" },
+        .{ "/v1/messages", "{\"max_tokens\":0,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}" },
+        .{ "/v1/chat/completions", "{\"n\":2.5,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}" },
+        .{ "/v1/chat/completions", "{\"temperature\":\"hot\",\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}" },
+        .{ "/v1/messages", "{\"top_p\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}" },
+        .{ "/v1/responses", "{\"temperature\":\"hot\",\"input\":\"abc\"}" },
+    };
+    for (bad) |c| {
+        const req = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: localhost\r\n\r\n{s}", .{ c[0], c[1] });
+        defer a.free(req);
+        const r = try http.handleRequest(a, cfg, req);
+        defer a.free(r.body);
+        try testing.expectEqualStrings("400 Bad Request", r.status);
+        try testing.expect(has(r.body, "\"type\":\"invalid_request_error\""));
+        // a bad field is not a context overflow (clients compact or give up on that code)
+        try testing.expect(!has(r.body, "context_length_exceeded"));
+        if (has(c[1], "\"temperature\":\"hot\"")) try testing.expect(has(r.body, "temperature must be a number"));
+        if (has(c[1], "\"top_p\":\"x\"")) try testing.expect(has(r.body, "top_p must be a number"));
+    }
+    // B7: no conversation is a 400 on chat completions and messages.
+    const no_conv = [_][2][]const u8{
+        .{ "/v1/chat/completions", "{}" },
+        .{ "/v1/chat/completions", "{\"messages\":[]}" },
+        .{ "/v1/chat/completions", "{\"messages\":\"x\"}" },
+        .{ "/v1/messages", "{}" },
+        .{ "/v1/messages", "{\"messages\":[]}" },
+        .{ "/v1/messages", "{\"messages\":\"x\"}" },
+        .{ "/v1/responses", "{}" },
+        .{ "/v1/responses", "{\"input\":[]}" },
+    };
+    for (no_conv) |c| {
+        const req = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: localhost\r\n\r\n{s}", .{ c[0], c[1] });
+        defer a.free(req);
+        const r = try http.handleRequest(a, cfg, req);
+        defer a.free(r.body);
+        try testing.expectEqualStrings("400 Bad Request", r.status);
+    }
+    // and a one-message body still answers
+    const one = try http.handleRequest(a, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}");
+    defer a.free(one.body);
+    try testing.expectEqualStrings("200 OK", one.status);
+    // max_tokens -1 (no limit) and n_predict 0 still answer
+    const neg = try http.handleRequest(a, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"max_tokens\":-1,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}");
+    defer a.free(neg.body);
+    try testing.expectEqualStrings("200 OK", neg.status);
+    const np0 = try http.handleRequest(a, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"n_predict\":0,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}");
+    defer a.free(np0.body);
+    try testing.expectEqualStrings("200 OK", np0.status);
+    // n: null is OpenAI's default (1), as temperature/top_p/max_tokens null are
+    const nnull = try http.handleRequest(a, cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"n\":null,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}");
+    defer a.free(nnull.body);
+    try testing.expectEqualStrings("200 OK", nnull.status);
 }
 
 test "a failure after the SSE headers is an SSE error, not a second status line" {
@@ -188,7 +273,7 @@ test "Responses stream: documented events in order, incomplete when cut by lengt
     var dec = stream_decoder.StreamDecoder.initWithThinking(a, true);
     defer dec.deinit();
     try em.begin();
-    try dec.feed("plan</think>said<tool_call>\n<function=f>\n</function>\n</tool_call>", &em, Em.onEvent);
+    try dec.feed(ctl.marked("plan</think>said<tool_call>\n<function=f>\n</function>\n</tool_call>"), &em, Em.onEvent);
     try dec.flush(&em, Em.onEvent);
     a.free(try em.finish(.{}));
     const n = try names(a, buf.items);

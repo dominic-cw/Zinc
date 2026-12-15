@@ -187,7 +187,7 @@ pub fn tensorBytes(dtype: Dtype, shape: []const u64, codec: Codec) ?u64 {
         .q8g128, .q4g32, .q8g32 => {
             if (dtype != .bf16 and dtype != .f16 and dtype != .f32) return null;
             const cols = shape[shape.len - 1];
-            if (shape.len < 2 or cols > 1 << 32) return null;
+            if (shape.len != 2 or cols > 1 << 32) return null;
             return std.math.mul(u64, n / cols, codec.row().?.rowBytes(@intCast(cols))) catch null;
         },
     }

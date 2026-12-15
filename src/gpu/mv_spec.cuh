@@ -89,12 +89,112 @@ template <unsigned T, unsigned N, unsigned L, unsigned RW, class O, class F> __d
 template <unsigned T, unsigned RW> __device__ __forceinline__ unsigned specRow0() { return specRow<T>() * RW; }
 __device__ __forceinline__ unsigned clampRow(unsigned r, unsigned rows) { return r < rows ? r : rows - 1; }
 
+// streaming 16-byte load for single-token decode weights (avoids polluting L1/L2)
+#if defined(__clang__) || defined(ZINC_HIP)
+__device__ __forceinline__ int4 ldcs4(const int4 *p) { return *p; }
+__device__ __forceinline__ uint4 ldcsu4(const uint4 *p) { return *p; }
+__device__ __forceinline__ uint2 ldcs2(const uint2 *p) { return *p; }
+__device__ __forceinline__ unsigned ldcsu1(const unsigned *p) { return *p; }
+#else
+__device__ __forceinline__ int4 ldcs4(const int4 *p) { return __ldcs(p); }
+__device__ __forceinline__ uint4 ldcsu4(const uint4 *p) { return __ldcs(p); }
+__device__ __forceinline__ uint2 ldcs2(const uint2 *p) { return __ldcs(p); }
+__device__ __forceinline__ unsigned ldcsu1(const unsigned *p) { return __ldcs(p); }
+#endif
+
 // int8 weights (scale per 64) x int8 activations (dp4a)
-template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline__ void mvsQ8Q8(const unsigned char *w, const signed char *xq, const float *xs, O y, unsigned rows, unsigned n) {
+template <unsigned C, unsigned T, unsigned RW, class O, bool ONE = false> __device__ __forceinline__ void mvsQ8Q8(const unsigned char *w, const signed char *xq, const float *xs, O y, unsigned rows, unsigned n) {
     constexpr unsigned N = C / 16 / T;
     constexpr size_t RB = (C + C / 32 + 15) & ~15u;
     unsigned t = threadIdx.x % T, row0 = specRow0<T, RW>();
     if (T > 32 && row0 >= rows) return; // (T <= 32: rows clamped, no lane leaves a shuffle)
+    if constexpr (ONE) {
+        const int4 *xi = (const int4 *)xq;
+        float acc[RW];
+#pragma unroll
+        for (unsigned q = 0; q < RW; q++) acc[q] = 0.f;
+        if constexpr (T == 32 && C == 2048) {
+            float xsl = xs[t];
+            float ws[RW];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                ws[q] = __half2float(((const __half *)(r + C))[t]);
+            }
+#pragma unroll
+            for (unsigned k = 0; k < N; k++) {
+                unsigned j = t + k * T, si = (t >> 2) + 8 * k;
+                int4 a = xi[j];
+                float sx = __shfl_sync(0xffffffffu, xsl, si);
+#pragma unroll
+                for (unsigned q = 0; q < RW; q++) {
+                    const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                    int4 v = ldcs4(((const int4 *)r) + j);
+                    float s = __shfl_sync(0xffffffffu, ws[q], si);
+                    int d = __dp4a(v.x, a.x, 0);
+                    d = __dp4a(v.y, a.y, d);
+                    d = __dp4a(v.z, a.z, d);
+                    d = __dp4a(v.w, a.w, d);
+                    acc[q] += s * sx * (float)d;
+                }
+            }
+        } else if constexpr (T == 32 && C == 4096) {
+            float2 xsp = ((const float2 *)xs)[t];
+            float ws0[RW], ws1[RW];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                unsigned pr = ((const unsigned *)(r + C))[t];
+                ws0[q] = __half2float(__ushort_as_half((unsigned short)pr));
+                ws1[q] = __half2float(__ushort_as_half((unsigned short)(pr >> 16)));
+            }
+            bool odd = (t >> 2) & 1;
+#pragma unroll
+            for (unsigned k = 0; k < N; k++) {
+                unsigned j = t + k * T, ls = (t >> 3) + 4 * k;
+                int4 a = xi[j];
+                float x0 = __shfl_sync(0xffffffffu, xsp.x, ls), x1 = __shfl_sync(0xffffffffu, xsp.y, ls);
+                float sx = odd ? x1 : x0;
+#pragma unroll
+                for (unsigned q = 0; q < RW; q++) {
+                    const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                    int4 v = ldcs4(((const int4 *)r) + j);
+                    float s0 = __shfl_sync(0xffffffffu, ws0[q], ls), s1 = __shfl_sync(0xffffffffu, ws1[q], ls);
+                    float s = odd ? s1 : s0;
+                    int d = __dp4a(v.x, a.x, 0);
+                    d = __dp4a(v.y, a.y, d);
+                    d = __dp4a(v.z, a.z, d);
+                    d = __dp4a(v.w, a.w, d);
+                    acc[q] += s * sx * (float)d;
+                }
+            }
+        } else {
+            const float *si = xs;
+#pragma unroll
+            for (unsigned k = 0; k < N; k++) {
+                unsigned j = t + k * T;
+                int4 a = xi[j];
+                float sx = si[j / 4];
+#pragma unroll
+                for (unsigned q = 0; q < RW; q++) {
+                    const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                    int4 v = ldcs4(((const int4 *)r) + j);
+                    float s = __half2float(((const __half *)(r + C))[j / 4]);
+                    int d = __dp4a(v.x, a.x, 0);
+                    d = __dp4a(v.y, a.y, d);
+                    d = __dp4a(v.z, a.z, d);
+                    d = __dp4a(v.w, a.w, d);
+                    acc[q] += s * sx * (float)d;
+                }
+            }
+        }
+        rowSums<T, RW>(acc, RW, 0);
+        if (t == 0)
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++)
+                if (row0 + q < rows) *y.at(0, row0 + q) = acc[q];
+        return;
+    }
     int4 v[RW][N];
     float s[RW][N];
 #pragma unroll
@@ -102,7 +202,143 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
         const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
         const __half *sc = (const __half *)(r + C);
 #pragma unroll
-        for (unsigned k = 0; k < N; k++) v[q][k] = ((const int4 *)r)[t + k * T];
+        for (unsigned k = 0; k < N; k++) v[q][k] = ldcs4(((const int4 *)r) + t + k * T);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) s[q][k] = __half2float(sc[(t + k * T) / 4]);
+    }
+    rowsOut<T, N, 1, RW, O>(y, rows, row0, n, [&](unsigned i, float(&acc)[RW]) {
+        const int4 *xi = (const int4 *)(xq + (size_t)i * C);
+        const float *si = xs + (size_t)i * (C / 64);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) {
+            unsigned j = t + k * T;
+            int4 a = xi[j];
+            float sx = si[j / 4];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                int d = __dp4a(v[q][k].x, a.x, 0);
+                d = __dp4a(v[q][k].y, a.y, d);
+                d = __dp4a(v[q][k].z, a.z, d);
+                d = __dp4a(v[q][k].w, a.w, d);
+                acc[q] += s[q][k] * sx * (float)d;
+            }
+        }
+    });
+}
+
+// 16 biased-4-bit codes (u = c + 8, c in -7..+7, packed 8 per u32: low nibbles = c0..c3,
+// high nibbles = c4..c7) from 8 bytes into four signed int8x4 words for __dp4a.
+// SWAR sign-extend ((u & 0x0f0f0f0f) + 0x78787878) ^ 0x80808080 has zero inter-byte carry.
+__device__ __forceinline__ int4 q4Unpack16(const uint2 *p) {
+    uint2 v = ldcs2(p);
+    unsigned x0 = ((v.x & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
+    unsigned x1 = (((v.x >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
+    unsigned x2 = ((v.y & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
+    unsigned x3 = (((v.y >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u;
+    return make_int4((int)x0, (int)x1, (int)x2, (int)x3);
+}
+
+// int4 weights (q4g layout: C/2 packed bytes, then f16 scale per 64, padded to 16) x int8 act
+template <unsigned C, unsigned T, unsigned RW, class O, bool ONE = false> __device__ __forceinline__ void mvsQ4Q8(const unsigned char *w, const signed char *xq, const float *xs, O y, unsigned rows, unsigned n) {
+    constexpr unsigned N = C / 16 / T;
+    constexpr size_t RB = (C / 2 + C / 32 + 15) & ~15u;
+    unsigned t = threadIdx.x % T, row0 = specRow0<T, RW>();
+    if (T > 32 && row0 >= rows) return;
+    if constexpr (ONE) {
+        const int4 *xi = (const int4 *)xq;
+        float acc[RW];
+#pragma unroll
+        for (unsigned q = 0; q < RW; q++) acc[q] = 0.f;
+        if constexpr (T == 32 && C == 2048) {
+            float xsl = xs[t];
+            float ws[RW];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                ws[q] = __half2float(((const __half *)(r + C / 2))[t]);
+            }
+#pragma unroll
+            for (unsigned k = 0; k < N; k++) {
+                unsigned j = t + k * T, si = (t >> 2) + 8 * k;
+                int4 a = xi[j];
+                float sx = __shfl_sync(0xffffffffu, xsl, si);
+#pragma unroll
+                for (unsigned q = 0; q < RW; q++) {
+                    const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                    int4 v = q4Unpack16((const uint2 *)(r + 8 * j));
+                    float s = __shfl_sync(0xffffffffu, ws[q], si);
+                    int d = __dp4a(v.x, a.x, 0);
+                    d = __dp4a(v.y, a.y, d);
+                    d = __dp4a(v.z, a.z, d);
+                    d = __dp4a(v.w, a.w, d);
+                    acc[q] += s * sx * (float)d;
+                }
+            }
+        } else if constexpr (T == 32 && C == 4096) {
+            float2 xsp = ((const float2 *)xs)[t];
+            float ws0[RW], ws1[RW];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                unsigned pr = ((const unsigned *)(r + C / 2))[t];
+                ws0[q] = __half2float(__ushort_as_half((unsigned short)pr));
+                ws1[q] = __half2float(__ushort_as_half((unsigned short)(pr >> 16)));
+            }
+            bool odd = (t >> 2) & 1;
+#pragma unroll
+            for (unsigned k = 0; k < N; k++) {
+                unsigned j = t + k * T, ls = (t >> 3) + 4 * k;
+                int4 a = xi[j];
+                float x0 = __shfl_sync(0xffffffffu, xsp.x, ls), x1 = __shfl_sync(0xffffffffu, xsp.y, ls);
+                float sx = odd ? x1 : x0;
+#pragma unroll
+                for (unsigned q = 0; q < RW; q++) {
+                    const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                    int4 v = q4Unpack16((const uint2 *)(r + 8 * j));
+                    float s0 = __shfl_sync(0xffffffffu, ws0[q], ls), s1 = __shfl_sync(0xffffffffu, ws1[q], ls);
+                    float s = odd ? s1 : s0;
+                    int d = __dp4a(v.x, a.x, 0);
+                    d = __dp4a(v.y, a.y, d);
+                    d = __dp4a(v.z, a.z, d);
+                    d = __dp4a(v.w, a.w, d);
+                    acc[q] += s * sx * (float)d;
+                }
+            }
+        } else {
+            const float *si = xs;
+#pragma unroll
+            for (unsigned k = 0; k < N; k++) {
+                unsigned j = t + k * T;
+                int4 a = xi[j];
+                float sx = si[j / 4];
+#pragma unroll
+                for (unsigned q = 0; q < RW; q++) {
+                    const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                    int4 v = q4Unpack16((const uint2 *)(r + 8 * j));
+                    float s = __half2float(((const __half *)(r + C / 2))[j / 4]);
+                    int d = __dp4a(v.x, a.x, 0);
+                    d = __dp4a(v.y, a.y, d);
+                    d = __dp4a(v.z, a.z, d);
+                    d = __dp4a(v.w, a.w, d);
+                    acc[q] += s * sx * (float)d;
+                }
+            }
+        }
+        rowSums<T, RW>(acc, RW, 0);
+        if (t == 0)
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++)
+                if (row0 + q < rows) *y.at(0, row0 + q) = acc[q];
+        return;
+    }
+    int4 v[RW][N];
+    float s[RW][N];
+#pragma unroll
+    for (unsigned q = 0; q < RW; q++) {
+        const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+        const __half *sc = (const __half *)(r + C / 2);
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) v[q][k] = q4Unpack16((const uint2 *)(r + 8 * (t + k * T)));
 #pragma unroll
         for (unsigned k = 0; k < N; k++) s[q][k] = __half2float(sc[(t + k * T) / 4]);
     }
@@ -129,7 +365,7 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
 // The 16 six-bit codes of a q6g chunk (code i at bit 6i of its 12 bytes, little-endian) as four
 // int8 words, each holding 4 sign-extended codes in byte order (the int4 mvsQ8Q8 loads)
 __device__ __forceinline__ int4 q6Unpack16(const unsigned *p) {
-    const unsigned w[3] = {p[0], p[1], p[2]};
+    const unsigned w[3] = {ldcsu1(p), ldcsu1(p + 1), ldcsu1(p + 2)};
     unsigned o[4] = {0, 0, 0, 0};
 #pragma unroll
     for (unsigned i = 0; i < 16; i++) {
@@ -143,11 +379,40 @@ __device__ __forceinline__ int4 q6Unpack16(const unsigned *p) {
 
 // int6 weights (q6g layout: a row is C * 3/4 packed bytes, then a f16 scale per 64, padded to
 // 16) x int8 activations (dp4a): mvsQ8Q8's loads, sums and scale math, 16 codes a 12-byte load
-template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline__ void mvsQ6Q8(const unsigned char *w, const signed char *xq, const float *xs, O y, unsigned rows, unsigned n) {
+template <unsigned C, unsigned T, unsigned RW, class O, bool ONE = false> __device__ __forceinline__ void mvsQ6Q8(const unsigned char *w, const signed char *xq, const float *xs, O y, unsigned rows, unsigned n) {
     constexpr unsigned N = C / 16 / T;
     constexpr size_t RB = (C / 4 * 3 + C / 32 + 15) & ~15u;
     unsigned t = threadIdx.x % T, row0 = specRow0<T, RW>();
     if (T > 32 && row0 >= rows) return; // (T <= 32: rows clamped, no lane leaves a shuffle)
+    if constexpr (ONE) {
+        const int4 *xi = (const int4 *)xq;
+        float acc[RW];
+#pragma unroll
+        for (unsigned q = 0; q < RW; q++) acc[q] = 0.f;
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) {
+            unsigned j = t + k * T;
+            int4 a = xi[j];
+            float sx = xs[j / 4];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
+                int4 v = q6Unpack16((const unsigned *)(r + 12 * j));
+                float s = __half2float(((const __half *)(r + C / 4 * 3))[j / 4]);
+                int d = __dp4a(v.x, a.x, 0);
+                d = __dp4a(v.y, a.y, d);
+                d = __dp4a(v.z, a.z, d);
+                d = __dp4a(v.w, a.w, d);
+                acc[q] += s * sx * (float)d;
+            }
+        }
+        rowSums<T, RW>(acc, RW, 0);
+        if (t == 0)
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++)
+                if (row0 + q < rows) *y.at(0, row0 + q) = acc[q];
+        return;
+    }
     int4 v[RW][N];
     float s[RW][N];
 #pragma unroll
@@ -195,7 +460,7 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
         const unsigned char *r = w + clampRow(row0 + q, rows) * RB;
         const __half *sc = (const __half *)(r + C);
 #pragma unroll
-        for (unsigned k = 0; k < N; k++) v[q][k] = ((const int4 *)r)[t + k * T];
+        for (unsigned k = 0; k < N; k++) v[q][k] = ldcs4(((const int4 *)r) + t + k * T);
 #pragma unroll
         for (unsigned k = 0; k < N; k++) {
             s[q][k] = __half2float(sc[((t + k * T) << 4) >> 5]);
@@ -226,10 +491,34 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
 }
 
 // bf16 weights, float activations
-template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline__ void mvsBf16(const void *w, const float *x, O y, unsigned rows, unsigned n) {
+template <unsigned C, unsigned T, unsigned RW, class O, bool ONE = false> __device__ __forceinline__ void mvsBf16(const void *w, const float *x, O y, unsigned rows, unsigned n) {
     constexpr unsigned N = C / 8 / T;
     unsigned t = threadIdx.x % T, row0 = specRow0<T, RW>();
     if (T > 32 && row0 >= rows) return;
+    if constexpr (ONE) {
+        const float4 *xi = (const float4 *)x;
+        float acc[RW];
+#pragma unroll
+        for (unsigned q = 0; q < RW; q++) acc[q] = 0.f;
+#pragma unroll
+        for (unsigned k = 0; k < N; k++) {
+            unsigned j = t + k * T;
+            float4 a = xi[2 * j], b = xi[2 * j + 1];
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++) {
+                const uint4 *r = (const uint4 *)((const unsigned short *)w + (size_t)clampRow(row0 + q, rows) * C);
+                uint4 v = ldcsu4(r + j);
+                acc[q] += half2dot<BF16>(v.x, a.x, a.y) + half2dot<BF16>(v.y, a.z, a.w) +
+                          half2dot<BF16>(v.z, b.x, b.y) + half2dot<BF16>(v.w, b.z, b.w);
+            }
+        }
+        rowSums<T, RW>(acc, RW, 0);
+        if (t == 0)
+#pragma unroll
+            for (unsigned q = 0; q < RW; q++)
+                if (row0 + q < rows) *y.at(0, row0 + q) = acc[q];
+        return;
+    }
     uint4 v[RW][N];
 #pragma unroll
     for (unsigned q = 0; q < RW; q++) {
@@ -258,11 +547,11 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
 #define MVS_Q(C, T)                                                                                                       \
     extern "C" __global__ void __launch_bounds__(256) mvs_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
                                                                          const float *xs, float *y, unsigned rows) {      \
-        mvsQ8Q8<C, T, 1>(w, xq, xs, One{y, rows}, rows, 1);                                                                          \
+        mvsQ8Q8<C, T, 1, One, true>(w, xq, xs, One{y, rows}, rows, 1);                                                    \
     }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mvs_q8g_##C##_##T(const unsigned char *w, const float *x, float *y, \
                                                                         unsigned rows) {                                  \
-        mvsQ8G<C, T, 1>(w, x, One{y, rows}, rows, 1);                                                                                \
+        mvsQ8G<C, T, 1>(w, x, One{y, rows}, rows, 1);                                                                     \
     }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mms_q8q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
                                                                          const float *xs, MMS_OUT) {                      \
@@ -274,7 +563,7 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
 #define MVS_B(C, T)                                                                                                       \
     extern "C" __global__ void __launch_bounds__(256) mvs_bf16_##C##_##T(const void *w, const float *x, float *y,         \
                                                                          unsigned rows) {                                 \
-        mvsBf16<C, T, 1>(w, x, One{y, rows}, rows, 1);                                                                               \
+        mvsBf16<C, T, 1, One, true>(w, x, One{y, rows}, rows, 1);                                                         \
     }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mms_bf16_##C##_##T(const void *w, const float *x, MMS_OUT) {        \
         mvsBf16<C, T, skinnyRW<C / 8 / T, T, 2>()>(w, x, MMS_GROUP, rows, n);                                             \
@@ -288,28 +577,43 @@ template <unsigned C, unsigned T, unsigned RW, class O> __device__ __forceinline
     extern "C" __global__ void __launch_bounds__(256) mvs_q8q8_##C##_##T##_r##RW(const unsigned char *w,                  \
                                                                                 const signed char *xq, const float *xs,   \
                                                                                 float *y, unsigned rows) {                \
-        mvsQ8Q8<C, T, RW>(w, xq, xs, One{y, rows}, rows, 1);                                                               \
+        mvsQ8Q8<C, T, RW, One, true>(w, xq, xs, One{y, rows}, rows, 1);                                                   \
     }
 #define MVS_RW_G(C, T, RW)                                                                                                \
     extern "C" __global__ void __launch_bounds__(256) mvs_q8g_##C##_##T##_r##RW(const unsigned char *w, const float *x,    \
                                                                                float *y, unsigned rows) {                 \
-        mvsQ8G<C, T, RW>(w, x, One{y, rows}, rows, 1);                                                                     \
+        mvsQ8G<C, T, RW>(w, x, One{y, rows}, rows, 1);                                                                    \
     }
 #define MVS_RW_B(C, T, RW)                                                                                                \
     extern "C" __global__ void __launch_bounds__(256) mvs_bf16_##C##_##T##_r##RW(const void *w, const float *x, float *y, \
                                                                                  unsigned rows) {                         \
-        mvsBf16<C, T, RW>(w, x, One{y, rows}, rows, 1);                                                                    \
+        mvsBf16<C, T, RW, One, true>(w, x, One{y, rows}, rows, 1);                                                        \
     }
 
 // mvs_q6q8_<C>_<T> and mms_q6q8_<C>_<T>: MVS_Q's shapes over the q6g row (mvsQ6Q8)
 #define MVS_Q6(C, T)                                                                                                      \
     extern "C" __global__ void __launch_bounds__(256) mvs_q6q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
                                                                          const float *xs, float *y, unsigned rows) {      \
-        mvsQ6Q8<C, T, 1>(w, xq, xs, One{y, rows}, rows, 1);                                                               \
+        mvsQ6Q8<C, T, 1, One, true>(w, xq, xs, One{y, rows}, rows, 1);                                                    \
     }                                                                                                                     \
     extern "C" __global__ void __launch_bounds__(256) mms_q6q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
                                                                          const float *xs, MMS_OUT) {                      \
-        mvsQ6Q8<C, T, skinnyRW<C / 16 / T, T, 1>()>(w, xq, xs, MMS_GROUP, rows, n);                                       \
+        mvsQ6Q8<C, T, skinnyRW<C / 16 / T, T, 1>(), Group, false>(w, xq, xs, MMS_GROUP, rows, n);                         \
+    }
+
+// mvs_q4q8_<C>_<T>[_r2] and mms_q4q8_<C>_<T>: MVS_Q's shapes over the q4g row (mvsQ4Q8)
+#define MVS_Q4(C, T)                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) mvs_q4q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
+                                                                         const float *xs, float *y, unsigned rows) {      \
+        mvsQ4Q8<C, T, 1, One, true>(w, xq, xs, One{y, rows}, rows, 1);                                                    \
+    }                                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) mvs_q4q8_##C##_##T##_r2(const unsigned char *w, const signed char *xq, \
+                                                                              const float *xs, float *y, unsigned rows) { \
+        mvsQ4Q8<C, T, 2, One, true>(w, xq, xs, One{y, rows}, rows, 1);                                                    \
+    }                                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256) mms_q4q8_##C##_##T(const unsigned char *w, const signed char *xq,   \
+                                                                         const float *xs, MMS_OUT) {                      \
+        mvsQ4Q8<C, T, skinnyRW<C / 16 / T, T, 1>(), Group, false>(w, xq, xs, MMS_GROUP, rows, n);                         \
     }
 
 // MVS_Q2 adds the RW = 2 form, MVS_Q24 also q8q8's RW = 4 where N = C/16/T <= 2 (its
@@ -333,6 +637,19 @@ extern "C" __global__ void __launch_bounds__(256) k_q6_unpack(const unsigned cha
     for (unsigned j = threadIdx.x; j < cols / 16; j += blockDim.x) ((int4 *)d)[j] = q6Unpack16((const unsigned *)(s + 12 * (size_t)j));
     const unsigned ns = cols / 64;
     for (unsigned j = threadIdx.x; j < ns; j += blockDim.x) ((unsigned short *)(d + cols))[j] = ((const unsigned short *)(s + cols / 4 * 3))[j];
+    for (size_t j = cols + 2 * (size_t)ns + threadIdx.x; j < rb8; j += blockDim.x) d[j] = 0;
+}
+
+// k_q4_unpack: q4g rows to the int8 rows uploadQ8 makes, one block a row (for prefill GEMMs)
+extern "C" __global__ void __launch_bounds__(256) k_q4_unpack(const unsigned char *src, unsigned char *dst, unsigned rows, unsigned cols) {
+    const size_t rb4 = ((size_t)cols / 2 + cols / 32 + 15) & ~(size_t)15;
+    const size_t rb8 = ((size_t)cols + cols / 32 + 15) & ~(size_t)15;
+    if (blockIdx.x >= rows) return;
+    const unsigned char *s = src + blockIdx.x * rb4;
+    unsigned char *d = dst + blockIdx.x * rb8;
+    for (unsigned j = threadIdx.x; j < cols / 16; j += blockDim.x) ((int4 *)d)[j] = q4Unpack16((const uint2 *)(s + 8 * (size_t)j));
+    const unsigned ns = cols / 64;
+    for (unsigned j = threadIdx.x; j < ns; j += blockDim.x) ((unsigned short *)(d + cols))[j] = ((const unsigned short *)(s + cols / 2))[j];
     for (size_t j = cols + 2 * (size_t)ns + threadIdx.x; j < rb8; j += blockDim.x) d[j] = 0;
 }
 

@@ -60,6 +60,9 @@ pub fn emit(w: *std.Io.Writer, descs: []const descr.Desc) !void {
         inline for (comptime int8Ts(c)) |t| try w.print("MVS_Q6({d}, {d})\n", .{ c, t });
     }
     inline for (comptime widths(descs)) |c| {
+        inline for (comptime int8Ts(c)) |t| try w.print("MVS_Q4({d}, {d})\n", .{ c, t });
+    }
+    inline for (comptime widths(descs)) |c| {
         inline for (comptime spec.choices(.bf16, c)) |t| {
             const has2 = std.mem.indexOfScalar(u16, spec.rwChoices(.bf16, c, t), 2) != null;
             try w.print("{s}({d}, {d})\n", .{ if (has2) "MVS_B2" else "MVS_B", c, t });

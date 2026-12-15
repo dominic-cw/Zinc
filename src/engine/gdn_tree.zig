@@ -59,17 +59,20 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
     var tw = tree;
     var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn, &tw };
     try d.gpu.launch(kt[0], Dev.grid(cd), .{ 256, 1, 1 }, 0, &p1);
-    // the q/k norms as gdnRun's
+    // k_gdn_head_t128 normalizes q and k inline, skipping both k_l2norm_n launches
+    if (!inRegs(c) or hal.metal) {
+        var dku: u32 = @intCast(dk);
+        var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+        var one: f32 = 1.0;
+        var nku: u32 = @intCast(nk);
+        const nb: u32 = @intCast(@min(1024, std.mem.alignForward(usize, dk, 32)));
+        var kp = Dev.off(qkv, key_dim);
+        var pq = [_]?*anyopaque{ &qkvp, &dku, &qs, &nku, &cdu };
+        try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
+        var pk = [_]?*anyopaque{ &kp, &dku, &one, &nku, &cdu };
+        try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
+    }
     var dku: u32 = @intCast(dk);
-    var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
-    var one: f32 = 1.0;
-    var nku: u32 = @intCast(nk);
-    const nb: u32 = @intCast(@min(1024, std.mem.alignForward(usize, dk, 32)));
-    var kp = Dev.off(qkv, key_dim);
-    var pq = [_]?*anyopaque{ &qkvp, &dku, &qs, &nku, &cdu };
-    try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pq);
-    var pk = [_]?*anyopaque{ &kp, &dku, &one, &nku, &cdu };
-    try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ nb, 1, 1 }, 0, &pk);
     var s = gd.s;
     var kd: u32 = @intCast(key_dim);
     var zz = zp;
@@ -86,7 +89,7 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
     var nvu: u32 = @intCast(nv);
     if (inRegs(c)) {
         var ph = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dvu, &rep, &eps, &gsl, &nvu, &nn, &tw };
-        return d.gpu.launch(kt[2], .{ @intCast(nv), 1, 1 }, .{ if (@import("../gpu/hal.zig").vulkan()) 512 else 128, 1, 1 }, 0, &ph); // (Vulkan: head1n's 512)
+        return d.gpu.launch(kt[2], .{ @intCast(nv), 1, 1 }, .{ 128, 1, 1 }, 0, &ph);
     }
     var w = scratch;
     var ph = [_]?*anyopaque{ &s, &w, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn, &tw };

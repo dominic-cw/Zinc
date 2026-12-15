@@ -318,6 +318,19 @@ const edits = struct {
         try dims.appendSlice(&.{ .{ .integer = 9 }, .{ .integer = 128 } });
         obj(e.*, "shape").* = .{ .array = dims };
     }
+    fn rowCodec3d(v: *std.json.Value, a: std.mem.Allocator) !void {
+        // PLE first entry as q8g32 [2,64,1]: 128 rows of 1 col, rowBytes(1)=3, so 384 bytes.
+        for (obj(v.*, "components").array.items) |*c| {
+            if (!std.mem.eql(u8, obj(c.*, "name").string, "ple")) continue;
+            const e = &obj(c.*, "entries").array.items[0];
+            obj(e.*, "codec").* = .{ .string = "q8g32" };
+            var dims = std.json.Array.init(a);
+            try dims.appendSlice(&.{ .{ .integer = 2 }, .{ .integer = 64 }, .{ .integer = 1 } });
+            obj(e.*, "shape").* = .{ .array = dims };
+            obj(obj(e.*, "parts").array.items[0], "bytes").* = .{ .integer = 384 };
+        }
+        try obj(v.*, "requires").array.append(.{ .string = "codec.q8g32" });
+    }
     fn fileName(v: *std.json.Value, _: std.mem.Allocator) !void {
         const e = &obj(v.*, "components").array.items[0].object.getPtr("entries").?.array.items[0];
         obj(e.*, "name").* = .{ .string = "../../.bashrc" };
@@ -348,6 +361,7 @@ test "zir: malformed manifests are refused" {
     try refuse(&f, error.UnknownCapability, edits.cap);
     try refuse(&f, error.UnusedShard, edits.unused);
     try refuse(&f, error.BadEntry, edits.shape);
+    try refuse(&f, error.BadEntry, edits.rowCodec3d);
     try refuse(&f, error.BadEntry, edits.fileName);
     try refuse(&f, error.BadComponent, edits.missing);
     try refuse(&f, error.BadComponent, edits.empty);

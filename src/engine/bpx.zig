@@ -334,10 +334,13 @@ pub var gemm_min: usize = 2; // zn bench experts: batched wins from 2 tokens
 
 /// Expert e over up to max_tokens tokens (int8 inputs aq/sum/scale, outputs y[t][H]):
 /// y = down(silu(gate) * up)(x), one gemv a token below gemm_min tokens, batched from it.
-pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, inter: usize, y: []const [*]f32) void {
+pub const TokUse = enum { prefill, decode };
+
+pub fn expertTokens(l: Layer, e: usize, aq: []const [*]const i8, sum: []const [*]const i32, scale: []const [*]const f32, inter: usize, y: []const [*]f32, kind: TokUse) void {
     const nt = aq.len;
     std.debug.assert(nt <= max_tokens and inter <= max_inter);
-    @import("xtier.zig").note(l, &.{@intCast(e)}); // prefill's uses count too
+    const xt = @import("xtier.zig");
+    if (kind == .prefill) xt.notePrefill(l, @intCast(e)) else xt.noteDecode(l, @intCast(e)); // caller classifies (moe.Batch.prefill)
     const silu = @import("math.zig").siluX;
     var gu: [max_tokens * 2 * max_inter]f32 align(64) = undefined;
     var aq2: [max_tokens * max_inter]i8 align(64) = undefined;
@@ -678,10 +681,10 @@ test "batched kernels give exactly the per-token gemv results" {
     defer gemm_min = saved;
     for (0..T) |t| yp[t] = want2[t * H ..].ptr;
     gemm_min = max_tokens + 1;
-    expertTokens(l, 0, &ap, &sp, &cp, I, &yp);
+    expertTokens(l, 0, &ap, &sp, &cp, I, &yp, .decode);
     for (0..T) |t| yp[t] = got2[t * H ..].ptr;
     gemm_min = 1;
-    expertTokens(l, 0, &ap, &sp, &cp, I, &yp);
+    expertTokens(l, 0, &ap, &sp, &cp, I, &yp, .decode);
     try std.testing.expectEqualSlices(u32, @ptrCast(want2), @ptrCast(got2));
 }
 

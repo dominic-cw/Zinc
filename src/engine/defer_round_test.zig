@@ -43,7 +43,7 @@ fn run(w: *dt.Wide, gpu: *Gpu, pool: *Pool, chunk: usize, o: Opt) !Got {
         const xcache = @import("xcache.zig");
         const sb = xcache.XCache.slotBytes(c.hidden_size, c.moe_inter);
         d.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, if (o.cache == 2) 2 * m.layers.len * sb else 0, c.top_k, .{})).?;
-        if (o.cache == 1) for (m.layers[0 .. m.layers.len / 2], 0..) |*l, li| try d.xc.?.makeResident(li, l.moe.bp.?);
+        if (o.cache == 1) for (m.layers[0 .. m.layers.len / 2], 0..) |*l, li| try d.xc.?.makeResident(li, l.moe.bp.?, .experts);
     }
     if (o.k > 0) {
         d.dfr = try Defer.create(gpa, o.k, 0, 0);

@@ -41,7 +41,9 @@ test "the cache's rotated x and expert match the CPU's rotated expert" {
     defer gpu.freeDev(xd);
     try gpu.put(xd, x);
     const xr = (try xrot.XRot.init(gpa, gpu, H, I)).?;
-    // owned by the cache below
+    // owned by the cache below; the ledger has its buffers as scratch
+    const ledger = @import("../gpu/hal.zig").ledger;
+    for ([_]@TypeOf(xr.xq){ xr.xq, xr.xs }) |p| try testing.expectEqual(@import("../mem/mem.zig").Vram.scratch, ledger.of(p).?.acct);
     try xr.x(xd, r.gu_seed);
     var q: [H / 4]f32 = undefined;
     var qs: [H / 64]f32 = undefined;
@@ -85,7 +87,7 @@ test "the cache's rotated x and expert match the CPU's rotated expert" {
         const sp = [_][*]const i32{&sum};
         const cp = [_][*]const f32{&s};
         const yp = [_][*]f32{cpu.ptr};
-        bpx.expertTokens(l, 0, &ap, &sp, &cp, I, &yp);
+        bpx.expertTokens(l, 0, &ap, &sp, &cp, I, &yp, .decode);
     }
     const xc = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 8 << 20, 2, .{})).?;
     defer xc.deinit();

@@ -132,7 +132,10 @@ test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF1
         std.debug.print("gathered K/V: no VRAM ({d} MB free)\n", .{gpu.freeVram() >> 20});
         return error.SkipZigTest;
     };
-    defer x.deinit();
+    var live = true;
+    defer if (live) x.deinit();
+    const gather = @import("../mem/mem.zig").ram.getPtr(.gather);
+    const g0 = gather.get();
     const out = try gpu.allocF32(n * qd);
     defer gpu.freeDev(out);
     const got = try gpa.alloc(f32, n * qd);
@@ -142,6 +145,8 @@ test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF1
     var want: [qd]f32 = undefined;
     for ([_]bool{ false, true }) |nv4| {
         try testing.expect(try x.gatherAttend(&as, nv4, p0, n, q, sel, out));
+        // the ledger: the staged rows are `gather`'s while x holds them
+        try testing.expectEqual(g0 + std.mem.sliceAsBytes(x.gk).len + x.gnv4.len, gather.get());
         try gpu.get(got, out);
         var worst: f32 = 0;
         for (0..n) |t| {
@@ -159,6 +164,9 @@ test "gathered K/V at the real shape: BF16 as the CPU's attend, NVFP4 within BF1
         try testing.expect(worst < @as(f32, if (nv4) 2e-2 else if (x.ftc != null) 2e-4 else 1e-5)); // TC: F16 K/V
     }
     try testing.expect(!gpu.failed);
+    live = false;
+    x.deinit();
+    try testing.expectEqual(g0, gather.get());
 }
 
 test "resident prefill in 1024-, 2048- and 4096-token chunks matches the CPU prefill (tiny model)" {
@@ -229,7 +237,7 @@ test "gathered K/V (no room for the context's, or NVFP4 rows) matches the CPU pr
         cpu.kv_codec = codec;
         const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
         defer gpa.free(want);
-        PfAttn.force_gather = codec == .bf16; // NVFP4 has no whole-context copy anyway
+        PfAttn.force_gather = true; // test gather path explicitly for both bf16 and nvfp4
         const before = PfAttn.gathered;
         var st = try mz.State.init(gpa, &model);
         defer st.deinit();
@@ -254,6 +262,50 @@ test "gathered K/V (no room for the context's, or NVFP4 rows) matches the CPU pr
         std.debug.print("gathered NVFP4 prefill vs CPU: mean logit error {d:.4} of mean {d:.3}\n", .{ d / @as(f64, @floatFromInt(want.len)), m / @as(f64, @floatFromInt(want.len)) });
         try testing.expect(d < 0.01 * m);
     }
+    try testing.expect(!gpu.failed);
+}
+
+test "whole-context NVFP4 prefill attention on GPU matches CPU prefill (tiny model)" {
+    const gpa = testing.allocator;
+    const mz = @import("model.zig");
+    const tiny = @import("testdata.zig");
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(tiny.model);
+    var model = try mz.Model.init(gpa, &ckpt, tiny.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    const toks = try gpa.alloc(u32, 3000);
+    defer gpa.free(toks);
+    var prng = std.Random.DefaultPrng.init(6);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    var cpu = try mz.State.init(gpa, &model);
+    defer cpu.deinit();
+    cpu.kv_codec = .nvfp4;
+    const want = try gpa.dupe(f32, (try model.prefill(&cpu, toks, true, null)).?);
+    defer gpa.free(want);
+    const before_calls = PfAttn.calls;
+    const before_gather = PfAttn.gathered;
+    var st = try mz.State.init(gpa, &model);
+    defer st.deinit();
+    st.kv_codec = .nvfp4;
+    st.gpu = gpu;
+    st.trunk = dev;
+    st.prefill_chunk = 1024;
+    const got = (try model.prefill(&st, toks, true, null)).?;
+    try testing.expect(PfAttn.calls > before_calls);
+    try testing.expectEqual(before_gather, PfAttn.gathered);
+    var d: f64 = 0;
+    var m: f64 = 0;
+    for (want, got) |x, y| {
+        d += @abs(x - y);
+        m += @abs(x);
+    }
+    try testing.expect(d < 0.01 * m);
     try testing.expect(!gpu.failed);
 }
 
@@ -486,4 +538,50 @@ test "qprep: q's norm and rope on the GPU equal attn.prep's to the bit, gates co
         try testing.expectEqualSlices(f32, src[256..512], got[n * qd + o ..][0..256]);
     };
     try testing.expect(!gpu.failed);
+}
+
+test "kvFetchHost: a failed row put leaves AttnState unchanged (no partial commit, PR75 02eeed17)" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    const hal = @import("../gpu/hal.zig");
+    var c: Config = undefined;
+    c.num_heads = 4;
+    c.num_kv_heads = 1;
+    c.head_dim = 64;
+    c.idx_heads = 2;
+    c.idx_group = 4;
+    c.idx_budget = 64;
+    c.idx_head_dim = 32;
+    c.rotary_dim = 32;
+    c.rms_norm_eps = 1e-6;
+    c.layer_kinds = &.{.indexed_attention};
+    var tail: [32]f32 = undefined;
+    var as = attn.AttnState.init(&c, &tail);
+    defer as.deinit(gpa);
+    // 255 rows: the fetch's first rows fill page 0, later rows must allocate page 1
+    for (0..255) |t| {
+        _ = try as.k.put(gpa, t);
+        _ = try as.v.put(gpa, t);
+    }
+    const x = (try PfAttn.init(gpa, gpu, &c, 1024, 16)) orelse return error.SkipZigTest;
+    defer x.deinit();
+    const norm: [64]f32 = @splat(1);
+    const dk = try gpu.allocF32(16 * 64);
+    defer gpu.freeDev(dk);
+    const dv = try gpu.allocF32(16 * 64);
+    defer gpu.freeDev(dv);
+    var zeros: [16 * 64]f32 = @splat(0);
+    try gpu.put(dk, &zeros);
+    try gpu.put(dv, &zeros);
+    const tab16: [16 * 32]f32 = @splat(0);
+    try x.setTab(&tab16, 16);
+    _ = try x.kvPrep(0, &as, 255, 6, dk, dv, &norm);
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    const r = x.kvFetchHost(0, &as, failing.allocator(), 255, 6);
+    try testing.expectError(error.OutOfMemory, r);
+    try testing.expectEqual(@as(usize, 255), as.k.len);
+    try testing.expectEqual(@as(usize, 255), as.v.len);
+    try testing.expect(x.kv_stage != 0);
+    _ = hal.Backend.syncStream(gpu.stream) catch {};
 }

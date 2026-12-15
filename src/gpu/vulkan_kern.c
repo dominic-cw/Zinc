@@ -12,7 +12,7 @@ typedef struct {
     uint8_t size[MAXP];
     Pipe pipes[MAXPIPE];
     int npipes;
-    bool coop, traced; /* uses cooperative matrices; first launch logged */
+    bool coop, coop_f16, traced; /* uses cooperative matrices (int8 / f16); first launch logged */
     char name[64];
 } Func;
 
@@ -32,16 +32,20 @@ static bool reflect(const uint32_t *w, size_t nw, Func *f) {
     uint8_t *sz = calloc(bound, 1);
     uint32_t *ptr_to = calloc(bound, 4), pc_struct = 0, *offs = calloc(MAXP, 4);
     bool *is_struct = calloc(bound, 1);
+    bool *is_f16 = calloc(bound, 1);
     uint32_t members[MAXP] = { 0 }, nm = 0, pc_ptr = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > nw) break;
         const uint32_t *a = w + i + 1;
-        if (op == 21 || op == 22) sz[a[0]] = (uint8_t)(a[1] / 8);               /* OpTypeInt/Float */
-        else if (op == 32) sz[a[0]] = 8, ptr_to[a[0]] = a[2] | (a[1] == 9 ? 0x80000000u : 0); /* OpTypePointer */
+        if (op == 21 || op == 22) {
+            sz[a[0]] = (uint8_t)(a[1] / 8);                                       /* OpTypeInt/Float */
+            if (op == 22 && a[1] == 16) is_f16[a[0]] = true;
+        } else if (op == 32) sz[a[0]] = 8, ptr_to[a[0]] = a[2] | (a[1] == 9 ? 0x80000000u : 0); /* OpTypePointer */
         else if (op == 30) is_struct[a[0]] = true;                                /* OpTypeStruct */
         else if (op == 59 && a[2] == 9) pc_ptr = a[0];                            /* OpVariable PushConstant */
         else if (op == 17 && a[0] == 6022) f->coop = true;                        /* OpCapability CooperativeMatrixKHR */
+        else if (op == 4456 && a[1] < bound && is_f16[a[1]]) f->coop_f16 = true;  /* OpTypeCooperativeMatrixKHR(f16) */
         i += len;
     }
     if (pc_ptr) pc_struct = ptr_to[pc_ptr] & 0x7fffffff;
@@ -62,7 +66,7 @@ static bool reflect(const uint32_t *w, size_t nw, Func *f) {
         ok = ok && (f->size[k] == 4 || f->size[k] == 8) && !is_struct[members[k]];
         if (offs[k] + f->size[k] > f->push) f->push = offs[k] + f->size[k];
     }
-    free(sz), free(ptr_to), free(offs), free(is_struct);
+    free(sz), free(ptr_to), free(offs), free(is_struct), free(is_f16);
     return ok;
 }
 
@@ -75,43 +79,16 @@ static const Entry *lookup(const Module *m, const char *name) {
     return NULL;
 }
 
-/* one Func an entry (never freed): a caller asking each launch reuses its pipelines */
-enum { MAXFC = 1024 };
-static struct { const Entry *e; void *f; } fcache[MAXFC];
-static int nfc;
-
-static void *make_func(const Entry *e, const char *name);
-
 void *zinc_vk_get_func(void *mp, const char *name) {
     Module *m = mp;
     const Entry *e = m ? lookup(m, name) : NULL;
     if (!e) return NULL;
-    static int fc_off = -1;
-    if (fc_off < 0) fc_off = getenv("ZINC_VK_FCACHE") && !strcmp(getenv("ZINC_VK_FCACHE"), "0");
-    if (fc_off) return make_func(e, name);
-    lock(&mu);
-    for (int i = 0; i < nfc; i++)
-        if (fcache[i].e == e) {
-            void *f = fcache[i].f;
-            unlock(&mu);
-            return f;
-        }
-    unlock(&mu);
-    void *f = make_func(e, name);
-    if (!f) return NULL;
-    lock(&mu);
-    if (nfc < MAXFC) fcache[nfc++] = (typeof(fcache[0])){ e, f };
-    unlock(&mu);
-    return f;
-}
-
-static void *make_func(const Entry *e, const char *name) {
     uint32_t *w = malloc(e->len + 4);
     memcpy(w, e->spv, e->len);
     Func *f = calloc(1, sizeof *f);
     snprintf(f->name, sizeof f->name, "%s", name);
     bool ok = reflect(w, e->len / 4, f) && f->push <= props.properties.limits.maxPushConstantsSize;
-    if (f->coop && !has_coop) return free(w), free(f), NULL; /* (no cooperative matrices here) */
+    if (f->coop && !(f->coop_f16 ? has_coop_f16 : has_coop)) return free(w), free(f), NULL; /* (no cooperative matrices here) */
     if (!ok) fprintf(stderr, "zn: Vulkan kernel %s: parameters unreadable or over %u bytes\n", name, props.properties.limits.maxPushConstantsSize);
     VkShaderModuleCreateInfo si = { ST_SHADER_MODULE_CREATE_INFO, NULL, 0, e->len, w };
     VkPushConstantRange pr = { SHADER_STAGE_COMPUTE, 0, (f->push + 3) & ~3u };
@@ -131,6 +108,56 @@ int zinc_vk_param_sizes(void *fp, unsigned char *sizes) {
     return f->n;
 }
 
+/* ZINC_VK_ISA=<dir> (diagnostic): each pipeline's driver statistics to stderr (registers,
+   scratch, LDS, occupancy as the driver reports them) and its ISA text to dir/<kernel>.<bx>.<smem>.txt
+   (bx alone would collide across by/bz/smem shapes of one kernel).
+   Called once per new pipeline, with mu held; a no-op without the extension. */
+static void isa_dump(const char *kname, VkPipeline p, uint32_t bx, uint32_t smem) {
+    VkResult (*gp)(VkDevice, const VkPipelineInfoKHR *, uint32_t *, VkPipelineExecutablePropertiesKHR *);
+    VkResult (*gs)(VkDevice, const VkPipelineExecutableInfoKHR *, uint32_t *, VkPipelineExecutableStatisticKHR *);
+    VkResult (*gr)(VkDevice, const VkPipelineExecutableInfoKHR *, uint32_t *, VkPipelineExecutableInternalRepresentationKHR *);
+    gp = (void *)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutablePropertiesKHR");
+    gs = (void *)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR");
+    gr = (void *)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableInternalRepresentationsKHR");
+    if (!gp || !gs) return;
+    VkPipelineInfoKHR pi = { ST_PIPELINE_INFO, NULL, p };
+    uint32_t ne = 0;
+    if (gp(dev, &pi, &ne, NULL) != 0 || ne == 0) return;
+    VkPipelineExecutableInfoKHR ei = { ST_PEXEC_INFO, NULL, p, 0 };
+    VkPipelineExecutableStatisticKHR st[64];
+    uint32_t ns = 64;
+    for (uint32_t i = 0; i < ns; i++) st[i] = (VkPipelineExecutableStatisticKHR){ ST_PEXEC_STATISTIC, NULL, {0}, {0}, 0, {0} };
+    if (gs(dev, &ei, &ns, st) < 0) return;
+    fprintf(stderr, "zn vk isa: %s block %u smem %u:", kname, bx, smem);
+    for (uint32_t i = 0; i < ns; i++) {
+        if (st[i].format == 0) fprintf(stderr, " %s=%u", st[i].name, st[i].value.b32);
+        else if (st[i].format == 1) fprintf(stderr, " %s=%lld", st[i].name, (long long)st[i].value.i64);
+        else if (st[i].format == 2) fprintf(stderr, " %s=%llu", st[i].name, (unsigned long long)st[i].value.u64);
+        else fprintf(stderr, " %s=%.3g", st[i].name, st[i].value.f64);
+    }
+    fprintf(stderr, "\n");
+    const char *dir = getenv("ZINC_VK_ISA");
+    uint32_t nr = 0;
+    if (!gr || !dir || !*dir || gr(dev, &ei, &nr, NULL) != 0 || nr == 0) return;
+    if (nr > 8) nr = 8;
+    VkPipelineExecutableInternalRepresentationKHR r[8];
+    for (uint32_t i = 0; i < nr; i++) r[i] = (VkPipelineExecutableInternalRepresentationKHR){ ST_PEXEC_INTERNAL_REPRESENTATION, NULL, {0}, {0}, 0, 0, NULL };
+    if (gr(dev, &ei, &nr, r) < 0) return;
+    char path[512];
+    if (snprintf(path, sizeof path, "%s/%s.%u.%u.txt", dir, kname, bx, smem) >= (int)sizeof path) return; /* truncated: would write the wrong file (nothing allocated yet) */
+    for (uint32_t i = 0; i < nr; i++) r[i].pData = calloc(1, r[i].dataSize + 1);
+    if (gr(dev, &ei, &nr, r) >= 0) {
+        FILE *o = fopen(path, "w");
+        if (o) {
+            for (uint32_t i = 0; i < nr; i++) if (r[i].isText && r[i].pData) fprintf(o, "==== %s: %s\n%s\n", r[i].name, r[i].description, (char *)r[i].pData);
+            fclose(o);
+        }
+    }
+    for (uint32_t i = 0; i < nr; i++) free(r[i].pData);
+}
+static int isa_dumps; /* test-only: pipelines dumped so far */
+uint32_t zinc_vk_isa_dumps(void) { return (uint32_t)isa_dumps; }
+
 /* the pipeline for a block shape and shared size (specialization constants 0-3; 4: coop_k).
    The smem key is rounded up to a power of two words (at least 64, capped at the device limit):
    the shader's shared array is sized by that constant, so a larger array is safe, and a slowly
@@ -143,53 +170,6 @@ static uint32_t smemWords(uint32_t smem) {
     while (p < w) p <<= 1;
     return p < cap ? p : cap;
 }
-/* ZINC_VK_ISA=dir (diagnostic): each pipeline's driver statistics to stderr (registers,
-   scratch, LDS, occupancy as the driver reports them) and its ISA text to dir/<kernel>.txt */
-typedef struct { uint32_t sType; const void *pNext; VkPipeline pipeline; } PInfo;
-typedef struct { uint32_t sType; void *pNext; uint32_t stages; char name[256], desc[256]; uint32_t sg; } PExecProps;
-typedef struct { uint32_t sType; const void *pNext; VkPipeline pipeline; uint32_t index; } PExecInfo;
-typedef struct { uint32_t sType; void *pNext; char name[256], desc[256]; int32_t format; union { VkBool32 b; int64_t i; uint64_t u; double f; } v; } PStat;
-typedef struct { uint32_t sType; void *pNext; char name[256], desc[256]; VkBool32 text; size_t size; void *data; } PRep;
-static void isa_dump(const char *kname, VkPipeline p, uint32_t bx, uint32_t smem) {
-    VkResult (*gp)(VkDevice, const PInfo *, uint32_t *, PExecProps *) = (void *)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutablePropertiesKHR");
-    VkResult (*gs)(VkDevice, const PExecInfo *, uint32_t *, PStat *) = (void *)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR");
-    VkResult (*gr)(VkDevice, const PExecInfo *, uint32_t *, PRep *) = (void *)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableInternalRepresentationsKHR");
-    if (!gp || !gs) return;
-    PInfo pi = { 1000269001u, NULL, p };
-    uint32_t ne = 0;
-    if (gp(dev, &pi, &ne, NULL) != 0 || ne == 0) return;
-    PExecInfo ei = { 1000269003u, NULL, p, 0 };
-    PStat st[64];
-    uint32_t ns = 64;
-    for (uint32_t i = 0; i < ns; i++) st[i] = (PStat){ 1000269004u, NULL, {0}, {0}, 0, {0} };
-    if (gs(dev, &ei, &ns, st) < 0) return;
-    fprintf(stderr, "zn vk isa: %s block %u smem %u:", kname, bx, smem);
-    for (uint32_t i = 0; i < ns; i++) {
-        if (st[i].format == 0) fprintf(stderr, " %s=%u", st[i].name, st[i].v.b);
-        else if (st[i].format == 1) fprintf(stderr, " %s=%lld", st[i].name, (long long)st[i].v.i);
-        else if (st[i].format == 2) fprintf(stderr, " %s=%llu", st[i].name, (unsigned long long)st[i].v.u);
-        else fprintf(stderr, " %s=%.3g", st[i].name, st[i].v.f);
-    }
-    fprintf(stderr, "\n");
-    const char *dir = getenv("ZINC_VK_ISA");
-    uint32_t nr = 0;
-    if (!gr || !dir || !*dir || gr(dev, &ei, &nr, NULL) != 0 || nr == 0) return;
-    if (nr > 8) nr = 8;
-    PRep r[8];
-    for (uint32_t i = 0; i < nr; i++) r[i] = (PRep){ 1000269005u, NULL, {0}, {0}, 0, 0, NULL };
-    if (gr(dev, &ei, &nr, r) < 0) return;
-    for (uint32_t i = 0; i < nr; i++) r[i].data = calloc(1, r[i].size + 1);
-    if (gr(dev, &ei, &nr, r) >= 0) {
-        char path[512];
-        snprintf(path, sizeof path, "%s/%s.%u.txt", dir, kname, bx);
-        FILE *o = fopen(path, "w");
-        if (o) {
-            for (uint32_t i = 0; i < nr; i++) if (r[i].text) fprintf(o, "==== %s: %s\n%s\n", r[i].name, r[i].desc, (char *)r[i].data);
-            fclose(o);
-        }
-    }
-    for (uint32_t i = 0; i < nr; i++) free(r[i].data);
-}
 static int pipe_creations; /* test-only: pipelines created with a rounded smem key */
 uint32_t zinc_vk_pipe_creations(void) { return (uint32_t)pipe_creations; }
 static VkPipeline pipeline(Func *f, uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem) {
@@ -201,7 +181,7 @@ static VkPipeline pipeline(Func *f, uint32_t bx, uint32_t by, uint32_t bz, uint3
     for (uint32_t i = 0; i < 5; i++) me[i] = (VkSpecializationMapEntry){ i, 4 * i, 4 };
     VkSpecializationInfo spi = { 5, me, sizeof data, data };
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = { ST_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, 32 };
-    VkComputePipelineCreateInfo ci = { ST_COMPUTE_PIPELINE_CREATE_INFO, NULL, isa_on ? 0xC0u : 0u, /* capture statistics, internal representations */
+    VkComputePipelineCreateInfo ci = { ST_COMPUTE_PIPELINE_CREATE_INFO, NULL, isa_on ? PIPE_CREATE_CAPTURE_STATISTICS | PIPE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS : 0u,
                                        { ST_PIPELINE_SHADER_STAGE_CREATE_INFO, sg32 ? &rs : NULL, 0, SHADER_STAGE_COMPUTE, f->sm, "main", &spi },
                                        f->layout, 0, -1 };
     VkPipeline p = 0;
@@ -210,7 +190,7 @@ static VkPipeline pipeline(Func *f, uint32_t bx, uint32_t by, uint32_t bz, uint3
         return 0;
     }
     pipe_creations++;
-    if (isa_on) isa_dump(f->name, p, bx, smemWords(smem) * 4);
+    if (isa_on) isa_dump(f->name, p, bx, smemWords(smem) * 4), isa_dumps++;
     if (f->npipes == MAXPIPE) { /* keep up to 64 slots; past that, reuse the new one uncached (no destroy: a submitted command buffer may still use it) */
         static bool warned;
         if (!warned) { warned = true; fprintf(stderr, "zn: Vulkan kernel %s: over %d pipeline shapes, extra pipelines uncached\n", f->name, MAXPIPE); }
@@ -230,12 +210,15 @@ static void trace(Func *f) {
 }
 
 /* ZINC_VK_PROF=1 (diagnostic): a timestamp before and after each dispatch; at exit the GPU
-   time a kernel name took, summed, most first. */
+   time a kernel name took, summed, most first. With a skip window it prints at the next host
+   sync instead (prof_late), so it works inside a long-running server. */
 enum { PROF_MAX = 1 << 17 };
 static VkQueryPool prof_qp;
 static const char **prof_name;
 static uint32_t prof_n;
-static int prof_on = -1;
+static int prof_on = -1; /* -1: undecided, 0: off, 1: recording */
+static bool prof_shapes, prof_early;
+static long prof_skip;
 typedef struct { const char *name; double ns; uint64_t n; } ProfRow;
 static int prof_cmp(const void *a, const void *b) {
     double x = ((const ProfRow *)a)->ns, y = ((const ProfRow *)b)->ns;
@@ -252,6 +235,7 @@ static void prof_print(void) {
     double per = props.properties.limits.timestampPeriod, total = 0;
     if (!t || !rows || vkGetQueryPoolResults(dev, prof_qp, 0, prof_n * 2, (size_t)prof_n * 16, t, 8, QUERY_RESULT_64 | QUERY_RESULT_WAIT) != 0) {
         fprintf(stderr, "zn vk prof: no results\n");
+        free(t), free(rows);
         return;
     }
     for (uint32_t i = 0; i < prof_n; i++) {
@@ -265,16 +249,20 @@ static void prof_print(void) {
     qsort(rows, (size_t)nr, sizeof *rows, prof_cmp);
     fprintf(stderr, "zn vk prof: %u dispatches, %.1f ms of GPU time in them\n", prof_n, total * 1e-6);
     for (int r = 0; r < nr && r < 40; r++)
-        fprintf(stderr, "zn vk prof: %-24s %9.1f ms %5.1f%% %8llu calls %8.1f us avg\n", rows[r].name, rows[r].ns * 1e-6, 100 * rows[r].ns / total,
-            (unsigned long long)rows[r].n, rows[r].ns * 1e-3 / (double)rows[r].n);
+        fprintf(stderr, "zn vk prof: %-24s %9.1f ms %5.1f%% %8llu calls %8.1f us avg\n", rows[r].name, rows[r].ns * 1e-6, total > 0 ? 100 * rows[r].ns / total : 0,
+            (unsigned long long)rows[r].n, rows[r].n ? rows[r].ns * 1e-3 / (double)rows[r].n : 0);
+    free(t), free(rows);
 }
-/* ZINC_VK_PROF=2: matrix kernels apart by shape (rows x cols), interned names */
-static bool prof_shapes;
+uint32_t zinc_vk_prof_count(void) { return prof_n; }
+/* ZINC_VK_PROF=2: matrix kernels apart by shape (rows x cols), interned names.
+   Only the PC shapes that put rows/cols at params 5/6 (mm_*, and mmw_/mmb_):
+   the push block is read at the offsets the kernel declares, so any of them works. */
 static char prof_shp[256][64];
 static int prof_nshp;
 static const char *prof_shape(const char *name, const uint8_t *rows, const uint8_t *cols) {
     uint32_t r, c;
     memcpy(&r, rows, 4), memcpy(&c, cols, 4);
+    if (!r || !c) return name;
     char b[64];
     snprintf(b, sizeof b, "%s %ux%u", name, r, c);
     for (int i = 0; i < prof_nshp; i++)
@@ -283,8 +271,6 @@ static const char *prof_shape(const char *name, const uint8_t *rows, const uint8
     memcpy(prof_shp[prof_nshp], b, sizeof b);
     return prof_shp[prof_nshp++];
 }
-static long prof_skip;
-static bool prof_early; /* (with a skip: printed once the window fills, at a sync) */
 /* after a host wait: everything recorded is done, a full window's results can be read */
 static void prof_late(void) {
     if (!prof_early || prof_on != 1 || prof_n < PROF_MAX) return;
@@ -292,10 +278,11 @@ static void prof_late(void) {
     prof_print();
     prof_n = 0; /* (atexit prints nothing more) */
 }
-static void prof_mark(VkCommandBuffer cb, const char *name, bool end) {
+static void prof_init(void) {
     if (prof_on < 0) {
         prof_on = 0;
-        if (getenv("ZINC_VK_PROF") && ts_bits) {
+        const char *pv = getenv("ZINC_VK_PROF");
+        if (pv && *pv && strcmp(pv, "0") && ts_bits) {
             prof_shapes = !strcmp(getenv("ZINC_VK_PROF"), "2");
             VkQueryPoolCreateInfo qi = { ST_QUERY_POOL_CREATE_INFO, NULL, 0, QUERY_TIMESTAMP, PROF_MAX * 2, 0 };
             prof_name = calloc(PROF_MAX, sizeof *prof_name);
@@ -303,6 +290,9 @@ static void prof_mark(VkCommandBuffer cb, const char *name, bool end) {
             if (prof_name && vkCreateQueryPool(dev, &qi, NULL, &prof_qp) == 0) prof_on = 1, atexit(prof_print); else fprintf(stderr, "zn vk prof: no query pool\n");
         }
     }
+}
+static void prof_mark(VkCommandBuffer cb, const char *name, bool end) {
+    prof_init();
     if (prof_on != 1 || prof_n >= PROF_MAX) return;
     if (prof_skip > 0) { /* ZINC_VK_PROF_SKIP=N: the window starts N dispatches in */
         if (end) prof_skip--;
@@ -325,6 +315,10 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
     if (bx * by * bz > l->maxComputeWorkGroupInvocations || smem > l->maxComputeSharedMemorySize || gy > l->maxComputeWorkGroupCount[1] ||
         gz > l->maxComputeWorkGroupCount[2] || gx > l->maxComputeWorkGroupCount[0]) {
         fprintf(stderr, "zn: Vulkan launch of %s over the device's limits\n", f->name);
+        lock(&mu);
+        Stream *s = st(sp);
+        if (s->cap) s->cap->failed = true;
+        unlock(&mu);
         return false;
     }
     uint8_t push[256];
@@ -332,17 +326,27 @@ bool zinc_vk_launch(void *fp, unsigned gx, unsigned gy, unsigned gz, unsigned bx
     lock(&mu);
     Stream *s = st(sp);
     VkPipeline p = pipeline(f, bx, by, bz, smem);
-    VkCommandBuffer cb = p ? cmd_launch(s) : NULL;
+    VkCommandBuffer cb = p ? cmd_compute(s) : NULL;
     if (cb) {
         if (!f->traced) trace(f);
         vkCmdBindPipeline(cb, BIND_COMPUTE, p);
         if (f->push) vkCmdPushConstants(cb, f->layout, SHADER_STAGE_COMPUTE, 0, (f->push + 3) & ~3u, push);
         const char *pn = f->name;
-        if (prof_on == 1 && prof_shapes && (!strncmp(f->name, "mm", 2) || !strncmp(f->name, "mvn", 3)) && f->n >= 6) pn = prof_shape(f->name, push + f->off[4], push + f->off[5]);
+        prof_init(); /* (under mu: decides prof_on before the shape read below) */
+        if (prof_on == 1 && prof_shapes && (!strncmp(f->name, "mm", 2) || !strncmp(f->name, "mvn", 3))) {
+            /* rows/cols are the first two uint params after the pointers (3 or 4 of them
+               by kernel: mm_q8q8 has 4, mm_f32/mmw_* have 3), read at their declared offsets */
+            int rc = -1;
+            for (int i = 0; i + 1 < f->n; i++)
+                if (f->size[i] == 4) { rc = i; break; }
+            if (rc >= 0 && f->size[rc + 1] == 4) pn = prof_shape(f->name, push + f->off[rc], push + f->off[rc + 1]);
+        }
         prof_mark(cb, pn, false);
         vkCmdDispatch(cb, gx, gy, gz);
         prof_mark(cb, pn, true);
-        after(s);
+        after_compute(s);
+    } else if (s->cap) {
+        s->cap->failed = true;
     }
     unlock(&mu);
     return cb != NULL;

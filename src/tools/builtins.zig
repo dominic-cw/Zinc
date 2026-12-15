@@ -34,9 +34,24 @@ fn need(args: Obj, key: []const u8) ![]const u8 {
     return std.mem.trim(u8, v, " \t\r\n");
 }
 
-/// An attached document's extracted text by name, else the workspace file.
+/// Attached text for `f`: the edited workspace copy when it differs from the upload,
+/// else the stored extraction (keeps the cached PDF/DOCX text).
+fn attachedText(c: *Ctx, store: *files.Store, f: files.Info) ![]const u8 {
+    // unedited (identity matches the attach-time signature): the stored extraction,
+    // with no reread of the upload; edited: extract from the workspace copy.
+    if (store.isUnedited(c.arena, c.conversation, f.id, f.name)) return store.text(c.arena, f.id);
+    const raw = store.readWorkspace(c.arena, c.conversation, f.name, 64 << 20) catch return store.text(c.arena, f.id);
+    if (store.recordedSig(c.arena, c.conversation, f.id) == null) {
+        // pre-signature attachment: fall back to the content comparison
+        const orig = try store.read(c.arena, f.id);
+        if (std.mem.eql(u8, raw, orig)) return store.text(c.arena, f.id);
+    }
+    return extract.text(c.arena, c.env.io, f.name, raw, null);
+}
+
+/// An attached document's text by name (edited copy wins), else the workspace file.
 fn fileText(c: *Ctx, store: *files.Store, name: []const u8) ![]const u8 {
-    for (try store.attached(c.arena, c.conversation)) |f| if (std.mem.eql(u8, f.name, name)) return store.text(c.arena, f.id);
+    for (try store.attached(c.arena, c.conversation)) |f| if (std.mem.eql(u8, f.name, name)) return attachedText(c, store, f);
     const raw = try store.readWorkspace(c.arena, c.conversation, name, 64 << 20);
     return extract.text(c.arena, c.env.io, name, raw, null);
 }
@@ -67,7 +82,7 @@ fn searchFiles(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     const store = c.env.store orelse return error.NoFileStore;
     const q = try need(args, "query");
     var list: std.ArrayList(bm25.Chunk) = .empty;
-    for (try store.attached(a, c.conversation)) |f| try bm25.chunks(a, f.name, try store.text(a, f.id), 1500, &list);
+    for (try store.attached(a, c.conversation)) |f| try bm25.chunks(a, f.name, try attachedText(c, store, f), 1500, &list);
     const top = try bm25.search(a, list.items, q, 5);
     if (top.len == 0) return .{ .text = "No passages match.", .summary = "No matches" };
     var out: std.ArrayList(u8) = .empty;
@@ -91,7 +106,8 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     // result text gets (emitted bytes must prefix the final text).
     const use_warm = !temp and c.harness_warm and c.env.warm != null;
     const header = "stdout:\n";
-    const emit_cap = c.env.max_result -| header.len;
+    // a tail is kept back for the end of a long stdout, stderr and the exit line
+    const emit_cap = c.env.max_result -| header.len -| runTail(c.env.max_result);
     c.send(header);
     var r = (if (use_warm) blk: {
         break :blk c.env.warm.?.runEmit(a, c.conversation, work, lang, try need(args, "code"), .{}, c.emit, emit_cap);
@@ -102,18 +118,60 @@ fn runCode(_: *const Tool, c: *Ctx, args: Obj) anyerror!tool.Result {
     if (temp) r.files = r.files[0..0];
     const out = try a.alloc(tool.FileOut, r.files.len);
     for (r.files, out) |f, *o| o.* = .{ .name = f.name, .url = try std.fmt.allocPrint(a, "/zinc/files/w/{s}/{s}", .{ c.conversation, f.name }) };
-    // stdout first (it streamed in as the command ran), then stderr, then the exit line
-    var w: std.Io.Writer.Allocating = .init(a);
-    try w.writer.print("stdout:\n{s}\nstderr:\n{s}", .{ r.stdout, r.stderr });
-    try w.writer.print("\nexit code {d}", .{r.exit_code});
-    if (r.timed_out) try w.writer.writeAll(" (time limit)");
-    if (r.killed_oom) try w.writer.writeAll(" (likely out of memory)");
-    if (r.truncated) try w.writer.writeAll("\n[output cut]");
-    if (r.quota_full) try w.writer.writeAll("\n[the workspace is at its 1 GiB quota: runs cannot write until files are deleted]");
-    if (r.files.len > 0) try w.writer.writeAll("\nnew or changed workspace files (shown to the user):");
-    for (r.files) |f| try w.writer.print(" {s}", .{f.name});
-    const text = try tool.clip(a, w.written(), c.env.max_result);
+    var end: std.Io.Writer.Allocating = .init(a);
+    try end.writer.print("\nexit code {d}", .{r.exit_code});
+    if (r.timed_out) try end.writer.writeAll(" (time limit)");
+    if (r.killed_oom) try end.writer.writeAll(" (likely out of memory)");
+    if (r.truncated) try end.writer.writeAll("\n[output cut]");
+    if (r.quota_full) try end.writer.writeAll("\n[the workspace is at its 1 GiB quota: runs cannot write until files are deleted]");
+    if (r.files.len > 0) try end.writer.writeAll("\nnew or changed workspace files (shown to the user):");
+    for (r.files) |f| try end.writer.print(" {s}", .{f.name});
+    const text = try runText(a, r.stdout, r.stderr, end.written(), c.env.max_result);
     return .{ .ok = r.exit_code == 0, .text = text, .summary = try std.fmt.allocPrint(a, "Exit {d} in {d} ms", .{ r.exit_code, r.ms }), .files = out };
+}
+
+/// What run_code keeps back from the streamed stdout for the result's end.
+fn runTail(max: usize) usize {
+    return @min(6144, max / 4);
+}
+
+/// run_code's result within `max`: stdout first (it streamed in as the command ran; the
+/// streamed bytes are this text's prefix), then, when stdout was longer, its last lines,
+/// then stderr (its end when cut), then `end` (exit code, notes, files). A failing run's
+/// summary, its stderr and its exit code stay in view whatever stdout's length.
+pub fn runText(a: std.mem.Allocator, stdout: []const u8, stderr: []const u8, end: []const u8, max: usize) ![]const u8 {
+    const head = "stdout:\n";
+    var w: std.Io.Writer.Allocating = .init(a);
+    try w.writer.writeAll(head);
+    const shown = tool.capBytes(stdout, max -| head.len -| runTail(max));
+    try w.writer.writeAll(stdout[0..shown]);
+    if (shown < stdout.len) {
+        const last = lastLines(stdout[shown..], @min(2048, runTail(max) / 2));
+        try w.writer.print("\n[... stdout cut: {d} of {d} bytes; its last lines:]\n{s}", .{ shown, stdout.len, last });
+    }
+    try w.writer.writeAll("\nstderr:\n");
+    // stderr gets the room left (its end, when cut)
+    const room = max -| w.written().len -| end.len;
+    if (stderr.len <= room) {
+        try w.writer.writeAll(stderr);
+    } else {
+        const mark = "[...]\n";
+        try w.writer.writeAll(mark);
+        try w.writer.writeAll(lastLines(stderr, room -| mark.len));
+    }
+    try w.writer.writeAll(end);
+    return tool.clip(a, w.written(), max); // only a long file list can still overflow
+}
+
+/// At most `n` bytes from `s`'s end; when cut, from a line start near the cut (else a
+/// UTF-8 boundary).
+fn lastLines(s: []const u8, n: usize) []const u8 {
+    if (s.len <= n) return s;
+    var at = s.len - n;
+    while (at < s.len and (s[at] & 0xC0) == 0x80) at += 1;
+    const near = s[at..@min(s.len, at + @min(n / 4, 512))];
+    if (std.mem.indexOfScalar(u8, near, '\n')) |nl| at += nl + 1;
+    return s[at..];
 }
 
 fn tempDir(a: std.mem.Allocator, io: std.Io) ![]const u8 {

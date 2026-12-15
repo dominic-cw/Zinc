@@ -59,8 +59,12 @@ fn isSafeRepo(repo: []const u8) bool {
     return true;
 }
 
+fn curlCmd(alloc: std.mem.Allocator, repo: []const u8, file: []const u8, dest: []const u8, flags: []const u8) ![:0]const u8 {
+    return try std.fmt.allocPrintSentinel(alloc, "curl -fL --connect-timeout 30 --speed-limit 1024 --speed-time 120 {s} 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}'", .{ flags, repo, file, dest }, 0);
+}
+
 fn curl(alloc: std.mem.Allocator, repo: []const u8, file: []const u8, dest: []const u8, flags: []const u8) !bool {
-    const cmd = try std.fmt.allocPrintSentinel(alloc, "curl -fL {s} 'https://huggingface.co/{s}/resolve/main/{s}' -o '{s}'", .{ flags, repo, file, dest }, 0);
+    const cmd = try curlCmd(alloc, repo, file, dest, flags);
     defer alloc.free(cmd);
     return system(cmd.ptr) == 0;
 }
@@ -150,6 +154,14 @@ test "parseShardIndex extracts sorted unique safetensors shards" {
     try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"/tmp/evil.safetensors\"}}"));
     // a quote would end the shell word curl's URL is in
     try std.testing.expectError(error.UnsafeShardPath, parseShardIndex(alloc, "{\"weight_map\":{\"a\":\"a'$(id)'.safetensors\"}}"));
+}
+
+test "curl command carries stall bounds" {
+    const alloc = std.testing.allocator;
+    const c = try curlCmd(alloc, "a/b", "f", "d", "-s");
+    defer alloc.free(c);
+    try std.testing.expect(std.mem.indexOf(u8, c, "--connect-timeout 30") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c, "--speed-time") != null);
 }
 
 test "repo ids that could break out of the shell quoting are rejected" {

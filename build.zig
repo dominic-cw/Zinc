@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{
         .preferred_optimize_mode = .ReleaseFast,
     });
+    const strip = b.option(bool, "strip", "Strip debug symbols and skip debug compression for faster local builds") orelse false;
 
     const oracle_flags: []const []const u8 = &.{
         "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off",
@@ -19,6 +20,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
     });
     // the commit, for `zn bench model` records; "unknown" outside a git checkout
@@ -81,12 +83,13 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = true,
             .imports = &.{.{ .name = "zinc", .module = lib }},
         }),
     });
     // ELF: zlib-compress the debug sections (51 of 89 MB uncompressed); stack traces keep file:line
-    if (target.result.os.tag == .linux) exe.compress_debug_sections = .zlib;
+    if (target.result.os.tag == .linux and !strip) exe.compress_debug_sections = .zlib;
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -359,6 +362,10 @@ pub fn build(b: *std.Build) void {
     const nvcc80 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_80", "-O3" });
     nvcc80.addFileArg(b.path("src/gpu/matvec_sm80.cu"));
     nvcc80.addArgs(&.{ "-o", "src/gpu/matvec_sm80.ptx" });
+    // compute_120 (Blackwell+): 256-bit streaming loads/stores, wider dynamic-smem TC/GDN/expert tiles; loaded on cc >= 12.0
+    const nvcc120 = b.addSystemCommand(&.{ b.graph.environ_map.get("NVCC") orelse "nvcc", "-ptx", "-arch=compute_120", "-O3" });
+    nvcc120.addFileArg(b.path("src/gpu/matvec_sm120.cu"));
+    nvcc120.addArgs(&.{ "-o", "src/gpu/matvec_sm120.ptx" });
     // compute_61 (Pascal) and PTX ISA 6.4 for old drivers: CUDA 13 nvcc dropped sm_61, clang has it
     const env = b.graph.environ_map;
     const clang = b.addSystemCommand(&.{ env.get("CLANG") orelse "clang++", "-x", "cuda", "--cuda-device-only", "--cuda-gpu-arch=sm_61", "--cuda-feature=+ptx64", "-O3", "-S", "-Wno-unknown-cuda-version" });
@@ -371,9 +378,10 @@ pub fn build(b: *std.Build) void {
     clang.addFileInput(b.path("src/gpu/vision.cu"));
     clang.addFileInput(b.path("src/gpu/xexact.cuh"));
     clang.addArgs(&.{ "-o", "src/gpu/matvec_sm61.ptx" });
-    const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
+    const ptx = b.step("ptx", "Rebuild src/gpu/matvec.ptx, matvec_sm80.ptx, matvec_sm120.ptx (nvcc; NVCC=path) and matvec_sm61.ptx (clang++; CLANG, CUDA_PATH)");
     ptx.dependOn(&nvcc.step);
     ptx.dependOn(&nvcc80.step);
+    ptx.dependOn(&nvcc120.step);
     ptx.dependOn(&clang.step);
 
     // The SPIR-V is committed too; this rebuilds it with glslc (shaderc; GLSLC=path).
@@ -427,7 +435,7 @@ const Tests = struct {
         r.setName(b.fmt("test {s} ({s})", .{ c.name, x }));
         r.step.dependOn(after);
         r.setEnvironmentVariable("ZINC_TEST_TIER", x);
-        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE", "ZINC_VK_NO_DOT", "ZINC_VK_NO_COOP", "ZINC_VK_NO_IMPORT", "ZINC_VK_EAGER", "ZINC_VK_TRACE" }) |k|
+        for ([_][]const u8{ "ZINC_PTX", "ZINC_REQUIRE_GPU", "ZINC_TEST_VRAM_MIB", "ZINC_TEST_RUN", "ZINC_METAL", "ZINC_ISA", "ZINC_KERN_LIST", "ZINC_GPU", "ZINC_VK_DEVICE", "ZINC_VK_VALIDATE", "ZINC_VK_NO_DOT", "ZINC_VK_NO_COOP", "ZINC_VK_NO_IMPORT", "ZINC_VK_EAGER", "ZINC_VK_TRACE", "ZINC_VK_PROF", "ZINC_VK_PROF_SKIP", "ZINC_VK_ISA" }) |k|
             if (b.graph.environ_map.get(k)) |v| r.setEnvironmentVariable(k, v);
         const root = b.root.toString(b.allocator) catch @panic("oom");
         const tmp = b.fmt("{s}/.zig-cache/tmp", .{if (root.len == 0) "." else root});

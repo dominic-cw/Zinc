@@ -146,7 +146,8 @@ test "chain: the owner's backend first; when it is down, the keyless engines" {
     const down = try chain.search(a, testing.io, .{ .backend = .searxng, .url = "http://127.0.0.1:1" }, o, "zig", null);
     try testing.expectEqualStrings("DuckDuckGo", down.engine);
     try testing.expectEqualStrings("From DDG", down.hits[0].title);
-    try testing.expect(has(down.note, "SearXNG failed (ConnectionRefused); these are from DuckDuckGo"));
+    // DuckDuckGo and DuckDuckGo lite race concurrently, so a fast lite refusal may appear between the two notes
+    try testing.expect(has(down.note, "SearXNG failed (ConnectionRefused)") and has(down.note, "these are from DuckDuckGo"));
 }
 
 test "chain: an instance that answered (empty) is not marked dead; a refusing one is" {

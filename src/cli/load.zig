@@ -231,7 +231,7 @@ pub fn useExperts(io: std.Io, arena: std.mem.Allocator, ckpt: *engine.Checkpoint
 /// Map an experts file from `zn quant` and use it for every layer.
 /// Returns the file's bytes (its header identifies it, e.g. for cache keys).
 pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, out: *std.Io.Writer) ![]const u8 {
-    const mapped = ckpt.mapFile(io, path) catch |e| {
+    const mapped = ckpt.mapFileExperts(io, path) catch |e| {
         try out.print("zn: cannot open experts file '{s}' ({s})\n", .{ path, @errorName(e) });
         return e;
     };
@@ -279,6 +279,46 @@ fn expertsHeld() @import("../mem/mem.zig").Held {
     if (std.mem.eql(u8, experts_mode, "ram")) return .{ .bytes = if (copying) moved else experts_bytes.len, .note = "copied" };
     if (std.mem.eql(u8, experts_mode, "locked")) return .{ .bytes = experts_bytes.len, .anon = false, .note = "locked file pages" };
     return .{ .bytes = 0, .anon = false, .note = "file-mapped: the page cache" };
+}
+
+test "ledger: the experts probe, for a tier, a copy under way and done, locked and mapped pages" {
+    const w = engine.warm;
+    const saved = .{ engine.xtier.current, w.phase.load(.monotonic), w.done_bytes.load(.monotonic), experts_mode, experts_bytes };
+    defer {
+        engine.xtier.current = saved[0];
+        w.phase.store(saved[1], .monotonic);
+        w.done_bytes.store(saved[2], .monotonic);
+        experts_mode = saved[3];
+        experts_bytes = saved[4];
+    }
+    const file: [4096]u8 = @splat(0);
+    experts_bytes = &file;
+    engine.xtier.current = null;
+    w.phase.store(.idle, .monotonic);
+    // mapped: the page cache's, not zn's anonymous bytes
+    experts_mode = "mapped";
+    try std.testing.expectEqual(@as(u64, 0), expertsHeld().bytes);
+    try std.testing.expect(!expertsHeld().anon);
+    // locked file pages: all of them, not anonymous
+    experts_mode = "locked";
+    try std.testing.expectEqual(@as(u64, 4096), expertsHeld().bytes);
+    try std.testing.expect(!expertsHeld().anon);
+    // a copy: what has moved while it runs, then all of it (anonymous)
+    experts_mode = "ram";
+    w.done_bytes.store(1000, .monotonic);
+    w.phase.store(.experts, .monotonic);
+    try std.testing.expectEqual(@as(u64, 1000), expertsHeld().bytes);
+    try std.testing.expect(expertsHeld().anon);
+    w.phase.store(.done, .monotonic);
+    try std.testing.expectEqual(@as(u64, 4096), expertsHeld().bytes);
+    // a RAM tier: its resident bytes, capped by what a copy has moved so far
+    var t: engine.xtier.Tiers = .{ .layers = &.{}, .counts = &.{}, .pfcounts = &.{}, .score = &.{}, .hot = &.{}, .expert_bytes = &.{}, .budget = .init(0), .span = &.{}, .max_hot = 0 };
+    t.resident.store(3000, .monotonic);
+    engine.xtier.current = &t;
+    try std.testing.expectEqualStrings("RAM tier", expertsHeld().note);
+    try std.testing.expectEqual(@as(u64, 3000), expertsHeld().bytes);
+    w.phase.store(.pending, .monotonic);
+    try std.testing.expectEqual(@as(u64, 1000), expertsHeld().bytes);
 }
 
 /// serve and chat set it: the experts copy into RAM (or fault in under their lock) after

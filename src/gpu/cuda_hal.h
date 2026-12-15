@@ -31,6 +31,8 @@ int  zinc_cuda_device_count(void);
 bool zinc_cuda_set_device(int device_ordinal);
 void zinc_cuda_shutdown(void);
 bool zinc_cuda_dev_info(ZincDevInfo *out);
+/* 1: a display runs on this GPU (its kernel watchdog), 0: none, -1: unknown */
+int  zinc_cuda_display(void);
 bool zinc_cuda_mem_info(uint64_t *out_free, uint64_t *out_total);
 
 ZincDevPtr zinc_cuda_buf_alloc(size_t bytes);

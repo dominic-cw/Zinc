@@ -5,6 +5,7 @@
 //! differ from the CPU's in the last bits, so gen, kld and the benches start cold and their
 //! numbers do not depend on the last session. ZINC_XCACHE_SEED=0: off; =1: on everywhere.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const hal = @import("../gpu/hal.zig");
 const XCache = @import("xcache.zig").XCache;
 const bpx = @import("bpx.zig");
@@ -20,7 +21,7 @@ fn path(buf: []u8) ?[]const u8 {
         if (v[0] == '0') return null;
     } else if (variant == null) return null;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+    const home = std.mem.span(libc.getenv("HOME") orelse return null);
     return std.fmt.bufPrint(buf, "{s}/{s}/cache/xfreq-{x}.bin", .{ home, @import("../config.zig").dataDirName(io, home), variant orelse 0 }) catch null;
 }
 

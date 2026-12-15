@@ -33,13 +33,16 @@ pub const Features = struct {
     repeat_guard: bool,
     /// Doom guard: the agent loop stops a tool call that keeps failing (it adds a note).
     doom_guard: bool,
+    /// Harness turn (loop Env.harness): unknown/bad calls are counted and fed
+    /// back as tool errors; API turns route unknown names to the client.
+    harness: bool = false,
     /// Zinc's Qwen sampling defaults fill unset fields.
     zinc_defaults: bool,
 };
 
 pub fn features(t: Turn) Features {
     return switch (t.mode) {
-        .harness => .{ .zinc_prompt = true, .runtime_block = true, .builtin_tools = true, .tool_guard = true, .prefetch_urls = true, .read_ahead_drafts = true, .auto_compaction = true, .auto_thinking = true, .repeat_guard = true, .doom_guard = true, .zinc_defaults = true },
+        .harness => .{ .zinc_prompt = true, .runtime_block = true, .builtin_tools = true, .tool_guard = true, .prefetch_urls = true, .read_ahead_drafts = true, .auto_compaction = true, .auto_thinking = true, .repeat_guard = true, .doom_guard = true, .harness = true, .zinc_defaults = true },
         .api => .{
             .zinc_prompt = false,
             .runtime_block = false,

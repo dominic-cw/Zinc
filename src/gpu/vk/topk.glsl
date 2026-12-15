@@ -14,29 +14,7 @@ uint warpBallot(bool f) {
     return (gl_SubgroupInvocationID & 32) != 0 ? b.y : b.x;
 }
 
-// exclusive count of flag over the workgroup before this thread; total: the whole count
-uint scan(bool flag, out uint total) {
-    uint ln = TID.x & 31, w = TID.x >> 5;
-    uint m = warpBallot(flag);
-    if (ln == 0) ws[w] = bitCount(m);
-    barrier();
-    if (w == 0) {
-        uint v = ln < (BDIM.x >> 5) ? ws[ln] : 0, x = v;
-        for (uint o = 1; o < 32; o <<= 1) {
-            uint t = subgroupShuffleUp(x, o);
-            if (ln >= o) x += t;
-        }
-        ws[ln] = x - v;
-        if (ln == 31) ws[32] = x;
-    }
-    barrier();
-    uint r = ws[w] + bitCount(m & ((1u << ln) - 1));
-    total = ws[32];
-    barrier();
-    return r;
-}
-
-// exclusive sum of c over the workgroup before this thread; total: the whole sum
+// exclusive sum of per-thread count c over the workgroup; total: the whole sum
 uint scanc(uint c, out uint total) {
     uint ln = TID.x & 31, w = TID.x >> 5;
     uint x = c;
@@ -47,16 +25,16 @@ uint scanc(uint c, out uint total) {
     if (ln == 31) ws[w] = x;
     barrier();
     if (w == 0) {
-        uint v = ln < (BDIM.x >> 5) ? ws[ln] : 0, y = v;
+        uint v = ln < (BDIM.x >> 5) ? ws[ln] : 0, s = v;
         for (uint o = 1; o < 32; o <<= 1) {
-            uint t = subgroupShuffleUp(y, o);
-            if (ln >= o) y += t;
+            uint t = subgroupShuffleUp(s, o);
+            if (ln >= o) s += t;
         }
-        ws[ln] = y - v;
-        if (ln == 31) ws[32] = y;
+        ws[ln] = s - v;
+        if (ln == 31) ws[32] = s;
     }
     barrier();
-    uint r = ws[w] + x - c;
+    uint r = ws[w] + (x - c);
     total = ws[32];
     barrier();
     return r;
@@ -79,28 +57,25 @@ void topk(uint64_t scores, uint n, uint64_t sel, uint kb) {
             if ((k & mask) == pre) atomicAdd(hist[(k >> sh) & 255], 1u);
         }
         barrier();
-        // the bucket where the count from the top reaches need: lane l sums buckets
-        // 255 - 8l .. 248 - 8l, a scan finds the lane, which walks its eight (the bucket and
-        // count of the serial walk down from 255)
-        if (tid < 32) {
-            uint top = 255 - 8 * tid, loc = 0;
-            for (uint j = 0; j < 8; j++) loc += hist[top - j];
-            uint x = loc;
-            for (uint o = 1; o < 32; o <<= 1) {
-                uint t = subgroupShuffleUp(x, o);
-                if (tid >= o) x += t;
+        // warp 0 sums 8 buckets per lane from 255 down, scans across 32 lanes, then walks 8
+        if (tid < 32u) {
+            uint d0 = 255u - tid * 8u;
+            uint ls = 0u;
+            for (uint j = 0u; j < 8u; j++) ls += hist[d0 - j];
+            uint cum = ls;
+            for (uint o = 1u; o < 32u; o <<= 1) {
+                uint t = subgroupShuffleUp(cum, o);
+                if (tid >= o) cum += t;
             }
-            uint before = x - loc;
-            if (before < need && need <= before + loc) {
-                uint cum = before, d = top - 7;
-                for (uint j = 0; j < 8; j++) {
-                    if (cum + hist[top - j] >= need) {
-                        d = top - j;
-                        break;
-                    }
-                    cum += hist[top - j];
+            uint prev = cum - ls;
+            if ((prev < need && cum >= need) || (tid == 31u && cum < need)) {
+                uint acc = prev, d = d0;
+                for (uint j = 0u; j < 8u; j++) {
+                    d = d0 - j;
+                    if (acc + hist[d] >= need) break;
+                    acc += hist[d];
                 }
-                s_need = need - cum;
+                s_need = need - acc;
                 s_pre = pre | (d << sh);
             }
         }
@@ -110,26 +85,40 @@ void topk(uint64_t scores, uint n, uint64_t sel, uint kb) {
         mask |= 255u << sh;
         barrier();
     }
-    // in index order, four consecutive scores a thread a round (the same picks and order)
     uint outn = 0, eq_seen = 0;
-    for (uint base = 0; base < n; base += 4 * BDIM.x) {
-        uint i0 = base + 4 * tid, ne = 0, nt = 0, eq_tot, tk_tot;
-        bool gt[4], eq[4], take[4];
-        for (uint j = 0; j < 4; j++) {
-            uint i = i0 + j, k = i < n ? ad_ord(sc.v[i]) : 0;
-            gt[j] = i < n && k > pre;
-            eq[j] = i < n && k == pre;
-            ne += eq[j] ? 1u : 0u;
+    for (uint base = 0; base < n; base += BDIM.x * 4u) {
+        uint i0 = base + tid * 4u;
+        uint gt_m = 0u, eq_m = 0u, eq_c = 0u;
+        for (uint j = 0u; j < 4u; j++) {
+            uint i = i0 + j;
+            if (i < n) {
+                uint k = ad_ord(sc.v[i]);
+                if (k > pre) gt_m |= 1u << j;
+                else if (k == pre) {
+                    eq_m |= 1u << j;
+                    eq_c++;
+                }
+            }
         }
-        uint er = scanc(ne, eq_tot);
-        for (uint j = 0; j < 4; j++) {
-            take[j] = gt[j] || (eq[j] && eq_seen + er < need);
-            if (eq[j]) er++;
-            nt += take[j] ? 1u : 0u;
+        uint eq_tot, tk_tot;
+        uint er = scanc(eq_c, eq_tot);
+        uint tk_m = gt_m;
+        uint e_at = eq_seen + er;
+        for (uint j = 0u; j < 4u; j++) {
+            if (((eq_m >> j) & 1u) != 0u) {
+                if (e_at < need) tk_m |= 1u << j;
+                e_at++;
+            }
         }
-        uint tr = scanc(nt, tk_tot);
-        for (uint j = 0; j < 4; j++)
-            if (take[j]) so.v[outn + tr++] = i0 + j;
+        uint tk_c = bitCount(tk_m);
+        uint tr = scanc(tk_c, tk_tot);
+        uint w_at = outn + tr;
+        for (uint j = 0u; j < 4u; j++) {
+            if (((tk_m >> j) & 1u) != 0u) {
+                so.v[w_at] = i0 + j;
+                w_at++;
+            }
+        }
         outn += tk_tot;
         eq_seen += eq_tot;
     }

@@ -6,10 +6,10 @@
     .section .rodata
     .align 64
 .Lshuf_8x8:
-    .byte  8,4,0, 0x80,0x80,0x80,0x80,0x80,   9,5,1, 0x80,0x80,0x80,0x80,0x80
-    .byte 10,6,2, 0x80,0x80,0x80,0x80,0x80,  11,7,3, 0x80,0x80,0x80,0x80,0x80
-    .byte  8,4,0, 0x80,0x80,0x80,0x80,0x80,   9,5,1, 0x80,0x80,0x80,0x80,0x80
-    .byte 10,6,2, 0x80,0x80,0x80,0x80,0x80,  11,7,3, 0x80,0x80,0x80,0x80,0x80
+    .byte  8, 4, 0, 63,63,63,63,63,   9, 5, 1, 63,63,63,63,63
+    .byte 10, 6, 2, 63,63,63,63,63,  11, 7, 3, 63,63,63,63,63
+    .byte 20,16,12, 63,63,63,63,63,  21,17,13, 63,63,63,63,63
+    .byte 22,18,14, 63,63,63,63,63,  23,19,15, 63,63,63,63,63
 
     .align 8
 .Lbit_select:
@@ -29,24 +29,15 @@
     .type quarry_gemv_bp3_zen5_asm, @function
 
 .macro BP3_STEP4 p0, p1, p2, p3, off, act, a0, a1, a2, a3
-    vbroadcasti128  \off(\p0), %ymm0
-    vbroadcasti128  (\off+12)(\p0), %ymm4
-    vbroadcasti128  \off(\p1), %ymm1
-    vbroadcasti128  (\off+12)(\p1), %ymm5
-    vbroadcasti128  \off(\p2), %ymm2
-    vbroadcasti128  (\off+12)(\p2), %ymm6
-    vbroadcasti128  \off(\p3), %ymm3
-    vbroadcasti128  (\off+12)(\p3), %ymm7
+    vmovdqu8        \off(\p0), %zmm0{%k1}{z}
+    vmovdqu8        \off(\p1), %zmm1{%k1}{z}
+    vmovdqu8        \off(\p2), %zmm2{%k1}{z}
+    vmovdqu8        \off(\p3), %zmm3{%k1}{z}
 
-    vinserti64x4    $1, %ymm4, %zmm0, %zmm0
-    vinserti64x4    $1, %ymm5, %zmm1, %zmm1
-    vinserti64x4    $1, %ymm6, %zmm2, %zmm2
-    vinserti64x4    $1, %ymm7, %zmm3, %zmm3
-
-    vpshufb         %zmm16, %zmm0, %zmm0
-    vpshufb         %zmm16, %zmm1, %zmm1
-    vpshufb         %zmm16, %zmm2, %zmm2
-    vpshufb         %zmm16, %zmm3, %zmm3
+    vpermb          %zmm0, %zmm16, %zmm0
+    vpermb          %zmm1, %zmm16, %zmm1
+    vpermb          %zmm2, %zmm16, %zmm2
+    vpermb          %zmm3, %zmm16, %zmm3
 
     vgf2p8affineqb  $0, %zmm0, %zmm17, %zmm0
     vgf2p8affineqb  $0, %zmm1, %zmm17, %zmm1
@@ -133,6 +124,8 @@ quarry_gemv_bp3_zen5_asm:
     vmovdqa64    .Lev_idx(%rip), %zmm30
     vmovdqa64    .Lod_idx(%rip), %zmm19
     vmovdqa64    .Ldup_idx(%rip), %zmm31
+    movl    $0xffffff, %eax
+    kmovd   %eax, %k1
 
     xorl    %eax, %eax
     movq    %rax, 72(%rsp)      // rt = 0
@@ -170,6 +163,14 @@ quarry_gemv_bp3_zen5_asm:
 
     .align 16
 .Ltile4_g:
+    prefetcht0   384(%r8)
+    prefetcht0   384(%r9)
+    prefetcht0   384(%r10)
+    prefetcht0   384(%r11)
+    prefetcht0   576(%r8)
+    prefetcht0   576(%r9)
+    prefetcht0   576(%r10)
+    prefetcht0   576(%r11)
     vpxord  %zmm20, %zmm20, %zmm20
     vpxord  %zmm21, %zmm21, %zmm21
     vpxord  %zmm22, %zmm22, %zmm22
@@ -279,10 +280,8 @@ quarry_gemv_bp3_zen5_asm:
     movq    %r8, %r10
 .Ltail_s:
     vpbroadcastq (%rsi, %rcx, 8), %zmm18
-    vbroadcasti128  0(%r10), %ymm0
-    vbroadcasti128  12(%r10), %ymm1
-    vinserti64x4    $1, %ymm1, %zmm0, %zmm0
-    vpshufb         %zmm16, %zmm0, %zmm0
+    vmovdqu8        0(%r10), %zmm0{%k1}{z}
+    vpermb          %zmm0, %zmm16, %zmm0
     vgf2p8affineqb  $0, %zmm0, %zmm17, %zmm0
     vpdpbusd        %zmm18, %zmm0, %zmm20
     addq    $24, %r10
@@ -291,10 +290,8 @@ quarry_gemv_bp3_zen5_asm:
     jb      .Ltail_s
 .Ltail_s2:
     vpbroadcastq (%rsi, %rcx, 8), %zmm18
-    vbroadcasti128  0(%r10), %ymm0
-    vbroadcasti128  12(%r10), %ymm1
-    vinserti64x4    $1, %ymm1, %zmm0, %zmm0
-    vpshufb         %zmm16, %zmm0, %zmm0
+    vmovdqu8        0(%r10), %zmm0{%k1}{z}
+    vpermb          %zmm0, %zmm16, %zmm0
     vgf2p8affineqb  $0, %zmm0, %zmm17, %zmm0
     vpdpbusd        %zmm18, %zmm0, %zmm8
     addq    $24, %r10

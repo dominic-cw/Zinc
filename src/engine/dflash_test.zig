@@ -12,6 +12,7 @@ const Taps = @import("taps.zig").Taps;
 const spec = @import("spec.zig");
 const Mix = @import("spec_mix.zig").Mix;
 const tiny = @import("testdata.zig");
+const mem = @import("../mem/mem.zig");
 
 const targets = [_]usize{ 1, 3 };
 
@@ -144,7 +145,14 @@ test "the DFlash2 drafter on the GPU (BF16 weights) matches the CPU one, across 
     const dev = try tinyDrafter(a, &model);
     defer dev.deinit();
     dev.bf16 = true; // the drafter's matrices as stored: only the float order differs
+    const un0 = mem.vram.getPtrConst(.untagged).taken.load(.monotonic);
+    const tr0 = mem.vram.getPtrConst(.trunk).taken.load(.monotonic);
+    const mtp0 = mem.vram.getPtrConst(.mtp).get();
     try dev.useGpu(gpu);
+    // the ledger: the drafter's matrices and buffers are `mtp` (where the plan has them)
+    try testing.expectEqual(un0, mem.vram.getPtrConst(.untagged).taken.load(.monotonic));
+    try testing.expectEqual(tr0, mem.vram.getPtrConst(.trunk).taken.load(.monotonic));
+    try testing.expect(mem.vram.getPtrConst(.mtp).get() > mtp0);
 
     var prng = std.Random.DefaultPrng.init(7);
     const rng = prng.random();

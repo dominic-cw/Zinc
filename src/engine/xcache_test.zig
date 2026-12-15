@@ -364,6 +364,52 @@ test "the hits and the CPU's rows sum on the GPU in routing order, as the CPU su
     }
 }
 
+test "runEach and sumMixed upload from the pinned ring, in one graph segment (audit D2)" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!@import("../gpu/hal.zig").Backend.graphsAvailable()) return error.SkipZigTest;
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 1, H, I, 0, 8, .{})).?;
+    defer x.deinit();
+    try testing.expect(x.putr.host_ptr != null); // the ring took mixbuf/table/wts
+    const yd = try gpu.allocF32(H);
+    defer gpu.freeDev(yd);
+    const dx = try gpu.allocF32(H);
+    defer gpu.freeDev(dx);
+    var xv: [H]f32 = undefined;
+    for (&xv, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 13)) - 6);
+    try gpu.put(dx, &xv);
+    const q = try x.quantIn(dx);
+    var cpu: [H]f32 = undefined;
+    for (&cpu, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 7)) - 3);
+    gpu.graphs_on = true;
+    defer gpu.graphs_on = false;
+    // each pass a token, as devstep runs them: beginToken re-arms D3's once-a-token
+    // fills wait (fillsReady), which cuts a segment at the first pool reader
+    x.beginToken();
+    gpu.stepBegin();
+    try x.runEach(&.{}, q[0], q[1]);
+    try x.sumMixed(&.{xcache.XCache.miss_bit | 0}, &.{0.5}, &cpu, yd);
+    try gpu.segEnd();
+    try gpu.segEnd(); // the pageable path would have cut a segment per put: no replay yet
+    const r0 = gpu.rerecords;
+    x.beginToken();
+    gpu.stepBegin();
+    try x.runEach(&.{}, q[0], q[1]);
+    // another token's miss count (two CPU rows, the second weighted 0): same graph
+    var cpu2: [2 * H]f32 = undefined;
+    @memcpy(cpu2[0..H], &cpu);
+    @memcpy(cpu2[H..], &cpu);
+    try x.sumMixed(&.{ xcache.XCache.miss_bit | 0, xcache.XCache.miss_bit | 1 }, &.{ 0.5, 0 }, &cpu2, yd);
+    try gpu.segEnd();
+    try testing.expectEqual(r0, gpu.rerecords); // replayed, not re-recorded
+    try testing.expect(gpu.replays > 0);
+    var got: [H]f32 = undefined;
+    try gpu.get(&got, yd);
+    for (&got, &cpu) |*g, cv| g.* = g.* - 0.5 * cv;
+    for (got) |g| try testing.expectEqual(@as(f32, 0), g);
+}
+
 test "routeRows: table/wts are sized at init and never move (plain graphs keep their signatures)" {
     const gpa = testing.allocator;
     const gpu = try gpuOrSkip();
@@ -425,6 +471,121 @@ test "the cache's silu is the CPU's bit for bit, out to the clamps" {
         try gpu.get(&got, x.as);
         for (g, got) |v, s| try testing.expectEqual(@as(u32, @bitCast(@abs(silu(v)) / 127)), @as(u32, @bitCast(s)));
     }
+}
+
+test "a fill lands before its first hit kernel reads it, bit for bit (D3)" {
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xd3f11);
+    const rnd = prng.random();
+    var gus: [2]bp3.Bp3Matrix = undefined;
+    var dns: [2]q4.Q4Matrix = undefined;
+    for (0..2) |e| {
+        const wg = try a.alloc(f32, 2 * I * H);
+        for (wg) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const wd = try a.alloc(f32, H * I);
+        for (wd) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gs = try a.alignedAlloc(u16, .@"64", 2 * I * (H / 128));
+        _ = bpx.quantExpert(null, .{ .enc = .f32, .rows = 2 * I, .cols = H, .data = std.mem.sliceAsBytes(wg) }, 0, 2 * I, 3, null, gd, gs);
+        const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alignedAlloc(u16, .@"64", H * (I / 128));
+        _ = bpx.quantExpert(null, .{ .enc = .f32, .rows = H, .cols = I, .data = std.mem.sliceAsBytes(wd) }, 0, H, 4, null, dd, ds);
+        gus[e] = .{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null };
+        dns[e] = .{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null };
+    }
+    var xg: [2]bpx.XMat = undefined;
+    var xd: [2]bpx.XMat = undefined;
+    for (0..2) |e| {
+        xg[e] = .ofBp3(gus[e]);
+        xd[e] = .ofQ4(dns[e]);
+    }
+    const bp: bpx.Layer = .{ .gu = &xg, .dn = &xd };
+    const slot_bytes = xcache.XCache.slotBytes(H, I);
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 2, H, I, 2 * slot_bytes, 8, .{ .policy = .lru2, .fills = 2 })).?;
+    defer x.deinit();
+    x.beginToken();
+    for (0..2) |e| {
+        try x.missed(0, e, bp);
+        try x.missed(0, e, bp);
+    }
+    try x.flushFills();
+    // the fills must be left in flight on a side stream (D3), unwatched until a pool reader waits
+    try testing.expect(x.fstream != null and x.fdone != null); // a compile error on the old main-stream code
+    try testing.expect(!x.fills_waited);
+    x.setLayer(bp);
+    const dx = try gpu.allocF32(H);
+    defer gpu.freeDev(dx);
+    var xv: [H]f32 = undefined;
+    for (&xv) |*v| v.* = rnd.floatNorm(f32);
+    try gpu.put(dx, &xv);
+    const q = try x.quantIn(dx);
+    var y: [H]f32 = undefined;
+    for (0..2) |e| {
+        try x.run(&.{x.lookup(0, e).?}, &.{1}, q[0], q[1]);
+        try gpu.get(&y, x.yg);
+        // the CPU oracle on the same bytes: a raced fill reads as garbage and fails here
+        var cpu: [H]f32 = undefined;
+        cpuExpert(&gus[e], &dns[e], &xv, &cpu);
+        try testing.expectEqualSlices(u32, @ptrCast(&cpu), @ptrCast(&y));
+    }
+    try testing.expect(x.fills_waited); // set only by the wait in hitKernels: without the fill stream there is nothing to wait on
+}
+
+test "fills on every other token leave the step's graphs replaying (D3)" {
+    const hal = @import("../gpu/hal.zig");
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!hal.Backend.graphsAvailable()) return error.SkipZigTest;
+    gpu.act8 = true;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // two experts of zeros taking one slot in turn; an empty hit table: the kernels launch
+    // as a round's do, and nothing reads a slot
+    var xg: [2]bpx.XMat = undefined;
+    var xd: [2]bpx.XMat = undefined;
+    for (&xg, &xd) |*g, *d| {
+        const gd = try a.alloc(u8, 2 * I / 8 * (H / 128) * bp3.tile_bytes);
+        const gs = try a.alignedAlloc(u16, .@"64", 2 * I * (H / 128));
+        const dd = try a.alloc(u8, H / 8 * (I / 128) * q4.tile_bytes);
+        const ds = try a.alignedAlloc(u16, .@"64", H * (I / 128));
+        for ([_][]u8{ gd, std.mem.sliceAsBytes(gs), dd, std.mem.sliceAsBytes(ds) }) |b| @memset(b, 0);
+        g.* = .ofBp3(.{ .rows = 2 * I, .cols = H, .n_groups = H / 128, .n_row_tiles = 2 * I / 8, .planes = gd.ptr, .scales_f16 = gs.ptr, .zeros_f16 = null });
+        d.* = .ofQ4(.{ .rows = H, .cols = I, .n_groups = I / 128, .n_row_tiles = H / 8, .nibbles = dd.ptr, .scales_f16 = ds.ptr, .zeros_f16 = null });
+    }
+    const bp: bpx.Layer = .{ .gu = &xg, .dn = &xd };
+    const x = (try xcache.XCache.init(gpa, gpu, 1, 2, H, I, xcache.XCache.slotBytes(H, I), 8, .{ .policy = .lru2, .fills = 1 })).?;
+    defer x.deinit();
+    x.setLayer(bp);
+    var none: [1 + xcache.max_hits]f32 = @splat(0);
+    try gpu.put(x.table, &none);
+    const dx = try gpu.allocF32(H);
+    defer gpu.freeDev(dx);
+    var xv: [H]f32 = @splat(0);
+    try gpu.put(dx, &xv);
+    gpu.graphs_on = true;
+    defer gpu.graphs_on = false;
+    defer gpu.segAbort();
+    for (0..8) |t| {
+        gpu.stepBegin();
+        x.beginToken();
+        const q = try x.quantIn(dx); // opens the segment (a rotated round's rowX does too)
+        try x.hitsRow(x.pool, x.table, q[0], q[1], x.yk); // the token's first pool reader, inside it
+        try gpu.segEnd();
+        if (t % 2 == 1) for (0..2) |_| try x.missed(0, t / 2 % 2, bp); // a fill after odd tokens
+        try x.flushFills();
+    }
+    try hal.Backend.syncStream(gpu.stream);
+    try testing.expectEqual(@as(u64, 4), x.s.fills);
+    try testing.expectEqual(@as(u64, 0), gpu.rerecords); // a cut only after fills moved the segments
+    try testing.expect(gpu.replays > 0 and !gpu.failed);
 }
 
 test "tcq3 layers stay off the VRAM cache (the CPU runs them)" {

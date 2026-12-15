@@ -14,6 +14,7 @@ const moe = @import("moe.zig");
 const groupRms = @import("math.zig").groupRms;
 const Config = @import("config.zig").Config;
 const now = @import("gpu.zig").Gpu.now;
+const ttft = @import("ttft.zig");
 
 /// Per-chunk activations, [n][dim] each.
 pub const Chunk = struct {
@@ -98,6 +99,11 @@ pub const Sink = struct {
 /// `streams`, if set, gets each token's final HC streams ([n][hidden * hc_count]); `sink`
 /// gets them a chunk at a time.
 pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits: ?[]f32, streams: ?[]f32, sink: ?Sink) !void {
+    const t_chunk = ttft.now();
+    defer ttft.add(.chunks, t_chunk);
+    const pstart = st.prof;
+    const bstart = if (st.gpu) |g| g.busy_ns else 0;
+    defer ttft.addProf(.{ bstart, pstart.attn, pstart.gdn, pstart.ple, pstart.hyper, pstart.moe }, st.prof, if (st.gpu) |g| g.busy_ns else 0);
     const rt = @import("route_trace.zig");
     const was = rt.prefill;
     rt.prefill = true;
@@ -130,6 +136,7 @@ pub fn run(m: *const Model, st: *State, tokens: []const u32, per: usize, logits:
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
     var ch = try Chunk.init(arena.allocator(), m, @min(tokens.len, per));
+    ch.mb.prefill = true; // xtier: a real prefill chunk, off the decode decay clock
 
     const own = st.streams;
     defer st.streams = own;

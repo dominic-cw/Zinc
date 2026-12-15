@@ -8,6 +8,9 @@ const hal = @import("../gpu/hal.zig");
 const B = hal.Backend;
 const Gpu = @import("gpu.zig").Gpu;
 const Config = @import("config.zig").Config;
+const AttnState = @import("attn.zig").AttnState;
+const State = @import("state.zig").State;
+const math = @import("math.zig");
 const Rows = @import("../kv/pages.zig").Rows;
 const Ptr = hal.DevPtr;
 
@@ -29,6 +32,8 @@ pub const PfSel = struct {
     s: Ptr = 0, // [tb][cap/gsz]
     sel: Ptr = 0, // [n_cap][kb]
     f: [2]hal.Func = @splat(null),
+    f_idx: hal.Func = null, // k_pf_idxprep
+    f_grp: hal.Func = null, // k_pf_grp
     ih: usize,
     D: usize,
     gsz: usize,
@@ -65,7 +70,7 @@ pub const PfSel = struct {
         for (c.layer_kinds) |k| n_attn += @intFromBool(k == .indexed_attention);
         if (n_attn == 0 or c.idx_budget / c.idx_group > 1 << 16) return null;
         const need = bytes(c, n_attn, cap, n);
-        if (need + reserve > gpu.freeVram()) {
+        if (need + reserve > @import("placement.zig").avail(gpu)) {
             // the adaptive VRAM planner may give cache VRAM back (as for prefill's expert ring)
             const p = @import("xpf.zig").planner orelse return null;
             if (p(need, need) < need) return null;
@@ -73,7 +78,7 @@ pub const PfSel = struct {
         var f: [2]hal.Func = undefined;
         for (&f, [_][*:0]const u8{ "k_pf_score", "k_pf_topk" }) |*p, name| p.* = gpu.func(name) catch return null;
         const x = try gpa.create(PfSel);
-        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .keys = &.{}, .have = &.{}, .last = &.{}, .cap = cap, .n_cap = n, .tb = subBatch(c, cap, n), .f = f, .ih = c.idx_heads, .D = c.idx_head_dim, .gsz = c.idx_group, .kb = c.idx_budget / c.idx_group };
+        x.* = .{ .gpa = gpa, .gpu = gpu, .lix = &.{}, .keys = &.{}, .have = &.{}, .last = &.{}, .cap = cap, .n_cap = n, .tb = subBatch(c, cap, n), .f = f, .f_idx = gpu.func("k_pf_idxprep") catch null, .f_grp = gpu.func("k_pf_grp") catch null, .ih = c.idx_heads, .D = c.idx_head_dim, .gsz = c.idx_group, .kb = c.idx_budget / c.idx_group };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, c.layer_kinds.len);
         var i: i32 = 0;
@@ -108,7 +113,7 @@ pub const PfSel = struct {
     /// slot's copy if it is st's and big enough (its keys checked), else a new one or null.
     pub fn take(slot: *?*PfSel, gpa: std.mem.Allocator, gpu: *Gpu, c: *const Config, st: *const anyopaque, cap: usize, n: usize) !?*PfSel {
         if (slot.*) |x| {
-            if (x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu) return x;
+            if (x.serves(st, gpu, cap, n)) return x;
             x.deinit();
             slot.* = null;
         }
@@ -116,6 +121,19 @@ pub const PfSel = struct {
         x.owner = st;
         slot.* = x;
         return x;
+    }
+
+    fn serves(x: *const PfSel, st: *const anyopaque, gpu: *const Gpu, cap: usize, n: usize) bool {
+        return x.owner == st and x.cap >= cap and x.n_cap >= n and x.gpu == gpu;
+    }
+
+    /// VRAM take() has yet to get: null when off or slot's copy serves (nothing made),
+    /// else a new one less the old it frees first (0 when the old was larger).
+    pub fn takeBytes(slot: ?*const PfSel, st: *const anyopaque, gpu: *const Gpu, c: *const Config, n_attn: usize, cap: usize, n: usize) ?u64 {
+        if (!on() or n_attn == 0 or c.idx_budget / c.idx_group > 1 << 16) return null;
+        const new = bytes(c, n_attn, cap, n);
+        const x = slot orelse return new;
+        return if (x.serves(st, gpu, cap, n)) null else new -| bytes(c, n_attn, x.cap, x.n_cap);
     }
 
     pub fn has(x: *const PfSel, li: usize) bool {
@@ -148,6 +166,12 @@ pub const PfSel = struct {
         try x.keysUp(ix, groups);
         const id = (x.ih + 1) * x.D;
         try B.upload(x.iq + from * id * 4, std.mem.sliceAsBytes(iq[from * id ..][0 .. cnt * id]), gpu.stream);
+        try x.launchSelect(ix, p0, from, cnt);
+    }
+
+    fn launchSelect(x: *PfSel, ix: usize, p0: usize, from: usize, cnt: usize) !void {
+        const gpu = x.gpu;
+        const id = (x.ih + 1) * x.D;
         const G = groupsCap0(x);
         var t0: usize = 0;
         while (t0 < cnt) : (t0 += x.tb) {
@@ -173,6 +197,147 @@ pub const PfSel = struct {
             var se = x.sel + (from + t0) * x.kb * 4;
             var p2 = [_]?*anyopaque{ &s, &ld, &se, &first, &gs, &kb };
             try gpu.launch(x.f[1], .{ nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p2);
+        }
+    }
+
+    pub fn canGpuPrep(x: *const PfSel, rot: usize) bool {
+        return x.f_idx != null and x.f_grp != null and !hal.metal and x.D <= 256 and rot <= x.D;
+    }
+
+    pub const GpuPrepInfo = struct { t_cur: usize, n_full: usize, g_base: usize, completed_tail: bool };
+
+    /// GPU indexer prep + selection directly from device b.pi (no iq host round-trip).
+    /// Leaves host AttnState untouched until fetchGroupsHost commits the chunk.
+    pub fn prepAndSelectDev(
+        x: *PfSel,
+        li: usize,
+        as: *const AttnState,
+        p0: usize,
+        n: usize,
+        pi: Ptr,
+        tab_dev: Ptr,
+        iq_nrm_dev: Ptr,
+        ik_nrm_dev: Ptr,
+        iq_norm: []const f32,
+        ik_norm: []const f32,
+        rot_in: u32,
+        eps_in: f32,
+        st: *State,
+        tmp_pi: []f32,
+    ) !GpuPrepInfo {
+        const ix: usize = @intCast(x.lix[li]);
+        std.debug.assert(n <= x.n_cap and p0 + n <= x.cap);
+        calls += 1;
+        const gpu = x.gpu;
+        try gpu.segEnd();
+        try B.upload(iq_nrm_dev, std.mem.sliceAsBytes(iq_norm[0..x.D]), gpu.stream);
+        try B.upload(ik_nrm_dev, std.mem.sliceAsBytes(ik_norm[0..x.D]), gpu.stream);
+        {
+            var p_pi = pi;
+            var p_tb = tab_dev;
+            var p_iqn = iq_nrm_dev;
+            var p_iq = x.iq;
+            var ih: u32 = @intCast(x.ih);
+            var D: u32 = @intCast(x.D);
+            var rot = rot_in;
+            var eps = eps_in;
+            var pa = [_]?*anyopaque{ &p_pi, &p_tb, &p_iqn, &p_iq, &ih, &D, &rot, &eps };
+            try gpu.launch(x.f_idx.?, .{ @intCast(n), ih, 1 }, .{ @intCast(@min(256, x.D)), 1, 1 }, 0, &pa);
+        }
+        try x.keysUp(ix, &as.groups);
+        var t_cur: usize = 0;
+        var g_base = as.groups.len;
+        var completed_tail = false;
+        if (as.tail_n > 0 and as.tail_n + n >= x.gsz) {
+            const take_n = x.gsz - as.tail_n;
+            const id = (x.ih + 1) * x.D;
+            var tail_buf: [256]f32 = undefined;
+            const tb = tail_buf[0..x.D];
+            @memcpy(tb, as.tail[0..x.D]);
+            try gpu.get(tmp_pi[0 .. take_n * id], pi);
+            for (0..take_n) |dt| {
+                for (tb, tmp_pi[dt * id + x.ih * x.D ..][0..x.D]) |*dst, kv| dst.* += kv;
+            }
+            const inv_g = 1.0 / @as(f32, @floatFromInt(x.gsz));
+            for (tb) |*v| v.* *= inv_g;
+            math.rmsNorm(tb, ik_norm, eps_in);
+            st.ropeAt(as.tail_pos3, st.cos2, st.sin2);
+            math.rotate(tb[0..rot_in], st.cos2, st.sin2);
+            try B.upload(x.keys[ix] + g_base * x.D * 4, std.mem.sliceAsBytes(tb), gpu.stream);
+            g_base += 1;
+            x.have[ix] = g_base;
+            t_cur = take_n;
+            completed_tail = true;
+        }
+        const n_full = if (as.tail_n > 0 and !completed_tail) 0 else (n - t_cur) / x.gsz;
+        if (n_full > 0) {
+            var p_pi = pi;
+            var p_tb = tab_dev;
+            var p_ikn = ik_nrm_dev;
+            var p_keys = x.keys[ix] + g_base * x.D * 4;
+            var tc: u32 = @intCast(t_cur);
+            var ih: u32 = @intCast(x.ih);
+            var D: u32 = @intCast(x.D);
+            var rot = rot_in;
+            var gsz: u32 = @intCast(x.gsz);
+            var eps = eps_in;
+            var pa = [_]?*anyopaque{ &p_pi, &p_tb, &p_ikn, &p_keys, &tc, &ih, &D, &rot, &gsz, &eps };
+            try gpu.launch(x.f_grp.?, .{ @intCast(n_full), 1, 1 }, .{ @intCast(@min(256, x.D)), 1, 1 }, 0, &pa);
+            x.have[ix] = g_base + n_full;
+        }
+        try x.launchSelect(ix, p0, 0, n);
+        return .{ .t_cur = t_cur, .n_full = n_full, .g_base = g_base, .completed_tail = completed_tail };
+    }
+
+    /// Download compact new group keys (~32 KB for 4K tok) and any trailing tail (<gsz tokens) into host AttnState.
+    pub fn fetchGroupsHost(
+        x: *PfSel,
+        li: usize,
+        as: *AttnState,
+        alloc: std.mem.Allocator,
+        p0: usize,
+        n: usize,
+        pi: Ptr,
+        st: *const State,
+        info: GpuPrepInfo,
+        tmp_pi: []f32,
+    ) !void {
+        const ix: usize = @intCast(x.lix[li]);
+        const n_new = info.n_full + @intFromBool(info.completed_tail);
+        if (n_new > 0) {
+            try x.gpu.segEnd();
+            try B.syncStream(x.gpu.stream);
+            const dl_base = info.g_base - @intFromBool(info.completed_tail);
+            // claim room first; a failure leaves the host groups and tail untouched
+            try as.groups.reserve(alloc, (dl_base + n_new + as.groups.pageRows() - 1) >> as.groups.shift);
+            errdefer as.groups.truncate(dl_base);
+            for (0..n_new) |_| _ = try as.groups.put(alloc, as.groups.len);
+            const rb = x.D * 4;
+            var g: usize = 0;
+            while (g < n_new) {
+                const row_i = dl_base + g;
+                const end = @min(dl_base + n_new, ((row_i >> as.groups.shift) + 1) << as.groups.shift);
+                const cnt = end - row_i;
+                try B.download(as.groups.rowMut(row_i).ptr[0 .. cnt * rb], x.keys[ix] + row_i * rb, x.gpu.stream);
+                g += cnt;
+            }
+            try B.syncStream(x.gpu.stream);
+            @memcpy(std.mem.sliceAsBytes(x.last[ix * x.D ..][0..x.D]), as.groups.row(as.groups.len - 1));
+        }
+        if (info.completed_tail) {
+            @memset(as.tail, 0.0);
+            as.tail_n = 0;
+        }
+        const rem_start = info.t_cur + info.n_full * x.gsz;
+        if (rem_start < n) {
+            const rem = n - rem_start;
+            const id = (x.ih + 1) * x.D;
+            try x.gpu.get(tmp_pi[0 .. rem * id], pi + rem_start * id * 4);
+            if (as.tail_n == 0) as.tail_pos3 = st.pos3(p0 + rem_start);
+            for (0..rem) |dt| {
+                for (as.tail, tmp_pi[dt * id + x.ih * x.D ..][0..x.D]) |*dst, kv| dst.* += kv;
+                as.tail_n += 1;
+            }
         }
     }
 

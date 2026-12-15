@@ -68,6 +68,12 @@ pub const Rows = struct {
         return (r.pages.items[t >> r.shift] + (t & (r.pageRows() - 1)) * r.row_bytes)[0..r.row_bytes];
     }
 
+    /// Mutable row t after `put` has claimed its page for this table.
+    pub fn rowMut(r: *Rows, t: usize) []u8 {
+        std.debug.assert(t < r.len);
+        return (r.pages.items[t >> r.shift] + (t & (r.pageRows() - 1)) * r.row_bytes)[0..r.row_bytes];
+    }
+
     /// Page i's rows below len.
     pub fn used(r: *const Rows, i: usize) []const u8 {
         return r.pages.items[i][0 .. @min(r.pageRows(), r.len - i * r.pageRows()) * r.row_bytes];

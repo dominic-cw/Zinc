@@ -58,6 +58,8 @@ static struct {
     CUresult (*cuModuleLoadData)(void **, const void *);
     CUresult (*cuModuleUnload)(void *);
     CUresult (*cuModuleGetFunction)(void **, void *, const char *);
+    CUresult (*cuFuncGetAttribute)(int *, int, void *);
+    CUresult (*cuFuncSetAttribute)(void *, int, int);
     CUresult (*cuLaunchKernel)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
     CUresult (*cuStreamBeginCapture)(void *, int);
     CUresult (*cuStreamEndCapture)(void *, void **);
@@ -142,6 +144,8 @@ bool zinc_cuda_init(int device_ordinal) {
         G.cuModuleLoadData          = dlsym(G.lib, "cuModuleLoadData");
         G.cuModuleUnload            = dlsym(G.lib, "cuModuleUnload");
         G.cuModuleGetFunction       = dlsym(G.lib, "cuModuleGetFunction");
+        G.cuFuncGetAttribute        = dlsym(G.lib, "cuFuncGetAttribute");
+        G.cuFuncSetAttribute        = dlsym(G.lib, "cuFuncSetAttribute");
         G.cuLaunchKernel            = dlsym(G.lib, "cuLaunchKernel");
         G.cuStreamBeginCapture      = dlsym(G.lib, "cuStreamBeginCapture_v2");
         G.cuStreamEndCapture        = dlsym(G.lib, "cuStreamEndCapture");
@@ -270,6 +274,13 @@ bool zinc_cuda_dev_info_at(int ordinal, ZincDevInfo *out) {
     if (mine && G.cuCtxDestroy) G.cuCtxDestroy(ctx);
     if (G.ctx && G.cuCtxSetCurrent && G.cuCtxSetCurrent(G.ctxs[cur]) == 0) tl_ctx = G.ctxs[cur];
     return true;
+}
+
+int zinc_cuda_display(void) {
+    bind();
+    int v = -1; // CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT: a display's watchdog
+    if (!G.ready || !G.cuDeviceGetAttribute || G.cuDeviceGetAttribute(&v, 17, G.dev) != 0) return -1;
+    return v;
 }
 
 ZincDevPtr zinc_cuda_buf_alloc(size_t bytes) {
@@ -533,16 +544,53 @@ ZincModule zinc_cuda_load_ptx(const char *ptx_src) {
     return G.cuModuleLoadData(&mod, ptx_src) == 0 ? mod : nullptr;
 }
 
+static struct { void *fn; uint32_t cap; } smem_caps[32];
+static uint32_t smem_caps_n = 0;
+
 void zinc_cuda_unload_module(ZincModule mod) {
     bind();
-    if (G.ready && G.cuModuleUnload && mod) G.cuModuleUnload(mod);
+    if (G.ready && G.cuModuleUnload && mod) {
+        G.cuModuleUnload(mod);
+        smem_caps_n = 0;
+    }
 }
 
 ZincFunc zinc_cuda_get_func(ZincModule mod, const char *name) {
     bind();
     void *fn = nullptr;
     if (!G.ready || !G.cuModuleGetFunction || !mod || !name) return nullptr;
-    return G.cuModuleGetFunction(&fn, mod, name) == 0 ? fn : nullptr;
+    if (G.cuModuleGetFunction(&fn, mod, name) != 0) return nullptr;
+    if (G.cuFuncGetAttribute && G.cuFuncSetAttribute) {
+        int smem = 0;
+        /* CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1, PREFERRED_SHARED_MEMORY_CARVEOUT = 9, MAX_SHARED = 100 */
+        if (G.cuFuncGetAttribute(&smem, 1, fn) == 0 && smem > 49152) {
+            (void)G.cuFuncSetAttribute(fn, 9, 100);
+        }
+    }
+    return fn;
+}
+
+static void ensure_dynamic_smem(void *fn, uint32_t smem_bytes) {
+    if (smem_bytes <= 49152 || !G.cuFuncSetAttribute) return;
+    for (uint32_t i = 0; i < smem_caps_n; i++) {
+        if (smem_caps[i].fn == fn) {
+            if (smem_caps[i].cap >= smem_bytes) return;
+            /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8, PREFERRED_SHARED_MEMORY_CARVEOUT = 9 */
+            if (G.cuFuncSetAttribute(fn, 8, (int)smem_bytes) == 0) {
+                (void)G.cuFuncSetAttribute(fn, 9, 100);
+                smem_caps[i].cap = smem_bytes;
+            }
+            return;
+        }
+    }
+    if (G.cuFuncSetAttribute(fn, 8, (int)smem_bytes) == 0) {
+        (void)G.cuFuncSetAttribute(fn, 9, 100);
+        if (smem_caps_n < 32) {
+            smem_caps[smem_caps_n].fn = fn;
+            smem_caps[smem_caps_n].cap = smem_bytes;
+            smem_caps_n++;
+        }
+    }
 }
 
 bool zinc_cuda_launch(ZincFunc fn,
@@ -552,6 +600,7 @@ bool zinc_cuda_launch(ZincFunc fn,
                        void **kernel_params) {
     bind();
     if (!G.ready || !G.cuLaunchKernel || !fn) return false;
+    if (smem_bytes > 49152) ensure_dynamic_smem(fn, smem_bytes);
     CUresult r = G.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, kernel_params, nullptr);
     if (r != 0) note_err("launch", r);
     return r == 0;

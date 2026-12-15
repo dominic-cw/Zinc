@@ -160,11 +160,14 @@ test "guard: missingNames names only the assumed features the fake CPU lacks" {
     var buf: [256]u8 = undefined;
     const full = std.Target.x86.featureSet(&.{ .avx2, .f16c, .avx512f, .avx512bw, .avx512vnni, .gfni });
     // fake CPU: everything except avx512bw (leaf7 ebx bit30) and gfni (ecx bit8)
-    const snap: Snap = blk: {
-        var s = nativeSnap();
-        s.l7_ebx &= ~(@as(u32, 1) << 30);
-        s.l7_ecx &= ~(@as(u32, 1) << 8);
-        break :blk s;
+    const snap: Snap = .{
+        .l1_ecx = std.math.maxInt(u32),
+        .l1_edx = std.math.maxInt(u32),
+        .l7_eax = std.math.maxInt(u32),
+        .l7_ebx = ~(@as(u32, 1) << 30),
+        .l7_ecx = ~(@as(u32, 1) << 8),
+        .l7_edx = std.math.maxInt(u32),
+        .l7s1_eax = std.math.maxInt(u32),
     };
     try std.testing.expectEqualStrings("avx512bw gfni", missingNames(&buf, full, snap));
     try std.testing.expectEqualStrings("", missingNames(&buf, std.Target.x86.featureSet(&.{.avx2}), snap));

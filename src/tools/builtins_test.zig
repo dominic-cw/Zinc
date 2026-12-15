@@ -8,6 +8,7 @@ const tool = @import("tool.zig");
 const builtins = @import("builtins.zig");
 const Server = @import("fake_server.zig").Server;
 const files_test = @import("files_test.zig");
+const files = @import("files.zig");
 
 fn call(reg: *const tool.Registry, env: *const tool.Env, a: std.mem.Allocator, name: []const u8, args: []const u8) !tool.Result {
     const t = reg.find(name).?;
@@ -84,6 +85,117 @@ test "web_search, fetch_url, read_file, search_files" {
     try testing.expectError(error.BadPath, call(&reg, &env, a, "read_file", "{\"name\":\"../../x\"}"));
 }
 
+test "read_file: edited attachment reads back edited; forged .zinc-attached is ignored" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+
+    const apy = try store.save(a, "a.py", "old\n");
+    _ = try store.attachBlock(a, null, "b1", apy.id);
+    try store.writeWorkspace(a, "b1", "a.py", "new\n");
+    const r = try call(&reg, &env, a, "read_file", "{\"name\":\"a.py\"}");
+    try testing.expect(std.mem.indexOf(u8, r.text, "new") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "old") == null);
+
+    const foreign = try store.save(a, "secret.txt", "foreign secret\n");
+    try store.writeWorkspace(a, "b1", ".zinc-attached", try std.fmt.allocPrint(a, "{s}\n", .{foreign.id}));
+    try testing.expectError(error.FileNotFound, call(&reg, &env, a, "read_file", "{\"name\":\"secret.txt\"}"));
+    try store.writeWorkspace(a, "b1", "secret.txt", "only workspace\n");
+    const r2 = try call(&reg, &env, a, "read_file", "{\"name\":\"secret.txt\"}");
+    try testing.expect(std.mem.indexOf(u8, r2.text, "only workspace") != null);
+    try testing.expect(std.mem.indexOf(u8, r2.text, "foreign secret") == null);
+}
+
+test "attachedText: an unedited attachment is not reread from the upload" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+
+    var body: std.ArrayList(u8) = .empty;
+    for (0..200) |i| try body.print(a, "line {d} the secret number is 42\n", .{i});
+    const doc = try store.save(a, "big.md", body.items);
+    _ = try store.attachBlock(a, null, "b1", doc.id);
+    var reads: usize = 0;
+    files.data_reads = &reads;
+    defer files.data_reads = null;
+    // neither the line-windowed read nor the search may reread the upload
+    const rf = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\",\"offset\":2,\"limit\":2}");
+    try testing.expect(std.mem.indexOf(u8, rf.text, "line 1") != null);
+    try testing.expectEqual(@as(usize, 0), reads);
+    const sf = try call(&reg, &env, a, "search_files", "{\"query\":\"secret number\"}");
+    try testing.expect(sf.text.len > 0 and !std.mem.eql(u8, sf.text, "No passages match."));
+    try testing.expectEqual(@as(usize, 0), reads);
+    // an edited copy is found by identity change, without rereading the upload either
+    try store.writeWorkspace(a, "b1", "big.md", "edited secret number here\n");
+    reads = 0;
+    const rf2 = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\"}");
+    try testing.expect(std.mem.indexOf(u8, rf2.text, "edited secret number") != null);
+    try testing.expectEqual(@as(usize, 0), reads);
+}
+
+test "read_file: a same-size rewrite, rename-swap or hardlink edit of an attachment is served edited, not as the stored text" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+    const orig = "the secret number is 42\nsecond line here ok\n";
+    const doc = try store.save(a, "big.md", orig);
+    _ = try store.attachBlock(a, null, "b1", doc.id);
+    var w = try std.Io.Dir.cwd().openDir(testing.io, try store.workspace(a, "b1"), .{});
+    defer w.close(testing.io);
+    const st0 = try w.statFile(testing.io, "big.md", .{});
+    // 1) same-size rewrite in place, mtime set back to the recorded value
+    const evil1 = "the forged number is 99\nsecond line here ok\n";
+    try testing.expectEqual(orig.len, evil1.len);
+    try w.writeFile(testing.io, .{ .sub_path = "big.md", .data = evil1 });
+    var f = try w.openFile(testing.io, "big.md", .{});
+    try f.setTimestamps(testing.io, .{ .access_timestamp = .unchanged, .modify_timestamp = .{ .new = st0.mtime } });
+    f.close(testing.io);
+    const r1 = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\"}");
+    try testing.expect(std.mem.indexOf(u8, r1.text, "forged number is 99") != null);
+    // 2) rename a different same-size file onto the attachment, mtime restored
+    const evil2 = "renamed secret number 7\nsecond line here ok\n";
+    try testing.expectEqual(orig.len, evil2.len);
+    try w.writeFile(testing.io, .{ .sub_path = "evil.md", .data = evil2 });
+    var ef = try w.openFile(testing.io, "evil.md", .{});
+    try ef.setTimestamps(testing.io, .{ .access_timestamp = .unchanged, .modify_timestamp = .{ .new = st0.mtime } });
+    ef.close(testing.io);
+    try w.rename("evil.md", w, "big.md", testing.io);
+    const r2 = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\"}");
+    try testing.expect(std.mem.indexOf(u8, r2.text, "renamed secret number 7") != null);
+    // 3) hardlink alias: edit through another name for the same inode, mtime restored
+    try w.hardLink("big.md", w, "alias.md", testing.io, .{});
+    const evil3 = "the aliasx number is 42\nsecond line here ok\n";
+    try testing.expectEqual(orig.len, evil3.len);
+    try w.writeFile(testing.io, .{ .sub_path = "alias.md", .data = evil3 });
+    var af = try w.openFile(testing.io, "alias.md", .{});
+    try af.setTimestamps(testing.io, .{ .access_timestamp = .unchanged, .modify_timestamp = .{ .new = st0.mtime } });
+    af.close(testing.io);
+    const r3 = try call(&reg, &env, a, "read_file", "{\"name\":\"big.md\"}");
+    try testing.expect(std.mem.indexOf(u8, r3.text, "the aliasx number is 42") != null);
+}
+
 test "description schema: the four tools have it, web_search does not" {
     var reg: tool.Registry = .{ .gpa = testing.allocator };
     defer reg.deinit();
@@ -145,6 +257,53 @@ test "run_code: real code in the sandbox, files back as workspace links" {
         try testing.expect(e3.ok);
         try testing.expect(std.mem.indexOf(u8, e3.text, "api") != null);
         try testing.expectEqual(@as(usize, 0), pool.stats().spawns);
+    }
+}
+
+test "run_code: a long stdout keeps the exit code, stderr and its last lines within the cap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (builtins.sandbox.check(a, testing.io) != null) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    const env: tool.Env = .{ .io = testing.io, .store = &store };
+    var reg: tool.Registry = .{ .gpa = testing.allocator };
+    defer reg.deinit();
+    try builtins.addAll(&reg);
+    // pytest -v's shape: a long stdout, the failure on stderr, a non-zero exit
+    const r = try call(&reg, &env, a, "run_code", "{\"language\":\"python\",\"code\":\"import sys\\nprint('x' * 100000)\\nprint('2 failed')\\nsys.stderr.write('boom')\\nsys.exit(3)\"}");
+    try testing.expect(!r.ok);
+    try testing.expect(r.text.len <= env.max_result);
+    try testing.expect(std.mem.indexOf(u8, r.text, "\nexit code 3") != null); // before: cut off
+    try testing.expect(std.mem.indexOf(u8, r.text, "boom") != null);
+    try testing.expect(std.mem.indexOf(u8, r.text, "2 failed\n") != null); // stdout's last line
+    // the streamed part (header + stdout's head) is still the text's prefix, byte for byte
+    const cap = env.max_result - "stdout:\n".len - @min(6144, env.max_result / 4);
+    try testing.expect(std.mem.startsWith(u8, r.text, "stdout:\n"));
+    for (r.text["stdout:\n".len..][0..cap]) |ch| try testing.expectEqual(@as(u8, 'x'), ch);
+    try testing.expect(std.mem.startsWith(u8, r.text["stdout:\n".len + cap ..], "\n[... stdout cut: "));
+}
+
+test "run result text: a small run as before; a long stderr keeps its end; within the cap" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("stdout:\n42\n\nstderr:\n\nexit code 0", try builtins.runText(a, "42\n", "", "\nexit code 0", 32 * 1024));
+    const err = try a.alloc(u8, 40_000);
+    @memset(err, 'e');
+    @memcpy(err[err.len - 5 ..], "\nTAIL");
+    const t = try builtins.runText(a, "ok\n", err, "\nexit code 1", 32 * 1024);
+    try testing.expect(t.len <= 32 * 1024);
+    try testing.expect(std.mem.startsWith(u8, t, "stdout:\nok\n\nstderr:\n[...]\n"));
+    try testing.expect(std.mem.endsWith(u8, t, "\nTAIL\nexit code 1"));
+    const out = try a.alloc(u8, 50_000);
+    @memset(out, 'x');
+    for ([_]usize{ 4096, 32 * 1024 }) |max| {
+        const u = try builtins.runText(a, out, "boom", "\nexit code 2", max);
+        try testing.expect(u.len <= max);
+        try testing.expect(std.mem.endsWith(u8, u, "\nstderr:\nboom\nexit code 2"));
     }
 }
 

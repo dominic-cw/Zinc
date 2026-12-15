@@ -10,8 +10,9 @@ const think_budget = @import("../engine/think_budget.zig");
 const turn_mode = @import("turn_mode.zig");
 
 /// Seconds of thinking an API turn with no budget or effort gets, at the measured rate;
-/// 0: no time cap. Off until the owner's tool-call eval A/B decides the default (90 on).
-pub const think_seconds = 0;
+/// 0: no time cap. 90 since the 12-12 eval A/B (tool calls 24/30 and coding 28/30 with and
+/// without it; coding took ~30% less time).
+pub const think_seconds = 90;
 
 /// The time cap: `seconds` (0: none) at `rate_x10` (the last reply's decode tok/s x 10;
 /// 0: nothing measured yet, no cap).
@@ -108,7 +109,7 @@ test "with ZINC_THINK_SECONDS=90 an API turn that names no budget thinks about 9
         .{ .body = code, .want = 900 }, // no ask: high (8192), stopped at 90 s x 10 tok/s
         .{ .body = code, .time = fast, .want = think_level.high }, // a fast box keeps 8192
         .{ .body = code, .time = .{ .seconds = 90 }, .want = think_level.high }, // no rate measured yet
-        .{ .body = code, .time = .{ .seconds = think_seconds, .rate_x10 = 100 }, .want = think_level.high }, // the default: off
+        .{ .body = code, .time = .{ .seconds = think_seconds, .rate_x10 = 100 }, .want = 900 }, // the default: 90 s
         .{ .body = code, .turn = .{ .mode = .api, .think_auto = true }, .want = 900 }, // Auto (4096) is capped too
         .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":true},\"messages\":[]}", .want = 900 }, // thinking on, no budget
         .{ .body = "{\"thinking\":{\"type\":\"adaptive\"},\"messages\":[]}", .want = 900 },
@@ -126,15 +127,16 @@ test "with ZINC_THINK_SECONDS=90 an API turn that names no budget thinks about 9
     try std.testing.expectEqual(@as(usize, 225), timeCapped(8192, .{ .seconds = 90, .rate_x10 = 25 })); // 2.5 tok/s
 }
 
-test "the time cap is off unless ZINC_THINK_SECONDS turns it on" {
+test "the time cap is 90 s by default and ZINC_THINK_SECONDS=0 turns it off" {
     const env = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
     _ = env.unsetenv("ZINC_THINK_SECONDS");
-    try std.testing.expectEqual(@as(u32, 0), seconds()); // the default until the eval A/B
-    _ = env.setenv("ZINC_THINK_SECONDS", "90", 1);
-    defer _ = env.unsetenv("ZINC_THINK_SECONDS");
-    try std.testing.expectEqual(@as(u32, 90), seconds());
+    try std.testing.expectEqual(@as(u32, 90), seconds()); // the default since the 12-12 A/B
     try std.testing.expectEqual(@as(usize, 900), timeCapped(8192, .{ .seconds = seconds(), .rate_x10 = 100 }));
+    _ = env.setenv("ZINC_THINK_SECONDS", "0", 1);
+    defer _ = env.unsetenv("ZINC_THINK_SECONDS");
+    try std.testing.expectEqual(@as(u32, 0), seconds());
+    try std.testing.expectEqual(@as(usize, 8192), timeCapped(8192, .{ .seconds = seconds(), .rate_x10 = 100 }));
 }

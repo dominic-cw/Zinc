@@ -6,6 +6,7 @@ const engine = @import("../engine/model.zig");
 const spec = engine.spec;
 const AttnDev = @import("../engine/attn_dev.zig").AttnDev;
 const Session = engine.Session;
+const mem = @import("../mem/mem.zig");
 
 pub const Slot = struct {
     head: engine.Mtp,
@@ -27,9 +28,10 @@ pub const Drafts = struct {
 
     pub fn deinit(d: *Drafts) void {
         for (d.slots) |x| if (x) |s| {
+            mem.ram.getPtr(.drafts).give(drafterBytes(&s.md));
             s.md.deinit(d.gpa);
             if (s.ad) |a| a.deinit();
-            s.head.tails.deinit(s.head.state.allocator);
+            s.head.freeTails();
             s.head.state.deinit();
             d.gpa.destroy(s);
         };
@@ -44,6 +46,8 @@ pub const Drafts = struct {
         errdefer d.gpa.destroy(s);
         s.* = .{ .head = base.*, .md = undefined };
         s.head.tails = .empty;
+        s.head.tails_acct = .drafts; // the ledger (mem.zig): its state is in states already
+        s.head.tails_held = 0;
         s.head.owned = .empty;
         s.head.prof = .{};
         s.head.state = try engine.State.init(base.state.allocator, &base.decoder);
@@ -51,8 +55,14 @@ pub const Drafts = struct {
         s.head.state.gpu = base.state.gpu;
         s.head.state.pool = base.state.pool;
         s.md = try spec.MtpDrafter.init(d.gpa, &s.head);
+        mem.ram.getPtr(.drafts).take(drafterBytes(&s.md));
         d.slots[i] = s;
         return s;
+    }
+
+    /// A drafter's own buffers (MtpDrafter.init: hidden, mark_hidden, sib_hidden).
+    fn drafterBytes(md: *const spec.MtpDrafter) u64 {
+        return 3 * md.hidden.len * @sizeOf(f32);
     }
 
     /// Slot i's options: its head drafting (the session's lookup a second branch), else the
@@ -89,3 +99,24 @@ pub const Saved = struct { ad: ?*AttnDev = null, bank: usize = 0 };
 
 /// Graph banks of the slots' heads (Gpu.stepBeginAt): head_bank + 2 slot, + 1.
 const head_bank = 300;
+
+test "ledger: a slot's drafter buffers are `drafts` while it lives; deinit gives them back" {
+    const gpa = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var mtp: @import("../engine/session.zig").TinyMtp = undefined;
+    try mtp.init(gpa, &model);
+    defer mtp.deinit(gpa);
+    const c = mem.ram.getPtrConst(.drafts);
+    const d0 = c.get();
+    var d = try Drafts.init(gpa, 2, &mtp.head, .{ .drafter = mtp.drafter.drafter(), .max_draft = 3 });
+    var ss: Session = undefined; // options reads only its lookup
+    ss.lookup = null;
+    _ = d.options(1, &ss) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(d0 + 3 * mtp.head.state.streams.len * @sizeOf(f32), c.get()); // hidden, mark, sibling
+    d.deinit();
+    try std.testing.expectEqual(d0, c.get());
+}

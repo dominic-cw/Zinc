@@ -52,11 +52,23 @@ pub fn minRamGib(experts_bytes: u64, ple_bytes: u64) f64 {
 /// `bytes` is the variant's full package size; 0 means unknown (disk not considered).
 /// `have` bytes are already at the destination (a resumed pull), so only the remaining
 /// bytes must fit the free space.
+///
+/// The lite package (q4g32 PLE) is opt-in only (owner decision D3): it is never
+/// picked automatically until a real-model KL measurement says it is fine, so
+/// the automatic choice skips any variant named "lite" and takes the best
+/// other one that fits (the smallest non-lite, else the first variant). An
+/// explicit --variant lite still selects it (see `run`).
+pub fn isLite(v: *const Variant) bool {
+    return std.mem.eql(u8, v.name, "lite");
+}
+
 pub fn choose(vs: []const Variant, ram_gib: f64, free_bytes: u64, have: u64) ?*const Variant {
     for (vs) |*v| {
+        if (isLite(v)) continue;
         const disk_ok = v.bytes == 0 or v.bytes -| have + (1 << 30) <= free_bytes;
         if (v.min_ram_gib <= ram_gib and disk_ok) return v;
     }
+    for (vs) |*v| if (!isLite(v)) return v;
     return if (vs.len > 0) &vs[vs.len - 1] else null;
 }
 
@@ -356,7 +368,34 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, o: *const Options) !Result {
     // while streaming above are size-checked only, already-present ones re-hashed
     if (sig) |s| try atomicWrite(io, a, o.dest, sign.sig_name, s) else cwd.deleteFile(io, try std.fmt.allocPrint(a, "{s}/" ++ sign.sig_name, .{o.dest})) catch {};
     try atomicWrite(io, a, o.dest, "manifest.json", raw);
-    const rep = try zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash }, o.log);
+    var damaged: ?u32 = null;
+    const rep = zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash, .damaged = &damaged }, o.log) catch |e| {
+        // a final shard kept from an earlier run is damaged (bit-rot/edit): refetch that one shard and re-verify once
+        if (e != error.HashMismatch or damaged == null) return e;
+        const di = damaged.?;
+        const s = m.shards[di];
+        const fin = try std.fmt.allocPrint(a, "{s}/shards/{s}", .{ o.dest, s.sha256 });
+        cwd.deleteFile(io, fin) catch {};
+        fresh[di] = false;
+        const buf = try a.alloc(u8, 1 << 20);
+        // variants share the root shards/ (docs/23), as the job above fetched them
+        var j2: Job = .{ .io = io, .gpa = gpa, .o = o, .m = m, .todo = &.{}, .fresh = fresh, .shard_prefix = job.shard_prefix };
+        shard(&j2, a, cp, s, di, buf) catch |e2| {
+            // the damaged copy is gone, so a rerun fetches it like any missing shard
+            diag.set("shard {s} was damaged and could not be refetched ({s}); run it again to resume", .{ s.sha256, @errorName(e2) });
+            return e2;
+        };
+        r.fetched += s.bytes;
+        var damaged2: ?u32 = null;
+        const rep2 = zv.verifyWith(io, gpa, o.dest, .{ .allow_missing = r.absent > 0, .fresh = fresh, .on_rehash = o.on_verify_rehash, .damaged = &damaged2 }, o.log) catch |e2| {
+            // name the shard that failed this time (another may be damaged too)
+            const which = if (damaged2) |d2| m.shards[d2].sha256 else s.sha256;
+            diag.set("shard {s} is damaged; delete {s}/shards/{s} and pull again", .{ which, o.dest, which });
+            return e2;
+        };
+        r.rehashed = rep2.rehashed;
+        return r;
+    };
     r.rehashed = rep.rehashed;
     return r;
 }
@@ -399,21 +438,24 @@ fn gib(b: u64) f64 {
     return @as(f64, @floatFromInt(b)) / (1 << 30);
 }
 
-test "variants: the best one the RAM and disk allow, else the smallest; URLs" {
+test "variants: lite is never picked automatically; URLs" {
     const vs = [_]Variant{
         .{ .name = "default", .path = "default", .bytes = 42 << 30, .min_ram_gib = minRamGib(13 << 30, 22 << 30) },
         .{ .name = "lite", .path = "lite", .bytes = 31 << 30, .min_ram_gib = minRamGib(13 << 30, 11 << 30) },
     };
     const plenty: u64 = 1 << 40;
     try std.testing.expectEqualStrings("default", choose(&vs, 30, plenty, 0).?.name);
-    try std.testing.expectEqualStrings("lite", choose(&vs, 24, plenty, 0).?.name);
-    try std.testing.expectEqualStrings("lite", choose(&vs, 16, plenty, 0).?.name);
-    // 35 GiB free: default (42+1) does not fit, lite (31+1) does
-    try std.testing.expectEqualStrings("lite", choose(&vs, 30, 35 << 30, 0).?.name);
+    // owner D3: lite (q4g32 PLE) is opt-in only until a real-model KL measurement
+    // clears it: small RAM, small disk and "neither fits" all keep default here
+    // (the exact need check in run() then refuses a too-small disk) and lite is
+    // reachable only by an explicit --variant lite.
+    try std.testing.expectEqualStrings("default", choose(&vs, 24, plenty, 0).?.name);
+    try std.testing.expectEqualStrings("default", choose(&vs, 16, plenty, 0).?.name);
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, 35 << 30, 0).?.name);
     // half of default (21 GiB) already there: the remaining 21+1 GiB fit in 35
     try std.testing.expectEqualStrings("default", choose(&vs, 30, 35 << 30, 21 << 30).?.name);
-    // neither fits: the smallest, and the exact need check below refuses it
-    try std.testing.expectEqualStrings("lite", choose(&vs, 30, 1 << 30, 0).?.name);
+    // neither fits: default (not lite), and the need check below refuses it
+    try std.testing.expectEqualStrings("default", choose(&vs, 30, 1 << 30, 0).?.name);
     try std.testing.expectEqual(null, choose(&.{}, 30, plenty, 0));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

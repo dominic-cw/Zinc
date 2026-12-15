@@ -268,7 +268,7 @@ test "batched streams run resident layers and cached experts on the GPU, as one 
     for (0..3) |pass| {
         if (pass == 1) {
             dev.xc = (try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{})).?;
-            for (m.layers, 0..) |*l, li| try dev.xc.?.makeResident(li, l.moe.bp.?);
+            for (m.layers, 0..) |*l, li| try dev.xc.?.makeResident(li, l.moe.bp.?, .experts);
         }
         devstep.cpu_route = pass == 2;
         try forced(gpa, m, gpu, dev, null, &toks, one);
@@ -344,7 +344,7 @@ test "batched streams on a mixed-format file: each layer's zero point, Q8 layers
             dev.xc.?.deinit();
             dev.xc = null;
         }
-        if (pass == 1) for (m.layers, 0..) |*ly, li| if (bpx.cacheable(ly.moe.bp.?)) try dev.xc.?.makeResident(li, ly.moe.bp.?);
+        if (pass == 1) for (m.layers, 0..) |*ly, li| if (bpx.cacheable(ly.moe.bp.?)) try dev.xc.?.makeResident(li, ly.moe.bp.?, .experts);
         for (0..2) |_| try forced(gpa, m, gpu, dev, null, &toks, all); // warm the cache
         var bd = BatchDev.init(gpa, dev, m);
         bd.margin = 0;

@@ -2,7 +2,7 @@
 // a row) and mmb_* (T 256, a workgroup a row), SK rows of X a workgroup; each row's sum is
 // mv_warp's / mv_block's, same ops in the same order.
 #define SK 8
-#ifdef QQ
+#if defined(QQ) || defined(Q4Q8) || defined(Q6Q8)
 PC { ptr w, xq, xs, y; uint rows, cols, n; } p;
 #else
 PC { ptr w, x, y; uint rows, cols, n, gl; } p;
@@ -14,12 +14,26 @@ void main() {
     uint nt = min(SK, p.n - t0);
     float acc[SK];
     for (uint i = 0; i < SK; i++) acc[i] = 0.f;
-#if defined(QQ)
+#if defined(QQ) || defined(Q4Q8) || defined(Q6Q8)
+#if defined(Q4Q8)
+    uint64_t r = p.w + uint64_t(row) * q4gRowBytes(cols);
+    F16 sc = F16(r + uint64_t(cols >> 1));
+#elif defined(Q6Q8)
+    uint64_t r = p.w + uint64_t(row) * q6gRowBytes(cols);
+    F16 sc = F16(r + uint64_t((cols >> 2) * 3u));
+#else
     uint64_t r = p.w + uint64_t(row) * q8gRowBytes(cols, 6);
     I32x4 rv = I32x4(r);
     F16 sc = F16(r + cols);
+#endif
     for (uint j = t; j < cols / 16; j += T) {
+#if defined(Q4Q8)
+        ivec4 v = q4Unpack16(r + uint64_t(j) * 8ul);
+#elif defined(Q6Q8)
+        ivec4 v = q6Unpack16(r + uint64_t(j) * 12ul);
+#else
         ivec4 v = rv.v[j];
+#endif
         float s = float(sc.v[j / 4]);
         for (uint i = 0; i < SK; i++)
             if (i < nt) {

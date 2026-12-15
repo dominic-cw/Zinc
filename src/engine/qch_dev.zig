@@ -23,12 +23,12 @@ pub const Dev = struct {
         try gpu.upload(a);
         try gpu.upload(b);
         const n1 = @max(q.H, cap * q.r);
-        const ones = try gpu.allocF32(n1);
+        const ones = try gpu.allocFor(.step, n1); // its buffers go with the device step
         const host = try gpu.gpa.alloc(f32, n1);
         defer gpu.gpa.free(host);
         @memset(host, 1);
         try gpu.put(ones, host);
-        return .{ .a = a, .b = b, .act = q.act, .cap = cap, .ones = ones, .nx = try gpu.allocF32(cap * q.H), .s = try gpu.allocF32(cap * q.r), .y = try gpu.allocF32(cap * q.H), .k = .{ try gpu.func("k_group_rms"), try gpu.func("k_silu_mul"), try gpu.func("k_add") } };
+        return .{ .a = a, .b = b, .act = q.act, .cap = cap, .ones = ones, .nx = try gpu.allocFor(.step, cap * q.H), .s = try gpu.allocFor(.step, cap * q.r), .y = try gpu.allocFor(.step, cap * q.H), .k = .{ try gpu.func("k_group_rms"), try gpu.func("k_silu_mul"), try gpu.func("k_add") } };
     }
 
     pub fn deinit(d: *Dev, gpu: *Gpu) void {
@@ -75,6 +75,8 @@ test "qch on the GPU equals the CPU head; its cost at the real shape (ZINC_QCH_B
     defer gpu.deinit();
     var prng = std.Random.DefaultPrng.init(4);
     const bench = std.c.getenv("ZINC_QCH_BENCH") != null;
+    const mem = @import("../mem/mem.zig");
+    const un0 = mem.vram.getPtrConst(.untagged).taken.load(.monotonic);
     for ([_][2]usize{ .{ 128, 8 }, .{ 2048, 64 }, .{ 2048, 16 }, .{ 2048, 256 } }) |sh| {
         if (sh[1] != 64 and sh[0] == 2048 and !bench) continue;
         const H = sh[0];
@@ -89,7 +91,7 @@ test "qch on the GPU equals the CPU head; its cost at the real shape (ZINC_QCH_B
         const x = try gpa.alloc(f32, n * H);
         defer gpa.free(x);
         for (x) |*v| v.* = prng.random().floatNorm(f32);
-        const dx = try gpu.allocF32(n * H);
+        const dx = try gpu.allocFor(.scratch, n * H);
         defer gpu.freeDev(dx);
         try gpu.put(dx, x);
         try d.apply(gpu, dx, n);
@@ -105,4 +107,6 @@ test "qch on the GPU equals the CPU head; its cost at the real shape (ZINC_QCH_B
         try gpu.get(got[0..1], dx);
         std.debug.print("QCH|gpu apply H={d} r={d}: {d:.1} us a token (5 launches, outside a graph)\n", .{ H, r, @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / reps });
     }
+    // the ledger: the head's buffers are the device step's, the test's input scratch
+    try std.testing.expectEqual(un0, mem.vram.getPtrConst(.untagged).taken.load(.monotonic));
 }

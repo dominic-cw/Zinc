@@ -17,6 +17,7 @@ const busy: i32 = -2; // owner: being filled; slot_of: chosen, not landed
 pub const Opts = struct {
     policy: Policy = .lfu,
     fills: usize = 3, // admissions a token (3 staged behind the lm_head)
+    empty_fills: usize = 0, // extra admissions a token into empty slots (fast cold-cache warmup)
     half: f32 = 64, // lfu: tokens for a count to halve
     weighted: bool = false, // lfu: a use counts its router weight (lookupW), not 1
     res_layers: usize = 0, // xcache: the first layers are resident (no slots)
@@ -130,6 +131,22 @@ pub const Slots = struct {
         return @intCast(sl);
     }
 
+    /// The slot of (layer, expert) if it has landed, counting nothing: the prefill
+    /// streamer copying an expert is not a use (no LFU/LRU score, no hit).
+    pub fn peek(s: *const Slots, li: usize, e: usize) ?u32 {
+        const sl = s.slot_of[li * s.experts + e];
+        return if (sl < 0) null else @intCast(sl);
+    }
+
+    /// Experts of layer li a slot actually holds (landed, peeked): the quota
+    /// (base[li+1]-base[li]) is only capacity; occupancy is what the streamer
+    /// can copy device-to-device, so the cost model credits this, not the quota.
+    pub fn heldCount(s: *const Slots, li: usize) usize {
+        var n: usize = 0;
+        for (0..s.experts) |e| n += @intFromBool(s.peek(li, e) != null);
+        return n;
+    }
+
     pub fn beginToken(s: *Slots) void {
         s.fills_left = s.o.fills;
         s.drop(); // left by a failed step
@@ -194,11 +211,16 @@ pub const Slots = struct {
     }
 
     /// lfu: admit the token's best candidates (each must beat its layer's weakest slot).
+    /// When empty_fills > fills, empty slots (vsc < 0) may admit up to empty_fills per token
+    /// while evictions (vsc >= 0) stay capped at fills.
     pub fn endToken(s: *Slots) void {
         if (s.o.policy != .lfu or s.n_cand == 0 or s.token % @max(1, s.o.every) != 0) return;
         @memset(s.vok, false);
-        while (s.fills_left > 0) {
+        const cap_empty = @min(max_fills, @max(s.o.fills, s.o.empty_fills));
+        var empty_left: usize = cap_empty -| s.n_pending;
+        while (s.fills_left > 0 or empty_left > 0) {
             var best: ?usize = null;
+            var best_empty = false;
             var gain: f32 = s.o.margin;
             for (s.cand[0..s.n_cand], 0..) |i, ci| {
                 if (s.slot_of[i] != -1) continue; // cached, or picked already
@@ -208,15 +230,23 @@ pub const Slots = struct {
                     s.vic[li], s.vsc[li] = s.weakest(li);
                     s.vok[li] = true;
                 }
+                const is_empty = s.vsc[li] < 0;
+                if (!is_empty and s.fills_left == 0) continue;
+                if (empty_left == 0) continue; // total cap: every pick spends empty_left
                 const g = s.score(i) - s.vsc[li];
                 if (g > gain) {
                     best = ci;
+                    best_empty = is_empty;
                     gain = g;
                 }
             }
             const i = s.cand[best orelse break];
             const li = i / s.experts;
-            s.fills_left -= 1;
+            // empty_left is also the total cap (rowbuf is sized cap_empty slots): every pick
+            // spends it, but only evictions spend fills_left. The PR also spent fills_left on
+            // empty picks, so a burst into empty slots starved evictions in full layers.
+            empty_left -= 1;
+            if (!best_empty) s.fills_left -= 1;
             _ = s.take(li, i % s.experts, s.vic[li]);
             s.slot_of[i] = busy; // not a candidate again until it lands
             s.vok[li] = false;
@@ -306,6 +336,38 @@ pub const Slots = struct {
         s.n_pending = 0;
     }
 };
+
+test "empty_fills: burst into empty slots does not starve evictions in full layers" {
+    const gpa = std.testing.allocator;
+    var s = try Slots.init(gpa, 32, &.{ 4, 4 }, .{ .fills = 3, .empty_fills = 32, .half = std.math.inf(f32) });
+    defer s.deinit(gpa);
+    // layer 1 full: experts 0..3 landed once (score 1)
+    s.beginToken();
+    for (0..4) |e| {
+        _ = s.lookup(1, e);
+        _ = s.missed(1, e);
+    }
+    s.endToken();
+    s.land();
+    // token 2: layer 0 empty slots, hot candidates (score 20); layer 1 hot candidates (score 10)
+    s.beginToken();
+    for (0..4) |e| {
+        for (0..20) |_| _ = s.lookup(0, e);
+        _ = s.missed(0, e);
+    }
+    for (0..4) |e| {
+        for (0..10) |_| _ = s.lookup(1, 4 + e);
+        _ = s.missed(1, 4 + e);
+    }
+    s.endToken();
+    var l0: usize = 0;
+    var l1: usize = 0;
+    for (s.pending[0..s.n_pending]) |p| {
+        if (p.li == 0) l0 += 1 else l1 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), l0); // all empty slots burst-filled
+    try std.testing.expectEqual(@as(usize, 3), l1); // evictions still get the full fills budget
+}
 
 test "init: a half that is not > 0 becomes the default (inf keeps: no decay)" {
     const gpa = std.testing.allocator;

@@ -3,7 +3,6 @@
 // substitution, every chunk at once), state (the serial part), out (outputs, gated norm).
 // Scratch: W [nv][np][128], U [nv][np][128], L [nv][np]; np = chunks * 64.
 #include "common.glsl"
-#extension GL_EXT_control_flow_attributes : require
 #define GC 64
 
 float softplus(float ax) { return ax > 20.f ? ax : log(1.f + exp(ax)); }
@@ -57,34 +56,31 @@ void main() {
     // (I+A) X = R, column tid of R = [diag(beta e^L) K | diag(beta) V]
     float x[GC];
     uint64_t src = tid < 128 ? kg + tid * 4 : p.qkv + (2 * uint64_t(p.key_dim) + h * 128 + (tid - 128)) * 4;
-    [[unroll]] for (uint i = 0; i < GC; i++) x[i] = t0 + i < n ? F32(src + uint64_t(t0 + i) * cd * 4).v[0] * sB[i] : 0.f;
+    for (uint i = 0; i < GC; i++) x[i] = t0 + i < n ? F32(src + uint64_t(t0 + i) * cd * 4).v[0] * sB[i] : 0.f;
     if (tid < 128)
-        [[unroll]] for (int i = 0; i < GC; i++) x[i] *= exp(sL[i]);
-    // (constant bounds, fully unrolled: x stays in registers)
-    [[unroll]] for (int i = 1; i < GC; i++) {
+        for (int i = 0; i < GC; i++) x[i] *= exp(sL[i]);
+    for (int i = 1; i < GC; i++) {
         float r0 = x[i], r1 = 0.f;
-        [[unroll]] for (int j = 0; j < GC; j += 4) {
-            if (j < i) {
-                r0 -= sA[i][j] * x[j];
-                r1 -= sA[i][j + 1] * x[j + 1];
-                r0 -= sA[i][j + 2] * x[j + 2];
-                r1 -= sA[i][j + 3] * x[j + 3];
-            }
+        for (int j = 0; j < i; j += 4) {
+            r0 -= sA[i][j] * x[j];
+            r1 -= sA[i][j + 1] * x[j + 1];
+            r0 -= sA[i][j + 2] * x[j + 2];
+            r1 -= sA[i][j + 3] * x[j + 3];
         }
         x[i] = r0 + r1;
     }
     uint64_t dst = tid < 128 ? W + tid * 4 : U + (tid - 128) * 4;
-    [[unroll]] for (uint i = 0; i < GC; i++) F32(dst + uint64_t(t0 + i) * 128 * 4).v[0] = x[i];
+    for (uint i = 0; i < GC; i++) F32(dst + uint64_t(t0 + i) * 128 * 4).v[0] = x[i];
     if (tid < GC) F32(p.scr).v[2 * nv * np * 128 + h * np + t0 + tid] = sL[tid];
 }
 #endif
 
 // grid (nv, 4): columns 32 BID.y.. of one head's state, through the chunks in order. Per
-// chunk six stages of 32 tokens (W, Q, W, Q, K, K): Delta = U - W S (into U), e^L Q S (into
-// o), then S = e^L_end S + K^T (e^(L_end-L) Delta).
+// chunk six stages of 32 tokens (Q, Q, W, K, W, K): e^L Q S (into o), Delta = U - W S (into
+// U and sD), then S = e^L_end S + K^T (e^(L_end-L) Delta).
 #ifdef K_k_gdn_state
 PC { ptr S_all, qkv; uint cd, key_dim; ptr scr, o_all; uint rep, nv, n; } p;
-shared float sS[128][32], sX[32][128], sL[GC], sE[GC];
+shared float sS[128][32], sX[32][128], sD[32][33], sL[GC], sE[GC];
 vec4 pf[4];
 // 32 rows of 128 floats (row stride `stride` floats; rows from `valid` on are 0) into pf
 void gload(uint64_t src, uint64_t stride, int valid) {
@@ -107,7 +103,8 @@ void main() {
     F32 S = F32(p.S_all + (uint64_t(h) * 128 * 128 + col) * 4);
     uint64_t qg = p.qkv + uint64_t(h / p.rep) * 128 * 4, kg = qg + uint64_t(p.key_dim) * 4;
     for (uint e = tid; e < 128 * 32; e += 256) sS[e / 32][e % 32] = S.v[(e / 32) * 128 + e % 32];
-    gload(W, 128, 32);
+    // stage schedule: 0=Q[0..31], 1=Q[32..63], 2=W[0..31], 3=K[0..31], 4=W[32..63], 5=K[32..63]
+    gload(qg, p.cd, int(n));
     float s[16];
     for (uint ch = 0; ch < nch; ch++) {
         uint t0 = ch * GC;
@@ -122,18 +119,19 @@ void main() {
             uint sn = st + 1, tn = t0;
             if (st == 5) sn = 0, tn = t0 + GC;
             if (st < 5 || ch + 1 < nch) {
-                uint tb = tn + (sn == 2 || sn == 3 || sn == 5 ? 32 : 0);
-                if (sn == 0 || sn == 2) gload(W + uint64_t(tb) * 128 * 4, 128, 32);
-                else gload((sn < 4 ? qg : kg) + uint64_t(tb) * p.cd * 4, p.cd, int(n) - int(tb));
+                uint tb = tn + (sn == 1 || sn == 4 || sn == 5 ? 32 : 0);
+                if (sn == 2 || sn == 4) gload(W + uint64_t(tb) * 128 * 4, 128, 32);
+                else gload((sn < 2 ? qg : kg) + uint64_t(tb) * p.cd * 4, p.cd, int(n) - int(tb));
             }
-            if (st < 4) { // W or Q times S: a thread 4 tokens of column ln
-                uint tc0 = (st / 2) * 32 + w * 4;
+            if (st != 3 && st != 5) { // Q or W times S: a thread 4 tokens of column ln
+                uint tb_s = (st == 1 || st == 4) ? 32u : 0u;
+                uint tc0 = tb_s + w * 4;
                 float u[4], acc[4];
                 for (uint r = 0; r < 4; r++) {
                     acc[r] = 0.f;
-                    if (st % 2 == 0) u[r] = F32(U + (uint64_t(t0 + tc0 + r) * 128 + col + ln) * 4).v[0];
+                    if (st >= 2) u[r] = F32(U + (uint64_t(t0 + tc0 + r) * 128 + col + ln) * 4).v[0];
                 }
-                [[dont_unroll]] for (uint d = 0; d < 128; d += 4) {
+                for (uint d = 0; d < 128; d += 4) {
                     float s0 = sS[d][ln], s1 = sS[d + 1][ln], s2 = sS[d + 2][ln], s3 = sS[d + 3][ln];
                     for (uint r = 0; r < 4; r++) {
                         acc[r] += sX[w * 4 + r][d] * s0;
@@ -144,19 +142,21 @@ void main() {
                 }
                 for (uint r = 0; r < 4; r++) {
                     uint tc = tc0 + r, t = t0 + tc;
-                    if (st % 2 == 0) F32(U + (uint64_t(t) * 128 + col + ln) * 4).v[0] = u[r] - acc[r];
-                    else if (t < n) F32(p.o_all + (uint64_t(t) * nv * 128 + h * 128 + col + ln) * 4).v[0] = exp(sL[tc]) * acc[r];
+                    if (st < 2) {
+                        if (t < n) F32(p.o_all + (uint64_t(t) * nv * 128 + h * 128 + col + ln) * 4).v[0] = exp(sL[tc]) * acc[r];
+                    } else {
+                        float delta = u[r] - acc[r];
+                        F32(U + (uint64_t(t) * 128 + col + ln) * 4).v[0] = delta;
+                        sD[w * 4 + r][ln] = delta * sE[tc];
+                    }
                 }
-                memoryBarrierBuffer(); // U is read back below
-            } else { // the state update: a thread rows w*16.. of column ln
-                uint hf_ = st - 4;
-                if (hf_ == 0) {
+            } else { // the state update: reads Delta * sE directly from sD (no U reload)
+                if (st == 3) {
                     float ge = exp(sL[GC - 1]);
                     for (uint r = 0; r < 16; r++) s[r] = ge * sS[w * 16 + r][ln];
                 }
-                F32 Ut = F32(U + (uint64_t(t0 + hf_ * 32) * 128 + col + ln) * 4);
-                [[dont_unroll]] for (uint t = 0; t < 32; t++) {
-                    float dl = Ut.v[t * 128] * sE[hf_ * 32 + t];
+                for (uint t = 0; t < 32; t++) {
+                    float dl = sD[t][ln];
                     for (uint q = 0; q < 16; q++) s[q] += sX[t][w * 16 + q] * dl;
                 }
             }

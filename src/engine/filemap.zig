@@ -169,10 +169,32 @@ pub fn scanOnce(ptr: [*]const u8, len: usize) void {
 /// read-around (21.5-26 against 2.6-3.1 ms, 12-11 probe), a stream 3-27x (coldread3).
 pub var random_views: ?bool = null;
 
+fn randomOn() bool {
+    return random_views orelse if (std.c.getenv("ZINC_EXPERTS_RANDOM")) |v| v[0] == '1' else false;
+}
+
+/// Advise [p, p+len) MADV_RANDOM, page-aligned down. One call when the range is
+/// whole (the normal case); a range over a hole fails ENOMEM as a whole, so on
+/// failure walk page by page, skipping pages the kernel refuses. Returns false
+/// only if some page could not be advised.
+pub fn viewAdviceChecked(p: usize, len: usize) bool {
+    if (@import("builtin").os.tag != .linux or len == 0 or !randomOn()) return true;
+    const pg = std.heap.pageSize();
+    const lo = std.mem.alignBackward(usize, p, pg);
+    const hi = std.mem.alignForward(usize, p + len, pg);
+    if (std.os.linux.errno(std.os.linux.madvise(@ptrFromInt(lo), hi - lo, 1)) == .SUCCESS) return true;
+    var ok = true;
+    var q = lo;
+    while (q < hi) : (q += pg) {
+        if (std.os.linux.errno(std.os.linux.madvise(@ptrFromInt(q), pg, 1)) != .SUCCESS) ok = false;
+    }
+    return ok;
+}
+
 pub fn viewAdvice(p: usize, len: usize) void {
-    if (@import("builtin").os.tag != .linux or len == 0) return;
-    const on = random_views orelse if (std.c.getenv("ZINC_EXPERTS_RANDOM")) |v| v[0] == '1' else false;
-    if (on) _ = std.os.linux.madvise(@ptrFromInt(p), len, 1); // MADV_RANDOM
+    // madvise wants a page start: a package part is only 64-aligned (zir manifest), and
+    // an unaligned one was refused (EINVAL) without a word (review-b18 finding 4).
+    _ = viewAdviceChecked(p, len);
 }
 
 /// Whether the mapping holding p was advised MADV_RANDOM (`rr` in its smaps VmFlags);
@@ -291,6 +313,37 @@ test "filemap: remove clears every entry inside the mapping (mount adds one per 
     remove(whole);
     try std.testing.expectEqual(n0, n); // parts 1..N-1 must not leak a slot
     for (fds) |d| try std.testing.expectEqual(@as(c_int, -1), libc.fcntl(d, libc.F.GETFD)); // each dup closed
+}
+
+test "viewAdvice: a view at a 64-aligned part offset gets rr too (madvise wants its page)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const pg = std.heap.pageSize();
+    const m = try std.posix.mmap(null, 4 * pg, .{ .READ = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(m);
+    const saved = random_views;
+    defer random_views = saved;
+    random_views = true;
+    viewAdvice(@intFromPtr(m.ptr) + 64, 2 * pg);
+    try std.testing.expectEqual(@as(?bool, true), randomAt(std.testing.allocator, @intFromPtr(m.ptr) + 64));
+}
+
+test "viewAdviceChecked: unaligned view over a hole still advises every page" {
+    // b18 finding 4: align down and check madvise; a range spanning an unmapped
+    // page returns ENOMEM but the kernel advises the pages before it, so the
+    // return alone must not skip the rest: page-at-a-time, bad pages skipped.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const pg = std.heap.pageSize();
+    const m = try std.posix.mmap(null, 5 * pg, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(m);
+    std.posix.munmap(m[pg .. 2 * pg]);
+    std.posix.munmap(m[3 * pg .. 4 * pg]);
+    const saved = random_views;
+    defer random_views = saved;
+    random_views = true;
+    try std.testing.expect(!viewAdviceChecked(@intFromPtr(m.ptr) + @as(usize, 64), 3 * pg));
+    try std.testing.expectEqual(@as(?bool, true), randomAt(std.testing.allocator, @intFromPtr(m.ptr)));
+    try std.testing.expectEqual(@as(?bool, true), randomAt(std.testing.allocator, @intFromPtr(m.ptr) + 2 * pg));
+    try std.testing.expectEqual(@as(?bool, false), randomAt(std.testing.allocator, @intFromPtr(m.ptr) + 4 * pg));
 }
 
 test "advise: 128 KiB calls, each piece of a range to its own file (a range may cross shards)" {

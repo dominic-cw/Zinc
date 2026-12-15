@@ -184,7 +184,10 @@ pub const Out = struct {
     fn tick(ctx: *anyopaque) anyerror!void {
         const o: *Out = @ptrCast(@alignCast(ctx));
         try http.checkConnection(o.fd);
-        if (!o.stream) return;
+        if (!o.stream) {
+            try http.tickJson(o.fd);
+            return;
+        }
         try o.head();
         try http.writeAll(o.fd, "event: ping\ndata: {\"type\":\"ping\"}\n\n");
     }

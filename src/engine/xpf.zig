@@ -28,6 +28,60 @@ const TN = 32; // slots a work item (matvec.cu XP_TN)
 pub const max_ring = 64;
 const rot_max = 2048; // matvec.cu ROT_MAX
 
+/// The host-to-device copy rate measured once at the first streamer init (a few ms of
+/// pinned copies, cached for the process; null: not measured yet or measurement
+/// refused, the modelled default stands). Tests read it to see the measurement ran.
+pub var measured_copy_gbs: ?f64 = null;
+var copy_lock: std.atomic.Mutex = .unlocked;
+
+fn measuredCopyGbs() ?f64 {
+    while (!copy_lock.tryLock()) std.atomic.spinLoopHint();
+    defer copy_lock.unlock();
+    if (measured_copy_gbs) |r| return r;
+    measured_copy_gbs = saneRate();
+    return measured_copy_gbs;
+}
+
+/// Tests: probe the copy rate (set before the first init; unset in production). The
+/// runner resets leaked globals between tests, so a test's probe never sticks.
+pub var copy_probe: ?*const fn () ?f64 = null;
+
+fn saneRate() ?f64 {
+    const probe = (if (copy_probe) |p| p() else measureCopy() catch null) orelse return null;
+    if (!(probe > 0)) return null;
+    return xcost.saneCopyRate(probe);
+}
+
+/// One timed pinned copy each way up (a scratch piece: the ring's own slots are not
+/// granted yet at init): warm-up first, best of three timed copies at ~26 GB/s the
+/// model's piece would take, GB/s of the fastest. A few ms, once per process.
+fn measureCopy() !f64 {
+    const bytes: usize = 32 << 20;
+    var ring = try B.allocHostRing(bytes);
+    defer B.freeHostRing(&ring);
+    const host: [*]u8 = @ptrCast(ring.host_ptr.?);
+    @memset(host[0..bytes], 0x5a);
+    const dst = try B.allocFor(.prefill, bytes);
+    defer B.free(dst);
+    const s = B.createStream() orelse return error.NoGpu;
+    defer B.destroyStream(s);
+    const a = B.createTimedEvent() orelse return error.GpuEventFailed;
+    defer B.destroyEvent(a);
+    const b = B.createTimedEvent() orelse return error.GpuEventFailed;
+    defer B.destroyEvent(b);
+    try B.upload(dst, host[0..bytes], s); // warm-up: first copies run slow
+    try B.syncStream(s);
+    var best: f64 = 0;
+    for (0..3) |_| {
+        try B.recordEvent(a, s);
+        try B.upload(dst, host[0..bytes], s);
+        try B.recordEvent(b, s);
+        try B.syncStream(s);
+        best = @max(best, xcost.copyRate(bytes, B.elapsedMs(a, b), 0));
+    }
+    return best;
+}
+
 /// Hook for the VRAM placement planner: bytes granted (refused if below `min`). Unset:
 /// free VRAM less `reserve`.
 pub var planner: ?*const fn (min: u64, want: u64) u64 = null;
@@ -36,6 +90,18 @@ const reserve: u64 = 300 << 20;
 /// the ring, and the work buffers if they fit, from it. Released before the lender's back.
 pub var lent: ?struct { dev: Ptr, bytes: usize } = null;
 const carve_align = 256;
+
+/// `copy_gbs` measured once at startup (measuredCopyGbs); an env `ZINC_XPF_COST` rate
+/// is explicit intent and wins, a refused measurement keeps the modelled default, so
+/// a machine whose link measures at the old constant splits exactly as before.
+fn measuredCost() xcost.Cost {
+    var c = xcost.Cost.fromEnv();
+    const modelled = (xcost.Cost{}).copy_gbs;
+    if (c.copy_gbs == modelled) {
+        if (measuredCopyGbs()) |r| c.copy_gbs = r;
+    }
+    return c;
+}
 
 pub const Opts = struct {
     min_tokens: usize = 256, // ZINC_XPF_MIN (zn bench experts --prefill-gpu)
@@ -78,6 +144,21 @@ pub const Opts = struct {
 /// scales, down nibbles and scales (the file's layout). Other formats run on the CPU.
 const Spans = [4][]const u8;
 
+/// The VRAM expert cache as the streamer sees it (xcache.zig adapts XCache to this):
+/// `held` is the device pointer of (model layer, expert) if already in VRAM, null if
+/// not; `held_share` the fraction of the layer's experts held (resident: 1, else
+/// landed slots/E: the cost model's held experts, xcost.heldShare). Provider state is the
+/// caller's (prefill_dev owns both). Held experts copy on the main stream after
+/// `ready` (the main stream waits for fills still uploading, D3): fills wait on the main
+/// stream's tail, and resizes and frees sync it, so none races the copy. The copy
+/// stream would race all three (and the stager queues its copies late).
+pub const CacheSrc = struct {
+    ctx: *anyopaque,
+    held: *const fn (ctx: *anyopaque, li: usize, e: usize) ?Ptr,
+    held_share: *const fn (ctx: *anyopaque, li: usize) f32,
+    ready: *const fn (ctx: *anyopaque) anyerror!void,
+};
+
 pub const XPf = struct {
     gpa: std.mem.Allocator,
     gpu: *Gpu,
@@ -106,6 +187,16 @@ pub const XPf = struct {
     known: [2]u64 = .{ 0, 0 }, // pieces whose layer's routing (used) is known
     used: []bool = &.{}, // [E] the launched layer's experts some token routes to
     copied: u64 = 0, // bytes queued for copy (tests, bench)
+    /// VRAM expert cache to reuse (audit B3): `held(li, e)` is the device pointer of the
+    /// expert if the cache already holds it, else null. Set by the caller after init
+    /// (prefill_dev), so the streamer's spans and the cache's slots must agree: same
+    /// H/I/E, slot bytes equal to one expert's four spans, spans at the slot's offsets.
+    /// A held expert is copied device-to-device into the ring (no PCIe traffic); a
+    /// resident layer's every expert is held. `reused` counts the experts so spared a
+    /// host copy (tests, bench); the cost model leaves held experts out of the copy
+    /// bytes (decide/autoEg via `heldShare`).
+    cache: ?CacheSrc = null,
+    reused: u64 = 0, // experts copied from the cache instead of RAM (tests, bench)
     ev_beg: []hal.Event = &.{}, // [layer] timed: routing known (launch)
     ev_end: []hal.Event = &.{}, // [layer] timed: its experts done (finish)
     last_ix: ?usize = null, // the layer finish ran last, this chunk
@@ -126,6 +217,13 @@ pub const XPf = struct {
     lix: []i32, // model layer -> streamed layer, or -1
     spans: []Spans,
     seeds: []?[2]u32,
+    res: []Ptr = &.{}, // model layer -> resident VRAM experts (XCache.res), 0 if not resident
+    res_live: []const Ptr = &.{}, // live XCache.res slice, checked against xadapt eviction
+    res_elig: []bool = &.{}, // model layer eligible for GPU prefill (spansOf + rot_max)
+    res_seeds: []?[2]u32 = &.{},
+    res_stride: usize = 0,
+    res_off: [4]usize = .{ 0, 0, 0, 0 },
+    n_res: usize = 0,
     ring: Ptr = 0,
     copy: hal.Stream = null,
     ev_free: [max_ring]hal.Event = @splat(null),
@@ -158,6 +256,12 @@ pub const XPf = struct {
     wmax: usize,
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
+    k_res: [2]hal.Func = .{ null, null }, // k_xpf_gu_res[_tc], k_xpf_dn_res[_tc]
+    k_sum_120: ?hal.Func = null, // k_xpf_sum_120 (256-bit streaming sum)
+    tn: usize = TN, // slots per work item (64 on sm_120/Vulkan TC, 32 otherwise)
+    xpf_smem: u32 = 0, // dynamic smem for 3-stage sm_120 expert kernels
+
+    pub const Res = struct { ptrs: []const Ptr, stride: usize, off: [4]usize };
 
     /// Layers launched (tests check the experts streamed).
     pub var launches: usize = 0;
@@ -167,23 +271,32 @@ pub const XPf = struct {
     pub var min_ring: ?usize = null;
     /// Rings carved from lent VRAM (tests check the lent path ran).
     pub var carves: usize = 0;
+    /// Tests that read x.gu after down has overwritten x.yk set this to keep them separate.
+    pub var no_alias_gu: bool = false;
 
     /// For chunks of up to `cap` tokens over `layers` (null: on the CPU); null if no layer
     /// streams or the budget refuses. `io` runs the pinned ring when pinning fails.
     pub fn init(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts) !?*XPf {
+        return initRes(gpa, gpu, io, layers, E, H, I, k, cap, o, null, true);
+    }
+
+    /// init with optional VRAM-resident layers (XCache.res) run directly without PCIe copies;
+    /// want_ring false allocates only work buffers for resident layers (short prompts).
+    pub fn initRes(gpa: std.mem.Allocator, gpu: *Gpu, io: ?std.Io, layers: []const ?bpx.Layer, E: usize, H: usize, I: usize, k: usize, cap: usize, o: Opts, res: ?Res, want_ring: bool) !?*XPf {
         short = false;
         if (E > xl.max_experts) return refuse("experts past the stack buffers");
         const P = cap * k;
         if (P == 0 or P > 65535 or H % 128 != 0 or I % 128 != 0) return refuse("chunk or expert shape out of range");
         const per = [4]usize{ 2 * I / 8 * (H / 128) * 384, 2 * I * (H / 128) * 2, H / 8 * (I / 128) * 512, H * (I / 128) * 2 };
         const eg = E - @as(usize, @intFromFloat(@round((o.cpu orelse 0) * @as(f32, @floatFromInt(E)))));
-        if (eg == 0) return refuse("every expert on the CPU (ZINC_XPF_CPU=1)");
-        const pe = @min(o.piece, eg);
-        const ppl = (eg + pe - 1) / pe;
+        if (eg == 0 and res == null) return refuse("every expert on the CPU (ZINC_XPF_CPU=1)");
+        const pe = @max(1, @min(o.piece, @max(1, eg)));
+        const ppl = if (eg > 0) (eg + pe - 1) / pe else 1;
         const slot_bytes = pe * (per[0] + per[1] + per[2] + per[3]);
         const wmax = P / TN + E;
         const tab_words = 4 * wmax + 3 * P;
-        const act = P / k * (H + H / 16) + P * (8 * I + I + I / 16 + 4 * H) + 4 * tab_words + 4;
+        const gu_b: usize = if (!no_alias_gu and 2 * I <= H) 0 else 8 * I;
+        const act = P / k * (H + H / 16) + P * (gu_b + I + I / 16 + 4 * H) + 4 * tab_words + 4;
         const want_r = @min(2 * ppl, max_ring);
         // a ring of less than a layer leaves most copies outside the trunk: slower than the
         // CPU in the bench below 512 tokens
@@ -192,17 +305,52 @@ pub const XPf = struct {
         x.* = .{ .gpa = gpa, .gpu = gpu, .E = E, .H = H, .I = I, .k = k, .eg = eg, .auto = o.cpu == null, .pe = pe, .ppl = ppl, .R = 0, .per = per, .slot_bytes = slot_bytes, .lix = &.{}, .spans = &.{}, .seeds = &.{}, .cap = cap, .host = &.{}, .wstart = &.{}, .wmax = wmax, .act = act, .min_r = min_r, .want_r = want_r, .mb = o.mb };
         errdefer x.deinit();
         x.lix = try gpa.alloc(i32, layers.len);
+        x.res = try gpa.alloc(Ptr, layers.len);
+        @memset(x.res, 0);
+        x.res_elig = try gpa.alloc(bool, layers.len);
+        @memset(x.res_elig, false);
+        x.res_seeds = try gpa.alloc(?[2]u32, layers.len);
+        @memset(x.res_seeds, null);
+        const can_res = res != null and !hal.metal;
         var n: usize = 0;
-        for (layers, x.lix) |l, *ix| {
+        for (layers, x.lix, 0..) |l, *ix, li| {
             ix.* = -1;
-            if (l) |ly| if (spansOf(ly, E, H, I) != null and (ly.rot == null or (H <= rot_max and I <= rot_max))) {
-                ix.* = @intCast(n);
-                n += 1;
-            };
+            if (layerEligible(l, E, H, I)) {
+                x.res_elig[li] = true;
+                if (can_res and li < res.?.ptrs.len and res.?.ptrs[li] != 0) {
+                    x.res[li] = res.?.ptrs[li];
+                    x.res_seeds[li] = if (l.?.rot) |r| .{ r.gu_seed, r.dn_seed } else null;
+                    x.n_res += 1;
+                } else if (eg > 0) {
+                    ix.* = @intCast(n);
+                    n += 1;
+                }
+            }
         }
-        if (n == 0 or (!o.pin and io == null)) {
+        if ((n == 0 and x.n_res == 0) or (n > 0 and !o.pin and io == null)) {
             x.deinit();
             return refuse("no layer's experts in the streamable formats");
+        }
+        const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
+        const use_tc120 = use_tc and gpu.mod120 != null;
+        if (x.n_res > 0) {
+            x.res_live = res.?.ptrs;
+            x.res_stride = res.?.stride;
+            x.res_off = res.?.off;
+            if (use_tc120) {
+                x.k_res[0] = (try gpu.func120("k_xpf_gu_res_tc120")) orelse (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
+                x.k_res[1] = (try gpu.func120("k_xpf_dn_res_tc120")) orelse (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
+            } else if (use_tc) {
+                x.k_res[0] = (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
+                x.k_res[1] = (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
+            } else {
+                x.k_res[0] = try gpu.func("k_xpf_gu_res");
+                x.k_res[1] = try gpu.func("k_xpf_dn_res");
+            }
+        }
+        if (n == 0) {
+            x.min_r = 0;
+            x.want_r = 0;
         }
         x.spans = try gpa.alloc(Spans, n);
         x.seeds = try gpa.alloc(?[2]u32, n);
@@ -229,63 +377,109 @@ pub const XPf = struct {
         @memset(x.ev_end, null);
         x.skip = o.skip;
         x.early = o.early;
-        if (o.skip) for (x.ev_beg, x.ev_end) |*a, *b| {
+        if (o.skip and n > 0) for (x.ev_beg, x.ev_end) |*a, *b| {
             a.* = B.createTimedEvent() orelse return error.GpuEventFailed;
             b.* = B.createTimedEvent() orelse return error.GpuEventFailed;
         };
-        if (o.skip) for (&x.ev_l) |*e| {
+        if (o.skip and n > 0) for (&x.ev_l) |*e| {
             e.* = B.createTimedEvent() orelse return error.GpuEventFailed;
         };
-        x.cost = xcost.Cost.fromEnv();
+        x.cost = measuredCost();
         x.adapt = o.adapt;
         x.order = o.order;
         @memset(x.pshare, 1 / @as(f32, @floatFromInt(E)));
         x.forget();
-        if (o.hot) |p| x.loadHot(p);
+        if (o.hot) |p| if (n > 0) x.loadHot(p);
         x.host = try gpa.alloc(u32, tab_words);
         x.wstart = try gpa.alloc(u32, ppl + 1);
         x.all = try gpu.allocFor(.prefill, 1);
         try gpu.put(x.all, &.{@bitCast(@as(u32, 0xffffffff))});
-        x.copy = B.createStream() orelse return error.NoGpu;
-        for (x.ev_free[0..want_r], x.ev_copied[0..want_r]) |*a, *b| {
-            a.* = B.createEvent() orelse return error.GpuEventFailed;
-            b.* = B.createEvent() orelse return error.GpuEventFailed;
+        if (n > 0) {
+            x.copy = B.createStream() orelse return error.NoGpu;
+            for (x.ev_free[0..want_r], x.ev_copied[0..want_r]) |*a, *b| {
+                a.* = B.createEvent() orelse return error.GpuEventFailed;
+                b.* = B.createEvent() orelse return error.GpuEventFailed;
+            }
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
-        if (gpu.hasTc() and !@import("gpu.zig").tc_off) { // the tensor cores, same floats
-            x.k_[2] = try gpu.func("k_xpf_gu_tc");
-            x.k_[5] = try gpu.func("k_xpf_dn_tc");
+        if (use_tc120) {
+            const gu120 = try gpu.func120("k_xpf_gu_tc120");
+            const dn120 = try gpu.func120("k_xpf_dn_tc120");
+            if (gu120 != null and dn120 != null) {
+                x.k_[2] = gu120.?;
+                x.k_[5] = dn120.?;
+                x.tn = 64;
+                x.xpf_smem = 47616;
+            } else {
+                x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
+                x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
+            }
+        } else if (use_tc) { // the tensor cores, same floats
+            x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
+            x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
+            if (hal.vulkan()) x.tn = 64;
         }
-        if (!try x.acquire()) {
+        if (gpu.mod120 != null and H % 8 == 0 and k <= 64) {
+            x.k_sum_120 = try gpu.func120("k_xpf_sum_120");
+        }
+        const need_ring = n > 0 and want_ring;
+        var ok = try x.acquireMode(need_ring);
+        x.syncRes();
+        if (!ok and need_ring and x.n_res > 0) {
+            ok = try x.acquireMode(false);
+            x.syncRes();
+        }
+        if (!ok) {
             x.deinit();
             short = true;
             return null;
         }
-        // no page-lock over pages warm.zig or xtier is about to replace (mremap, mmap)
-        x.unpinned_warm = o.pin and @import("warm.zig").pinUnsafe();
-        if (o.pin and !x.unpinned_warm) x.pin();
-        if (x.reg == null) {
-            const i = io orelse {
-                x.deinit();
-                return refuse("cannot page-lock the experts, and no thread pool for the pinned ring");
-            };
-            x.stager = try Stager.init(gpa, i, x.copy, 4 * pe);
+        if (n > 0) {
+            // no page-lock over pages warm.zig or xtier is about to replace (mremap, mmap)
+            x.unpinned_warm = o.pin and @import("warm.zig").pinUnsafe();
+            if (o.pin and !x.unpinned_warm) x.pin();
+            if (x.reg == null) {
+                const i = io orelse {
+                    x.deinit();
+                    return refuse("cannot page-lock the experts, and no thread pool for the pinned ring");
+                };
+                x.stager = try Stager.init(gpa, i, x.copy, 4 * pe);
+            }
         }
         return x;
     }
 
-    /// The ring and work buffers, as many slots as the budget gives (false: refused). With
-    /// VRAM lent (`lent`): the ring there, beside the work buffers if a layer's ring still
-    /// fits, else alone; the driver gives what is left over.
-    fn acquire(x: *XPf) !bool {
+    /// The ring (if with_ring) and work buffers, as many slots as the budget gives (false: refused).
+    fn acquireMode(x: *XPf, with_ring: bool) !bool {
+        if (!with_ring or x.spans.len == 0) {
+            x.R = 0;
+            const lb = if (lent) |l| l.bytes else 0;
+            x.carve = lb >= x.act + 8 * carve_align;
+            if (!x.carve) {
+                const got: u64 = if (planner) |p| p(x.act, x.act) else if (x.mb) |mb| mb << 20 else @import("placement.zig").avail(x.gpu) -| reserve;
+                if (got < x.act) {
+                    diag.set("{d} MB of VRAM for the work buffers, {d} MB granted", .{ x.act >> 20, got >> 20 });
+                    return false;
+                }
+            }
+            x.allocAll() catch |e| {
+                x.release();
+                if (e != error.GpuOom) return e;
+                diag.set("{d} MB of VRAM for the work buffers refused", .{x.act >> 20});
+                return false;
+            };
+            if (x.carve) carves += 1;
+            return true;
+        }
         const lb = if (lent) |l| l.bytes else 0;
+        const carve_min = @min(x.min_r, @max(2, x.ppl / 2));
         const beside = @min(x.want_r, (lb -| (x.act + 8 * carve_align)) / x.slot_bytes);
         const alone = @min(x.want_r, lb / x.slot_bytes);
-        x.carve = beside >= x.min_r or alone >= x.min_r;
+        x.carve = beside >= carve_min or alone >= carve_min;
         if (x.carve) {
-            x.R = if (beside >= x.min_r) beside else alone;
+            x.R = if (beside >= carve_min) beside else alone;
             const drv = x.driverBytes();
-            const got: u64 = if (drv == 0) 0 else if (planner) |p| p(drv, drv) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+            const got: u64 = if (drv == 0) 0 else if (planner) |p| p(drv, drv) else if (x.mb) |mb| mb << 20 else @import("placement.zig").avail(x.gpu) -| reserve;
             if (got < drv) {
                 diag.set("{d} MB of VRAM for the work buffers, {d} MB granted", .{ drv >> 20, got >> 20 });
                 x.carve = false;
@@ -294,7 +488,7 @@ pub const XPf = struct {
         } else {
             const min = x.act + x.min_r * x.slot_bytes;
             const want = x.act + x.want_r * x.slot_bytes;
-            const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else x.gpu.freeVram() -| reserve;
+            const got: u64 = if (planner) |p| p(min, want) else if (x.mb) |mb| mb << 20 else @import("placement.zig").avail(x.gpu) -| reserve;
             if (got < min) {
                 diag.set("{d} MB of VRAM for the ring and buffers, {d} MB granted", .{ min >> 20, got >> 20 });
                 return false;
@@ -316,9 +510,13 @@ pub const XPf = struct {
         return .{ &x.ring, &x.xq, &x.xs, &x.gu, &x.aq, &x.as, &x.yk, &x.tab };
     }
 
+    fn aliasGu(x: *const XPf) bool {
+        return !no_alias_gu and 2 * x.I <= x.H;
+    }
+
     fn sizes(x: *const XPf) [8]usize {
         const P = x.cap * x.k;
-        return .{ x.R * x.slot_bytes, x.cap * x.H, x.cap * x.H / 16, P * 8 * x.I, P * x.I, P * x.I / 16, P * 4 * x.H, 4 * x.host.len };
+        return .{ x.R * x.slot_bytes, x.cap * x.H, x.cap * x.H / 16, if (x.aliasGu()) 0 else P * 8 * x.I, P * x.I, P * x.I / 16, P * 4 * x.H, 4 * x.host.len };
     }
 
     /// Where each buffer sits in the lent VRAM, as offset + 1 (0: the driver's), ring first.
@@ -328,6 +526,7 @@ pub const XPf = struct {
         const lb = lent.?.bytes;
         var at: usize = 0;
         for (x.sizes(), &r) |sz, *o| {
+            if (sz == 0) continue;
             const a = std.mem.alignForward(usize, at, carve_align);
             if (a + sz > lb) continue;
             o.* = a + 1;
@@ -346,6 +545,10 @@ pub const XPf = struct {
         const cv = x.carved();
         x.own = 0;
         for (x.bufs(), x.sizes(), cv, 0..) |p, sz, o, i| {
+            if (sz == 0) {
+                p.* = 0;
+                continue;
+            }
             if (o > 0) {
                 p.* = lent.?.dev + (o - 1);
             } else {
@@ -353,6 +556,7 @@ pub const XPf = struct {
                 x.own |= @as(u8, 1) << @intCast(i);
             }
         }
+        if (x.aliasGu()) x.gu = x.yk;
         // xpTile reads rows of xq and aq (H, I multiples of 128) 16 bytes at a time
         if (comptime !hal.metal) if (!hal.vulkan()) std.debug.assert(x.xq % 16 == 0 and x.aq % 16 == 0);
     }
@@ -361,7 +565,6 @@ pub const XPf = struct {
     /// begin asks again. Lent VRAM is the lender's again once this returns (every stream
     /// that wrote it synced).
     pub fn release(x: *XPf) void {
-        defer @import("xadapt.zig").xpfRelease(); // our grant is no longer held VRAM
         B.syncStream(x.gpu.stream) catch {};
         if (x.stager) |st| {
             const n = st.pushed.load(.acquire);
@@ -423,6 +626,9 @@ pub const XPf = struct {
         x.gpa.free(x.used);
         B.free(x.all);
         x.gpa.free(x.lix);
+        x.gpa.free(x.res);
+        x.gpa.free(x.res_elig);
+        x.gpa.free(x.res_seeds);
         x.gpa.free(x.spans);
         x.gpa.free(x.seeds);
         x.gpa.free(x.host);
@@ -441,17 +647,78 @@ pub const XPf = struct {
         return li < x.lix.len and x.lix[li] >= 0;
     }
 
+    /// Model layer of streamed layer ix (the inverse of lix); ix itself if the table
+    /// does not cover it (tests build partial streamers).
+    fn li_of(x: *const XPf, ix: usize) usize {
+        for (x.lix, 0..) |v, li| if (v >= 0 and @as(usize, @intCast(v)) == ix) return li;
+        return ix;
+    }
+
+    /// Attach the VRAM expert cache to reuse (audit B3): held experts copy
+    /// device-to-device into the ring. Between chunks only (prefill_dev sets it at
+    /// streamer creation); null detaches. The caller guarantees the spans agree
+    /// (H/I/E and slot layout; prefill_dev checks).
+    pub fn attachCache(x: *XPf, cs: ?CacheSrc) void {
+        x.cache = cs;
+        x.fresh = true;
+    }
+
+    /// Whether model layer li runs directly from VRAM-resident experts (live-checked against eviction).
+    pub fn hasRes(x: *const XPf, li: usize) bool {
+        return li < x.res.len and x.res[li] != 0 and li < x.res_live.len and x.res_live[li] == x.res[li];
+    }
+
+    fn syncRes(x: *XPf) void {
+        if (x.n_res == 0) return;
+        for (x.res, 0..) |*p, li| {
+            if (p.* != 0 and (li >= x.res_live.len or x.res_live[li] != p.*)) {
+                p.* = 0;
+                x.n_res -= 1;
+            }
+        }
+    }
+
+    /// Whether cached resident pointers still match XCache's current resident layers.
+    pub fn matchesRes(x: *const XPf, res: ?Res) bool {
+        if (res == null) return x.n_res == 0;
+        const r = res.?;
+        if (x.n_res > 0 and (x.res_stride != r.stride or !std.mem.eql(usize, &x.res_off, &r.off))) return false;
+        for (x.res, 0..) |p, li| {
+            const cur: Ptr = if (li < x.res_elig.len and x.res_elig[li] and li < r.ptrs.len) r.ptrs[li] else 0;
+            if (p != cur) return false;
+        }
+        return true;
+    }
+
     /// At a chunk of n tokens' start: get the first layer's pieces copying under the trunk.
     /// False: no VRAM for it now (the chunk's experts run on the CPU).
     pub fn begin(x: *XPf, n: usize) !bool {
-        if (x.ring == 0 and !try x.acquire()) return false;
-        x.settle();
-        if (x.auto) try x.share(autoEg(x, n));
-        if (x.fresh) { // nothing in flight: each layer's order for this chunk
-            for (0..x.spans.len) |ix| x.decide(ix, n);
-            x.fresh = false;
+        return x.beginMode(n, true);
+    }
+
+    pub fn beginMode(x: *XPf, n: usize, want_stream: bool) !bool {
+        const need_ring = want_stream and x.spans.len > 0;
+        if (x.xq == 0 or (need_ring and x.ring == 0)) {
+            if (x.xq != 0) x.release();
+            var ok = try x.acquireMode(need_ring);
+            x.syncRes();
+            if (!ok and need_ring and x.n_res > 0) {
+                ok = try x.acquireMode(false);
+                x.syncRes();
+            }
+            if (!ok) return false;
+        } else {
+            x.syncRes();
         }
-        try x.seek(0);
+        if (need_ring and x.ring != 0) {
+            x.settle();
+            if (x.auto) try x.share(autoEg(x, n));
+            if (x.fresh) { // nothing in flight: each layer's order for this chunk
+                for (0..x.spans.len) |ix| x.decide(ix, n);
+                x.fresh = false;
+            }
+            try x.seek(0);
+        }
         return true;
     }
 
@@ -466,11 +733,7 @@ pub const XPf = struct {
     }
 
     fn drain(x: *XPf) !void {
-        if (x.stager) |st| {
-            const n = st.pushed.load(.acquire);
-            if (n > 0) try st.wait(n - 1);
-        }
-        if (x.copy != null) try B.syncStream(x.copy);
+        try x.drainCopies();
         try B.syncStream(x.gpu.stream);
         x.rewind();
     }
@@ -541,6 +804,14 @@ pub const XPf = struct {
         for (ids, 0..) |*v, e| v.* = @intCast(e);
     }
 
+    /// Fraction of a layer's experts the attached VRAM cache holds (0 without one:
+    /// the cost model then picks exactly as before). Resident layers hold all;
+    /// slot layers hold only the experts a slot has landed (occupancy, not quota).
+    fn heldShareLayer(x: *const XPf, ix: usize) f32 {
+        const cs = x.cache orelse return 0;
+        return cs.held_share(cs.ctx, x.li_of(ix));
+    }
+
     /// Layer ix's order for chunks of n: hottest first where the model says it pays; with
     /// skip, its pieces copied before its routing.
     fn decide(x: *XPf, ix: usize, n: usize) void {
@@ -549,7 +820,7 @@ pub const XPf = struct {
         const c = x.rates();
         const sc = x.hsc[o..][0..x.E];
         const rk = x.rank[o..][0..x.E];
-        const ahead = xcost.layerBest(c, s, sc, rk, n, x.eg, x.pe, x.order);
+        const ahead = xcost.layerBest(c, s, sc, rk, n, x.eg, x.pe, x.order, xcost.heldShare(x.heldShareLayer(ix), x.eg));
         x.ranked[ix] = ahead.hot;
         x.je[ix] = @intCast(x.ppl);
         defer x.place(ix);
@@ -558,7 +829,7 @@ pub const XPf = struct {
         const j = if (x.early) |e| std.math.clamp(@as(usize, e), 1, x.ppl) else xcost.earlyPieces(c, s, n, x.eg, x.pe, t);
         var od: [xl.max_experts]f32 = undefined; // the odds a token routes to each, by the chunk before
         xcost.odds(x.last[o..][0..x.E], sc, n, x.k, od[0..x.E]);
-        const sk = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, null);
+        const sk = xcost.skipBest(c, s, sc, od[0..x.E], rk, n, x.eg, x.pe, j, x.order, null, xcost.heldShare(x.heldShareLayer(ix), x.eg));
         // where the model has it faster than copying ahead (both on its trunk; always at a
         // fixed ZINC_XPF_EARLY)
         if (x.early == null and sk.ms >= ahead.ms) return;
@@ -581,11 +852,11 @@ pub const XPf = struct {
     }
 
     /// Between chunks: cpu_k half way to the last chunk's measured over modelled CPU time,
-    /// so the split follows this machine and its load, not one layer's noise.
+    /// so the split follows this machine and its load, not one layer's noise. No ceiling
+    /// (xpf_cost.nextCpuK): a slow CPU's factor is respected, not clamped to 4x.
     pub fn settle(x: *XPf) void {
         defer x.cpu_t = .{ 0, 0 };
-        if (x.cpu_t[1] < 1) return; // too little to judge
-        x.cpu_k = 0.5 * x.cpu_k + 0.5 * std.math.clamp(x.cpu_t[0] / x.cpu_t[1], 0.25, 4);
+        x.cpu_k = xcost.nextCpuK(x.cpu_k, x.cpu_t[0], x.cpu_t[1]);
     }
 
     fn shape(x: *const XPf) xcost.Shape {
@@ -602,6 +873,15 @@ pub const XPf = struct {
         return x.ids[@as(usize, @intCast(x.lix[li])) * x.E ..][x.eg..x.E];
     }
 
+    /// Mean held share over the streamed layers (0 with no cache): the split's copy
+    /// term shrinks by it, so a cache holding a quarter of a layer streams more.
+    pub fn heldMean(x: *const XPf) f32 {
+        if (x.cache == null or x.spans.len == 0) return 0;
+        var t: f64 = 0;
+        for (0..x.spans.len) |ix| t += x.heldShareLayer(ix);
+        return @floatCast(t / @as(f64, @floatFromInt(x.spans.len)));
+    }
+
     /// The GPU's experts for a chunk of n: the least summed layer time (xpf_cost.zig) over
     /// whole pieces, each layer in its faster order, from hsc (profile and chunk before;
     /// uniform without either). The current eg stays unless 2% slower: a change drains the
@@ -616,17 +896,29 @@ pub const XPf = struct {
         const sc = if (one) u[0..x.E] else x.hsc;
         const rk = if (one) id[0..x.E] else x.rank;
         const c = x.rates();
-        const eg = xcost.pick(c, s, sc, rk, n, x.pe, x.order);
+        const eg = xcost.pick(c, s, sc, rk, n, x.pe, x.order, x.heldMean());
         if (eg == x.eg or x.eg == 0 or x.eg > x.E) return eg;
-        const t = xcost.total(c, s, sc, rk, n, eg, x.pe, x.order);
-        return if (t < 0.98 * xcost.total(c, s, sc, rk, n, x.eg, x.pe, x.order)) eg else x.eg;
+        const t = xcost.total(c, s, sc, rk, n, eg, x.pe, x.order, x.heldMean());
+        return if (t < 0.98 * xcost.total(c, s, sc, rk, n, x.eg, x.pe, x.order, x.heldMean())) eg else x.eg;
+    }
+
+    /// The ring's queued uploads done (the stager's jobs queued, the copy stream idle).
+    fn drainCopies(x: *XPf) !void {
+        if (x.stager) |st| {
+            const n = st.pushed.load(.acquire);
+            if (n > 0) try st.wait(n - 1);
+        }
+        if (x.copy != null) try B.syncStream(x.copy);
     }
 
     /// Make piece (layer ix, 0) the next to compute, and keep the ring's copies going.
     fn seek(x: *XPf, ix: usize) !void {
         const cycle = x.spans.len * x.ppl;
         if (x.cur % cycle != ix * x.ppl) {
-            // skipped layers (a short chunk, an error): their copies in flight go unused
+            // skipped layers (a short chunk, an error): their copies in flight go unused.
+            // Held experts copy on the main stream, unordered with those uploads into the
+            // same slots: let them land first
+            if (x.cache != null) try x.drainCopies();
             var g = x.issued - x.issued % cycle + ix * x.ppl;
             if (g < x.issued) g += cycle;
             x.cur = g;
@@ -662,6 +954,21 @@ pub const XPf = struct {
         return o;
     }
 
+    /// Span i's offset in the cache's slot: the same cumsums as `off` at one expert
+    /// (the ring packs pe experts span-major; a cache slot packs one expert's spans).
+    /// Equal when the cache's slot bits match the file's (prefill_dev checks).
+    fn cache_off(x: *const XPf, i: usize) usize {
+        var o: usize = 0;
+        for (x.per[0..i]) |p| o += p;
+        return o;
+    }
+
+    /// Is (model layer, expert) in the attached cache? One provider call, for issue's
+    /// run splitting (a host run stops at a held expert, which copies on its own).
+    fn heldAt(cs: CacheSrc, li: usize, e: usize) bool {
+        return cs.held(cs.ctx, li, e) != null;
+    }
+
     /// Queue piece g's copy into its slot (the bench calls it alone, to time copies).
     pub fn issue(x: *XPf, g: u64) !void {
         const ix = (g / x.ppl) % x.spans.len;
@@ -672,15 +979,32 @@ pub const XPf = struct {
         // routing known (skip): only the experts some token routes to; the others' places
         // keep stale bytes no work item reads
         const sel = x.skip and g >= x.known[0] and g < x.known[1];
+        const li = x.li_of(ix);
         var ns: usize = 0;
         var p = e0;
+        var ready = false;
         while (p < e0 + np) { // a run of adjacent experts: one copy a span
             if (sel and !x.used[ids[p]]) {
                 p += 1;
                 continue;
             }
+            const held = if (x.cache) |cs| cs.held(cs.ctx, li, ids[p]) else null;
+            if (held) |hp| { // VRAM cache holds it: device-to-device, no PCIe bytes (B3)
+                // on the main stream, now: after the fills land (ready), before any later
+                // fill, resize or free, and after this ring slot's last reader (queued on
+                // main before the slot came round: ev_free, then cur, then fill)
+                if (!ready) {
+                    try x.gpu.segEnd();
+                    try x.cache.?.ready(x.cache.?.ctx);
+                    ready = true;
+                }
+                for (0..4) |i| try B.copy(x.slot(s) + x.off(i) + (p - e0) * x.per[i], hp + x.cache_off(i), x.per[i], x.gpu.stream);
+                x.reused += 1;
+                p += 1;
+                continue;
+            }
             var q = p + 1;
-            while (q < e0 + np and ids[q] == ids[q - 1] + 1 and (!sel or x.used[ids[q]])) q += 1;
+            while (q < e0 + np and ids[q] == ids[q - 1] + 1 and (!sel or x.used[ids[q]]) and (x.cache == null or !heldAt(x.cache.?, li, ids[q]))) q += 1;
             for (0..4) |i| {
                 x.segs[ns] = .{ .src = x.spans[ix][i][ids[p] * x.per[i] ..][0 .. (q - p) * x.per[i]], .dst = x.slot(s) + x.off(i) + (p - e0) * x.per[i] };
                 x.copied += x.segs[ns].src.len;
@@ -744,8 +1068,8 @@ pub const XPf = struct {
             const e0 = j * x.pe;
             for (e0..@min(x.eg, e0 + x.pe)) |p| {
                 var t = pst[p];
-                while (t < pst[p + 1]) : (t += TN) {
-                    work[4 * nw ..][0..4].* = .{ @intCast(p - e0), t, @min(TN, pst[p + 1] - t), 0 };
+                while (t < pst[p + 1]) : (t += @intCast(x.tn)) {
+                    work[4 * nw ..][0..4].* = .{ @intCast(p - e0), t, @intCast(@min(x.tn, pst[p + 1] - t)), 0 };
                     nw += 1;
                 }
             }
@@ -795,12 +1119,12 @@ pub const XPf = struct {
                 var wk = x.tab + 16 * w0;
                 var ord = x.tab + 16 * x.wmax;
                 var kk: u32 = @intCast(x.k);
-                var out = x.gu;
+                var out = if (x.aliasGu()) x.yk + p0 * (4 * H - 8 * I) else x.gu;
                 var rows: u32 = @intCast(2 * I);
                 var cols: u32 = @intCast(H);
                 var p1 = [_]?*anyopaque{ &w, &sc, &wk, &pq, &ps, &ord, &kk, &out, &rows, &cols };
-                try gpu.launch(x.k_[2], .{ rows / 64, nwj, 1 }, .{ 256, 1, 1 }, 0, &p1);
-                var g = x.gu + p0 * 8 * I;
+                try gpu.launch(x.k_[2], .{ rows / 64, nwj, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p1);
+                var g = if (x.aliasGu()) x.yk + p0 * 4 * H else x.gu + p0 * 8 * I;
                 var all = x.all;
                 var a = x.aq + p0 * I;
                 var as = x.as + p0 * I / 16;
@@ -821,7 +1145,7 @@ pub const XPf = struct {
                 var rows2: u32 = @intCast(H);
                 var cols2: u32 = @intCast(I);
                 var p3 = [_]?*anyopaque{ &wd, &sd2, &wk, &aq, &asd, &yk, &rows2, &cols2 };
-                try gpu.launch(x.k_[5], .{ rows2 / 64, nwj, 1 }, .{ 256, 1, 1 }, 0, &p3);
+                try gpu.launch(x.k_[5], .{ rows2 / 64, nwj, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p3);
             }
             try gpu.segEnd();
             try B.recordEvent(x.ev_free[s], gpu.stream);
@@ -831,6 +1155,86 @@ pub const XPf = struct {
         for (x.last[ix * x.E ..][0..x.E], 0..) |*c, e| c.* = b.start[e + 1] - b.start[e];
         x.pend = ix;
         x.n_last = n;
+        pp.mark(.xker);
+    }
+
+    /// Queue all E experts of VRAM-resident layer li (zero PCIe copy, single launch per stage).
+    pub fn launchRes(x: *XPf, li: usize, b: *const moe.Batch, n: usize, xd: Ptr) !void {
+        const gpu = x.gpu;
+        const H = x.H;
+        const I = x.I;
+        const P = n * x.k;
+        std.debug.assert(n <= x.cap and x.hasRes(li));
+        launches += 1;
+        const Pc = x.cap * x.k;
+        const work = x.host[0 .. 4 * x.wmax];
+        const order = x.host[4 * x.wmax ..][0..Pc];
+        const inv = x.host[4 * x.wmax + Pc ..][0..Pc];
+        const wts = x.host[4 * x.wmax + 2 * Pc ..][0..Pc];
+        @memcpy(order[0..P], b.order[0..P]);
+        @memcpy(wts[0..P], @as([]const u32, @ptrCast(b.wts[0..P])));
+        for (order[0..P], 0..) |sl, i| inv[sl] = @intCast(i);
+        var nw: u32 = 0;
+        for (0..x.E) |e| {
+            var t = b.start[e];
+            const end = b.start[e + 1];
+            while (t < end) : (t += @intCast(x.tn)) {
+                work[4 * nw ..][0..4].* = .{ @intCast(e), t, @intCast(@min(x.tn, end - t)), 0 };
+                nw += 1;
+            }
+        }
+        try gpu.put(x.tab, @ptrCast(x.host));
+        var px = xd;
+        var pq = x.xq;
+        var ps = x.xs;
+        const seeds = x.res_seeds[li];
+        if (seeds) |sd| {
+            var cols: u32 = @intCast(H);
+            var seed = sd[0];
+            var p = [_]?*anyopaque{ &px, &pq, &ps, &cols, &seed };
+            try gpu.launch(x.k_[1], .{ @intCast(n), 1, 1 }, .{ @intCast(@min(1024, H / 2)), 1, 1 }, 0, &p);
+        } else {
+            var flat: u32 = @intCast(n * H);
+            var p = [_]?*anyopaque{ &px, &pq, &ps, &flat };
+            try gpu.launch(x.k_[0], .{ @intCast((n * H / 64 + 7) / 8), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+        }
+        if (nw > 0) {
+            const base = x.res[li];
+            var w = base + x.res_off[0];
+            var sc = base + x.res_off[1];
+            var wk = x.tab;
+            var ord = x.tab + 16 * x.wmax;
+            var kk: u32 = @intCast(x.k);
+            var out = x.gu;
+            var rows: u32 = @intCast(2 * I);
+            var cols: u32 = @intCast(H);
+            var stride: u64 = x.res_stride;
+            var p1 = [_]?*anyopaque{ &w, &sc, &wk, &pq, &ps, &ord, &kk, &out, &rows, &cols, &stride };
+            try gpu.launch(x.k_res[0], .{ rows / 64, nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p1);
+            var g = x.gu;
+            var all = x.all;
+            var a = x.aq;
+            var as = x.as;
+            var Iu: u32 = @intCast(I);
+            if (seeds) |sd| {
+                var seed = sd[1];
+                var p2 = [_]?*anyopaque{ &g, &all, &a, &as, &Iu, &seed };
+                try gpu.launch(x.k_[4], .{ @intCast(P), 1, 1 }, .{ @intCast(@min(1024, I / 2)), 1, 1 }, 0, &p2);
+            } else {
+                var p2 = [_]?*anyopaque{ &g, &all, &a, &as, &Iu };
+                try gpu.launch(x.k_[3], .{ @intCast((I / 64 + 7) / 8), @intCast(P), 1 }, .{ 256, 1, 1 }, 0, &p2);
+            }
+            var wd = base + x.res_off[2];
+            var sd2 = base + x.res_off[3];
+            var aq = x.aq;
+            var asd = x.as;
+            var yk = x.yk;
+            var rows2: u32 = @intCast(H);
+            var cols2: u32 = @intCast(I);
+            var p3 = [_]?*anyopaque{ &wd, &sd2, &wk, &aq, &asd, &yk, &rows2, &cols2, &stride };
+            try gpu.launch(x.k_res[1], .{ rows2 / 64, nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p3);
+        }
+        x.pend = null;
         pp.mark(.xker);
     }
 
@@ -874,7 +1278,9 @@ pub const XPf = struct {
         var nn: u32 = @intCast(n);
         var a: u32 = @intFromBool(acc);
         var p = [_]?*anyopaque{ &yk, &w, &inv, &py, &H, &k, &nn, &a };
-        try x.gpu.launch(x.k_[6], .{ @intCast((n * x.H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
+        if (x.k_sum_120) |fs| if (x.yk % 32 == 0 and y % 32 == 0) {
+            try x.gpu.launch(fs, .{ @intCast(n), @intCast((x.H + 2047) / 2048), 1 }, .{ 256, 1, 1 }, 0, &p);
+        } else try x.gpu.launch(x.k_[6], .{ @intCast((n * x.H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p) else try x.gpu.launch(x.k_[6], .{ @intCast((n * x.H + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &p);
         if (ix) |i| if (x.skip) { // the next layer's gap starts here
             try x.gpu.segEnd();
             try B.recordEvent(x.ev_end[i], x.gpu.stream);
@@ -886,6 +1292,12 @@ pub const XPf = struct {
 fn refuse(why: []const u8) ?*XPf {
     diag.set("{s}", .{why});
     return null;
+}
+
+/// Whether a model layer's experts can run on GPU prefill (streamed or resident).
+pub fn layerEligible(l: ?bpx.Layer, E: usize, H: usize, I: usize) bool {
+    const ly = l orelse return false;
+    return spansOf(ly, E, H, I) != null and (ly.rot == null or (H <= rot_max and I <= rot_max));
 }
 
 /// The four spans of a layer in the file's formats (BP3 gate_up, Q4 down, no zeros), or null.

@@ -70,12 +70,23 @@ fn int(o: std.json.ObjectMap, k: []const u8) i64 {
     return if (v == .integer) v.integer else 0;
 }
 
+/// The fetch-failure line for `power`: only a refused connection means no server;
+/// anything else (a read timeout surfaces as BadReply) means a live server that
+/// did not answer in time. `{d}` takes the port.
+pub fn powerError(e: anyerror) []const u8 {
+    return if (e == error.ConnectionRefused) "zn: no server on port {d}" else "zn: the server did not answer in 120 s";
+}
+
 /// `zn pause` / `zn resume`: POST /zinc/pause or /zinc/resume to the running server.
 pub fn power(a: std.mem.Allocator, t: running.Target, pause: bool, out: *std.Io.Writer) !u8 {
     const path = if (pause) "/zinc/pause" else "/zinc/resume";
     defer out.flush() catch {};
-    const r = hc.fetch(a, "POST", t.port, path, t.key, "", 120) catch {
-        try out.print("zn: no server on port {d}\n", .{t.port});
+    const r = hc.fetch(a, "POST", t.port, path, t.key, "", 120) catch |e| {
+        if (e == error.ConnectionRefused) {
+            try out.print(powerError(error.ConnectionRefused) ++ "\n", .{t.port});
+        } else {
+            try out.print("{s}\n", .{powerError(e)});
+        }
         return 1;
     };
     if (r.status != 200) {
@@ -190,9 +201,23 @@ pub fn stop(io: std.Io, a: std.mem.Allocator, t: running.Target, wait_s: u32, ou
         return 1;
     }
     _ = running.pidState(io, a, t); // the file is stale now: remove it
-    try out.print(" stopped in {d:.1}s\n", .{@as(f64, @floatFromInt(ms)) / 1000});
+    if (@import("builtin").os.tag == .windows)
+        try out.print(" stopped in {d:.1}s (Windows: ended without the graceful save; unsaved conversations are lost)\n", .{@as(f64, @floatFromInt(ms)) / 1000})
+    else
+        try out.print(" stopped in {d:.1}s\n", .{@as(f64, @floatFromInt(ms)) / 1000});
     try out.flush();
     return 0;
+}
+
+test "ctl: powerError says 'no server' only for a refused connection" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("zn: no server on port 9999", blk: {
+        var b: [64]u8 = undefined;
+        break :blk try std.fmt.bufPrint(&b, powerError(error.ConnectionRefused), .{9999});
+    });
+    for ([_]anyerror{ error.BadReply, error.ConnectionResetByPeer, error.WriteFailed }) |e| {
+        try testing.expectEqualStrings("zn: the server did not answer in 120 s", powerError(e));
+    }
 }
 
 test "ctl: an unknown flag names the flag, shows usage, exits nonzero" {

@@ -81,21 +81,9 @@ pub fn classOf(model: *const Model, m: Mat) ?Class {
     return null;
 }
 
-/// ZINC_TRUNK_Q6=1 and usable (Gpu.trunkQ6Usable): set once by gpu_opt.setup, before the plan.
+/// ZINC_TRUNK_Q6=1 / ZINC_TRUNK_Q4=1 and usable: set once by gpu_opt.setup, before the plan.
 pub var trunk_q6 = false;
-
-/// ZINC_TRUNK_Q4 (Gpu.trunkQ4Usable): 0 off, 1 the trunk as q4g but the lm_head, 2 with it.
-pub var trunk_q4: u8 = 0;
-
-/// Whether `m`, were it int8 per 64, goes up as q4g: an int8-able matrix the q4 kernels take
-/// (columns a multiple of 64), not the router (its picks), not a small one (little to save:
-/// under 256 rows), the lm_head only at trunk_q4 2.
-pub fn q4Role(model: *const Model, m: Mat) bool {
-    if (trunk_q4 == 0 or !Gpu.q8Ok(m) or m.cols % 64 != 0 or m.rows < 256) return false;
-    if (m.data.ptr == model.lm_head.data.ptr) return trunk_q4 >= 2;
-    const c = classOf(model, m) orelse return false;
-    return c != .router;
-}
+pub var trunk_q4 = false;
 
 /// Whether `m`, were it stored as int8 per 64, goes up as q6 (Gpu.uploadQ6Many) instead: its
 /// model has the specialized kernels (so every one-row matvec on it has an mvs_q6q8 kernel for
@@ -106,22 +94,47 @@ pub fn q6Role(model: *const Model, m: Mat) bool {
     return !q6Excluded(model, m);
 }
 
+/// Whether `m`, were it stored as int8 per 64, goes up as 4-bit q4g64 (Gpu.uploadQ4Many) instead.
+/// Excludes precision-sensitive hyper-connections, GDN gates, routers, and fused int8 matrices.
+pub fn q4Role(model: *const Model, m: Mat) bool {
+    if (!Gpu.q8Ok(m)) return false;
+    if (!q6_test_any and (mv_spec.choices(.q4q8, m.cols).len == 0 or descr.match(&model.cfg) == null)) return false;
+    return !q4Excluded(model, m);
+}
+
 /// Tests: the tiny model has no descriptor and no model widths; q6Role skips those two checks.
 pub var q6_test_any = false;
 
-/// Matrices a fused kernel reads as int8 (k_hc_up_mix: the hyper-connections' up matvecs;
-/// k_mv_silu_q8_512: the shared experts' down), and those outside the plan's classes.
-pub fn q6Excluded(model: *const Model, m: Mat) bool {
-    const c = classOf(model, m) orelse return true;
-    if (c == .router or c == .hyper_up) return true;
-    const p = m.data.ptr;
-    if (p == model.mixer.up.data.ptr) return true;
-    for (model.layers) |*l| if (p == l.moe.sh_down.data.ptr) return true;
-    return false;
+/// Whether ZINC_TRUNK_Q4=1 also packs hyper/gdn_ab/mixer.up as q6 (opt-in via ZINC_TRUNK_Q4_HYP=1;
+/// default off keeps hyper/GDN gates at q8 to preserve 32K multi-hop recall).
+pub fn trunkQ4HypOn() bool {
+    return if (libc.getenv("ZINC_TRUNK_Q4_HYP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
-/// VRAM bytes of `m` as int8 per 64, fine int8 and bf16. With trunk_q6, `q8` is its q6 size
-/// where it goes up as q6 (offload.kindOf), so the plan sees the VRAM that frees.
+/// Whether `m` is one of the precision-sensitive hyper/gdn_ab/mixer.up matrices that
+/// ZINC_TRUNK_Q4=1 packs as q6 instead of q4 (rather than upgrading arbitrary non-q4 widths).
+pub fn q6FallbackRole(model: *const Model, m: Mat) bool {
+    if (!trunkQ4HypOn() or !q6Role(model, m)) return false;
+    const c = classOf(model, m) orelse return false;
+    return c == .hyper_down or c == .hyper_up or c == .hyper_inj or c == .gdn_ab or m.data.ptr == model.mixer.up.data.ptr;
+}
+
+/// Matrices excluded from 6-bit trunk: routers (bf16) and those outside the plan's classes.
+pub fn q6Excluded(model: *const Model, m: Mat) bool {
+    const c = classOf(model, m) orelse return true;
+    return c == .router;
+}
+
+/// Matrices excluded from 4-bit trunk: precision-sensitive hyper-connections, gdn_ab, and routers.
+pub fn q4Excluded(model: *const Model, m: Mat) bool {
+    if (q6Excluded(model, m)) return true;
+    const c = classOf(model, m) orelse return true;
+    if (c == .hyper_down or c == .hyper_up or c == .hyper_inj or c == .gdn_ab) return true;
+    return m.data.ptr == model.mixer.up.data.ptr;
+}
+
+/// VRAM bytes of `m` as int8 per 64, fine int8 and bf16. With trunk_q6/q4, `q8` is its packed
+/// size where it goes up packed (offload.kindOf), so the plan sees the VRAM that frees.
 pub const Sizes = struct { q8: u64 = 0, fine: u64 = 0, bf16: u64 = 0 };
 
 pub fn sizes(m: Mat) Sizes {
@@ -129,8 +142,19 @@ pub fn sizes(m: Mat) Sizes {
 }
 
 pub fn sizesFor(m: Mat, q6: bool) Sizes {
+    return sizesForPack(m, if (q6) .q6 else .q8);
+}
+
+pub const Pack = enum { q8, q6, q4 };
+
+pub fn sizesForPack(m: Mat, pack: Pack) Sizes {
     if (!Gpu.q8Ok(m)) return .{ .q8 = m.data.len, .fine = m.data.len, .bf16 = m.data.len };
-    return .{ .q8 = m.rows * (if (q6) gpu_mod.q6gRowBytes(m.cols, 64) else if (trunk_q4 > 0 and m.cols % 64 == 0 and m.rows >= 256) gpu_mod.q4gRowBytes(m.cols) else Gpu.q8RowBytes(m.cols)), .fine = m.rows * Gpu.q8gRowBytes(m.cols, fineGl()), .bf16 = m.rows * m.cols * 2 };
+    const rb = switch (pack) {
+        .q8 => Gpu.q8RowBytes(m.cols),
+        .q6 => gpu_mod.q6gRowBytes(m.cols, 64),
+        .q4 => gpu_mod.q4gRowBytes(m.cols, 64),
+    };
+    return .{ .q8 = m.rows * rb, .fine = m.rows * Gpu.q8gRowBytes(m.cols, fineGl()), .bf16 = m.rows * m.cols * 2 };
 }
 
 test "class lists: names, groups and none" {

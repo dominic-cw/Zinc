@@ -37,6 +37,7 @@ pub fn gemvBest(mat: *const Bp3Matrix, aq: [*]const i8, sum_a: [*]const i32, act
         std.Target.x86.featureSetHas(cpu.features, .avx512f) and
         std.Target.x86.featureSetHas(cpu.features, .avx512bw) and
         std.Target.x86.featureSetHas(cpu.features, .avx512vnni) and
+        std.Target.x86.featureSetHas(cpu.features, .avx512vbmi) and
         std.Target.x86.featureSetHas(cpu.features, .gfni) and
         std.Target.x86.featureSetHas(cpu.features, .f16c))
     {

@@ -12,12 +12,18 @@ pub const Reading = struct {
 };
 
 const Dev = ?*anyopaque;
+/// nvmlProcessInfo_t (nvml.h: the v2 layout, which _v3 takes).
+const Proc = extern struct { pid: c_uint, used: c_ulonglong, gi: c_uint, ci: c_uint };
 const Fns = struct {
     util: *const fn (Dev, *[2]u32) callconv(.c) c_int,
     temp: *const fn (Dev, c_int, *u32) callconv(.c) c_int,
     power: *const fn (Dev, *u32) callconv(.c) c_int,
     limit: *const fn (Dev, *u32) callconv(.c) c_int,
     dev: Dev,
+    // per process (procVram); an older library without them keeps the rest
+    handle: *const fn (c_uint, *Dev) callconv(.c) c_int,
+    count: ?*const fn (*c_uint) callconv(.c) c_int,
+    procs: ?*const fn (Dev, *c_uint, [*]Proc) callconv(.c) c_int,
 };
 
 var once: std.atomic.Mutex = .unlocked;
@@ -38,6 +44,9 @@ fn open() ?Fns {
         .power = sym(@FieldType(Fns, "power"), lib, "nvmlDeviceGetPowerUsage") orelse return null,
         .limit = sym(@FieldType(Fns, "limit"), lib, "nvmlDeviceGetEnforcedPowerLimit") orelse return null,
         .dev = dev,
+        .handle = handle,
+        .count = sym(@typeInfo(@FieldType(Fns, "count")).optional.child, lib, "nvmlDeviceGetCount_v2"),
+        .procs = sym(@typeInfo(@FieldType(Fns, "procs")).optional.child, lib, "nvmlDeviceGetComputeRunningProcesses_v3"),
     };
 }
 
@@ -45,15 +54,47 @@ fn sym(comptime T: type, lib: *anyopaque, name: [*:0]const u8) ?T {
     return @ptrCast(@alignCast(libc.dlsym(lib, name) orelse return null));
 }
 
-/// The first GPU's figures; null without NVML.
-pub fn read() ?Reading {
-    while (!once.tryLock()) std.atomic.spinLoopHint();
-    defer once.unlock();
+fn get() ?Fns {
     if (!tried) {
         tried = true;
         fns = open();
     }
-    const f = fns orelse return null;
+    return fns;
+}
+
+/// VRAM the driver counts for this process over every GPU: its context, the kernels'
+/// modules, every allocation (the ledger's `context` row). null without NVML or its
+/// per-process call, when this pid is not listed (another pid namespace), or when the
+/// driver gives no figure (Windows' WDDM).
+pub fn procVram() ?u64 {
+    while (!once.tryLock()) std.atomic.spinLoopHint();
+    defer once.unlock();
+    const f = get() orelse return null;
+    const count = f.count orelse return null;
+    const procs = f.procs orelse return null;
+    var n: c_uint = 0;
+    if (count(&n) != 0) return null;
+    const me: c_uint = @intCast(libc.getpid());
+    var sum: ?u64 = null;
+    for (0..n) |i| {
+        var d: Dev = null;
+        if (f.handle(@intCast(i), &d) != 0) continue;
+        var ps: [64]Proc = undefined;
+        var k: c_uint = ps.len;
+        if (procs(d, &k, &ps) != 0) continue; // (more than 64 processes: not counted)
+        for (ps[0..@min(k, ps.len)]) |p| if (p.pid == me) {
+            if (p.used == std.math.maxInt(c_ulonglong)) return null;
+            sum = (sum orelse 0) + p.used;
+        };
+    }
+    return sum;
+}
+
+/// The first GPU's figures; null without NVML.
+pub fn read() ?Reading {
+    while (!once.tryLock()) std.atomic.spinLoopHint();
+    defer once.unlock();
+    const f = get() orelse return null;
     var r: Reading = .{};
     var u: [2]u32 = undefined; // nvmlUtilization_t: gpu, memory (percent)
     if (f.util(f.dev, &u) == 0) {

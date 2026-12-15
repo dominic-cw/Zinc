@@ -55,5 +55,7 @@ test "kv fit: a tool loop past the context at step 1 reports it (event, finish l
         try testing.expectEqual(@as(usize, 2), full.n); // the tool ran, the next step did not fit
         try testing.expectEqualStrings("length", o.finish());
         try testing.expect(std.mem.indexOf(u8, ev.log.items, "\"type\":\"context_full\"") != null);
+        // the ids keep the call's result and an empty answer (a stored reply splices them in)
+        try testing.expectEqualStrings(call_rf ++ "<|im_end|>\n<|im_start|>tool\npage\n<|im_end|>\n<|im_start|>assistant\n<think></think>", try tok.decode(a, o.ids[prompt.len..]));
     }
 }

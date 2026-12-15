@@ -57,6 +57,15 @@ test "a symlink run_code left in the workspace does not lead out" {
     try testing.expectEqualStrings("key", try tmp.dir.readFileAlloc(testing.io, "secret", a, .limited(10)));
 }
 
+test "Sig: a recorded ctime of 0 is never trusted as unedited" {
+    // a filesystem that reports no ctime: size+mtime+inode alone would match a
+    // same-size rewrite with its mtime set back, so a zero ctime must not match
+    const rec: files.Store.Sig = .{ .size = 44, .mtime = 123, .ctime = 0, .inode = 7 };
+    try testing.expect(!files.Store.sigMatches(rec, rec));
+    try testing.expect(files.Store.sigMatches(.{ .size = 44, .mtime = 123, .ctime = 9, .inode = 7 }, .{ .size = 44, .mtime = 123, .ctime = 9, .inode = 7 }));
+    try testing.expect(!files.Store.sigMatches(.{ .size = 44, .mtime = 123, .ctime = 9, .inode = 7 }, .{ .size = 44, .mtime = 123, .ctime = 10, .inode = 7 }));
+}
+
 /// A ustar header block: name, octal size, type flag, magic, and a valid checksum.
 fn tarHeader(buf: *[512]u8, name: []const u8, size: u64, typeflag: u8) void {
     @memset(buf, 0);

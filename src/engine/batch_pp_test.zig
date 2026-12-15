@@ -46,7 +46,7 @@ test "ping-pong rounds decode as each stream alone does" {
         if (!cached) dev.xc = null;
         if (mask != 0 and !cached) {
             dev.xc = try xcache.XCache.init(gpa, gpu, m.layers.len, c.num_experts, c.hidden_size, c.moe_inter, 0, c.top_k, .{});
-            for (m.layers, 0..) |*l, li| if (mask >> @intCast(li) & 1 != 0) try dev.xc.?.makeResident(li, l.moe.bp.?);
+            for (m.layers, 0..) |*l, li| if (mask >> @intCast(li) & 1 != 0) try dev.xc.?.makeResident(li, l.moe.bp.?, .experts);
             if (m.layers[0].moe.bp.?.rot != null) dev.xc.?.rot = try @import("xrot.zig").XRot.init(gpa, gpu, c.hidden_size, c.moe_inter) orelse return error.SkipZigTest;
         }
         var want: [prompts.len][T]u32 = undefined;

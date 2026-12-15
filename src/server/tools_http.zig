@@ -53,8 +53,10 @@ pub fn route(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8) 
         return try reply(alloc, "200 OK", "application/json", try std.json.Stringify.valueAlloc(a, info, .{}));
     }
     if (!get) return null;
+    // GET /zinc/files downloads are streamed by http.zig's serveFileDownload (B7);
+    // reaching here (no socket / no io) keeps the buffered reply as a fallback.
     const rest = target["/zinc/files".len..];
-    if (std.mem.startsWith(u8, rest, "/w/")) { // a workspace output: /zinc/files/w/<conversation>/<path>
+    if (std.mem.startsWith(u8, rest, "/w/")) {
         const p = rest[3..];
         const slash = std.mem.indexOfScalar(u8, p, '/') orelse return try err(alloc, "404 Not Found", "not found");
         const data = store.readWorkspace(a, p[0..slash], try percentDecode(a, p[slash + 1 ..]), 1 << 30) catch return try err(alloc, "404 Not Found", "not found");
@@ -144,8 +146,12 @@ fn multipart(ct: []const u8, body: []const u8) ?Part {
     return null;
 }
 
-fn percentDecode(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+pub fn percentDecode(a: std.mem.Allocator, s: []const u8) ![]const u8 {
     return std.Uri.percentDecodeInPlace(try a.dupe(u8, s));
+}
+
+pub fn mimeType(name: []const u8) []const u8 {
+    return mime(name);
 }
 
 fn mime(name: []const u8) []const u8 {

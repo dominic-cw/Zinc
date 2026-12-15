@@ -28,7 +28,7 @@ const Tensor = struct {
             },
             .rows = mat.rows,
             .cols = mat.cols,
-            .bytes = if (resident_q8 == true) mat.rows * (if (gpu.?.residentQ6(mat)) @import("../engine/gpu.zig").q6gRowBytes(mat.cols, 64) else engine.Gpu.q8RowBytes(mat.cols)) else mat.data.len,
+            .bytes = if (resident_q8 == true) mat.rows * (if (gpu.?.residentQ4(mat)) @import("../engine/gpu.zig").q4gRowBytes(mat.cols, 64) else if (gpu.?.residentQ6(mat)) @import("../engine/gpu.zig").q6gRowBytes(mat.cols, 64) else engine.Gpu.q8RowBytes(mat.cols)) else mat.data.len,
             .placement = if (resident_q8 != null) .gpu_vram else .cpu,
         };
     }
@@ -159,4 +159,21 @@ test "placement reports partial GPU offload and the active qmat down fallback" {
         try std.testing.expectEqualStrings("ternary", routed_projections[0].object.get("layout").?.string);
         try std.testing.expectEqualStrings(if (fallback) "bf16" else "ternary", routed_projections[2].object.get("layout").?.string);
     }
+}
+
+test "placement: a q4g resident tensor reports q4g bytes, not int8 rows" {
+    const alloc = std.testing.allocator;
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var gpu: engine.Gpu = undefined;
+    gpu.regions = .empty;
+    defer gpu.regions.deinit(alloc);
+    const gate = model.layers[0].moe.sh_gate;
+    const gz = @import("../engine/gpu.zig");
+    try gpu.regions.append(alloc, .{ .host = @intFromPtr(gate.data.ptr), .len = gate.data.len, .dev = 1, .q8 = true, .q4 = true, .gl = 6, .host_row = gate.rowBytes(), .dev_row = gz.q4gRowBytes(gate.cols, 64) });
+    const t = Tensor.dense("gate", gate, &gpu);
+    try std.testing.expectEqual(@as(usize, gate.rows) * gz.q4gRowBytes(gate.cols, 64), t.bytes);
 }

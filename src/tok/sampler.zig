@@ -388,6 +388,12 @@ pub fn verifyPenalised(alloc: std.mem.Allocator, logits: []const f32, params: Sa
 fn verifyInner(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, proposal: ?u32, rnd: std.Random) !u32 {
     if (logits.len == 0) return error.EmptyLogits;
     if (proposal == null or params.temperature <= 0.0) return sample(alloc, logits, params, rnd);
+    return verifyAt(alloc, logits, params, proposal, rnd.float(f64));
+}
+
+fn verifyAt(alloc: std.mem.Allocator, logits: []const f32, params: SampleParams, proposal: ?u32, u: f64) !u32 {
+    if (logits.len == 0) return error.EmptyLogits;
+    std.debug.assert(proposal != null and params.temperature > 0.0); // verifyInner guards both
 
     var cands: std.ArrayList(Candidate) = .empty;
     defer cands.deinit(alloc);
@@ -403,7 +409,7 @@ fn verifyInner(alloc: std.mem.Allocator, logits: []const f32, params: SamplePara
             fallback = c.id;
         }
     }
-    var r = rnd.float(f64) * (proposed_mass + residual_mass);
+    var r = u * (proposed_mass + residual_mass);
     if (r < proposed_mass or (proposed_mass > 0 and residual_mass == 0)) return proposal.?;
     r -= proposed_mass;
     for (cands.items) |c| {
@@ -412,6 +418,47 @@ fn verifyInner(alloc: std.mem.Allocator, logits: []const f32, params: SamplePara
         if (r < 0) return c.id;
     }
     return fallback;
+}
+
+test "point-mass verification distribution is exact under a uniform sweep" {
+    const a = std.testing.allocator;
+    const logits = [_]f32{ 5.0, 4.2, 3.6, 3.0, 2.4, 1.8, 1.2, 0.6, 0, -0.6, -1.2, -2, -3, -4, -6, -10 };
+    const params: SampleParams = .{ .temperature = 1.3, .top_k = 6, .top_p = 0.85, .min_p = 0.04 };
+    var cands: std.ArrayList(Candidate) = .empty;
+    defer cands.deinit(a);
+    const mass = try weights(a, &logits, params, &cands);
+    try std.testing.expect(cands.items.len >= 3);
+    var outside: u32 = 6;
+    for (cands.items) |c| if (c.id == outside) {
+        outside = @intCast(logits.len - 1);
+    };
+    try std.testing.expect(outside < logits.len);
+    for (cands.items) |c| try std.testing.expect(c.id != outside);
+    const n = 100_000;
+    const proposals = [_]?u32{ cands.items[0].id, cands.items[1].id, cands.items[2].id, outside };
+    for (proposals) |proposal| {
+        var hist: [logits.len]usize = @splat(0);
+        for (0..n) |i| {
+            const u = (@as(f64, @floatFromInt(i)) + 0.5) / @as(f64, n);
+            hist[try verifyAt(a, &logits, params, proposal, u)] += 1;
+        }
+        for (cands.items) |c| {
+            const want = @as(f64, c.p) / @as(f64, mass);
+            const got = @as(f64, @floatFromInt(hist[c.id])) / @as(f64, n);
+            try std.testing.expect(@abs(got - want) <= 2e-5);
+        }
+        for (logits, 0..) |_, id| {
+            var kept = false;
+            for (cands.items) |c| kept = kept or c.id == id;
+            if (!kept) try std.testing.expectEqual(@as(usize, 0), hist[id]);
+        }
+        // the outside proposal never appears; its histogram is sample's
+        // distribution (weights() is the distribution sample() draws from)
+        try std.testing.expectEqual(@as(usize, 0), hist[outside]);
+        var total: usize = 0;
+        for (hist) |h| total += h;
+        try std.testing.expectEqual(@as(usize, n), total);
+    }
 }
 
 test "penalties: presence once, frequency per count, repetition multiplicative" {
@@ -576,6 +623,22 @@ test "compact sampling matches full masked sampling with the same seed" {
             try std.testing.expectEqual(expected, ids[index]);
         }
     }
+}
+
+test "compact row penalties hit by token id, not by slot index" {
+    const a = std.testing.allocator;
+    var counts: Counts = .{};
+    defer counts.deinit(a);
+    try counts.add(a, 7);
+    const p: SampleParams = .{ .presence_penalty = 10 };
+    const ids = [_]u32{ 3, 7, 9 };
+    // by id: token 7 (slot 1) drops to -5, so argmax picks slot 2 (token 9)
+    var lg = [_]f32{ 1.0, 5.0, 4.0 };
+    applyPenaltyIds(&lg, &ids, p, &counts);
+    try std.testing.expectEqual(@as(u32, 2), argmax(&lg));
+    // by slot index (the old compact path): slot 1 is checked against counts{1},
+    // so token 7 keeps its logit and wins
+    try std.testing.expectEqual(@as(u32, 1), argmaxPenalised(&.{ 1.0, 5.0, 4.0 }, p, &counts));
 }
 
 test "top-k selection without a full sort keeps the same candidates and weights" {

@@ -1,6 +1,7 @@
 //! The KL texts: one file a domain in DIR/kl/, built from the fetched datasets, each
 //! checked against the built-in calibration text (no shared 13-gram, ngram.zig).
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const man = @import("manifest.zig");
 const ngram = @import("ngram.zig");
 const zipr = @import("../tools/zipr.zig");
@@ -37,7 +38,7 @@ pub fn writeAll(io: std.Io, a: std.mem.Allocator, m: man.Manifest, dir: []const 
 /// The KL texts `zn eval fetch` wrote (~/.zinc/evals/kl/*.txt), none when absent: what
 /// calibration must not see (zn compile, zn calib-gen).
 pub fn heldOut(io: std.Io, a: std.mem.Allocator) ![]const []const u8 {
-    const home = std.mem.span(std.c.getenv("HOME") orelse return &.{});
+    const home = std.mem.span(libc.getenv("HOME") orelse return &.{});
     const dir = try std.fmt.allocPrint(a, "{s}/{s}/evals/kl", .{ home, @import("../config.zig").dataDirName(io, home) });
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return &.{};
     defer d.close(io);

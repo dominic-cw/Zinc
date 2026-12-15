@@ -55,6 +55,8 @@ pub const Options = struct {
     allow_missing: bool = false,
     fresh: []const bool = &.{},
     on_rehash: ?*const fn (usize) void = null,
+    /// Set to the shard index when `checkShard` finds a hash mismatch (pull refetches it).
+    damaged: ?*?u32 = null,
 };
 
 pub fn verify(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, log: ?*std.Io.Writer) !Report {
@@ -91,7 +93,14 @@ pub fn verifyWith(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, o: Option
             try checkSize(io, dir, s);
         } else {
             if (o.on_rehash) |h| h(si);
-            try checkShard(io, dir, s, buf);
+            checkShard(io, dir, s, buf) catch |e| {
+                if (e == error.HashMismatch) {
+                    if (o.damaged) |dp| {
+                        dp.* = @intCast(si);
+                    }
+                }
+                return e;
+            };
             r.rehashed += 1;
         }
         r.shards += 1;

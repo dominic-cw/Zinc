@@ -8,7 +8,8 @@ pub const Kind = extract.Kind;
 
 pub const Info = struct { id: []const u8, name: []const u8, kind: Kind, bytes: usize, tokens: usize };
 
-const attached_list = ".zinc-attached";
+/// Test hook: when set, counts `Store.read` calls (uploads read back from disk).
+pub var data_reads: ?*usize = null;
 
 pub const Store = struct {
     root: []const u8,
@@ -54,6 +55,7 @@ pub const Store = struct {
     }
 
     pub fn read(s: *const Store, a: std.mem.Allocator, id: []const u8) ![]const u8 {
+        if (data_reads) |p| p.* += 1;
         try checkId(id);
         return cwd().readFileAlloc(s.io, try s.path(a, &.{ "files", id, "data" }), a, .limited(1 << 30));
     }
@@ -99,13 +101,84 @@ pub const Store = struct {
         try f.writeStreamingAll(s.io, data);
     }
 
-    /// The documents attached to the conversation so far.
+    /// Identity of the workspace copy `attachBlock` wrote: size+mtime+ctime+inode,
+    /// so an unedited attachment is recognised without rereading the upload.
+    /// ctime is the load-bearing field: it bumps on every write, chmod and rename,
+    /// and cannot be set back (utimensat cannot forge it), unlike mtime. Same-size
+    /// rewrite with mtime restored, rename-swap and hardlink-alias edits all change
+    /// it (inode catches the rename); tested in builtins_test. A read does not bump
+    /// ctime, so reading the workspace copy in attachedText is safe.
+    pub const Sig = struct { size: u64, mtime: i96, ctime: i96, inode: u64 };
+
+    fn sigPath(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8) ![]const u8 {
+        try checkConv(conv);
+        try checkId(id);
+        return s.path(a, &.{ "attached", try std.fmt.allocPrint(a, "{s}-{s}.sig", .{ conv, id }) });
+    }
+
+    fn workspaceSig(s: *const Store, a: std.mem.Allocator, conv: []const u8, rel: []const u8) !Sig {
+        const clean = try cleanPath(a, rel);
+        var dir = try cwd().openDir(s.io, try s.workspace(a, conv), .{});
+        defer dir.close(s.io);
+        const f = try beneath.openRead(s.io, dir, clean);
+        defer f.close(s.io);
+        const st = try f.stat(s.io);
+        return .{ .size = st.size, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds, .inode = @bitCast(st.inode) };
+    }
+
+    /// The recorded signature of the workspace copy for `id`, if any.
+    pub fn recordedSig(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8) ?Sig {
+        const p = s.sigPath(a, conv, id) catch return null;
+        const raw = cwd().readFileAlloc(s.io, p, a, .limited(512)) catch return null;
+        var it = std.mem.tokenizeAny(u8, raw, " \r\n\t");
+        const size = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+        const mtime = std.fmt.parseInt(i96, it.next() orelse return null, 10) catch return null;
+        const ctime = std.fmt.parseInt(i96, it.next() orelse return null, 10) catch return null;
+        const inode = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+        return .{ .size = size, .mtime = mtime, .ctime = ctime, .inode = inode };
+    }
+
+    /// Whether `now` can be trusted as the untouched attach copy recorded as `rec`: a
+    /// zero ctime (a filesystem that reports none) carries no identity, so fall back.
+    pub fn sigMatches(rec: Sig, now: Sig) bool {
+        return rec.ctime != 0 and std.meta.eql(rec, now);
+    }
+
+    /// Whether the workspace copy of `rel` is still the untouched attach copy of `id`.
+    pub fn isUnedited(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8, rel: []const u8) bool {
+        const rec = s.recordedSig(a, conv, id) orelse return false;
+        const now = s.workspaceSig(a, conv, rel) catch return false;
+        return sigMatches(rec, now);
+    }
+
+    fn recordSig(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8, rel: []const u8) !void {
+        const sig = try s.workspaceSig(a, conv, rel);
+        try cwd().createDirPath(s.io, try s.path(a, &.{"attached"}));
+        try cwd().writeFile(s.io, .{ .sub_path = try s.sigPath(a, conv, id), .data = try std.fmt.allocPrint(a, "{d} {d} {d} {d}\n", .{ sig.size, sig.mtime, sig.ctime, sig.inode }) });
+    }
+
+    fn attachedPath(s: *const Store, a: std.mem.Allocator, conv: []const u8) ![]const u8 {
+        try checkConv(conv);
+        return s.path(a, &.{ "attached", conv });
+    }
+
+    /// The documents attached to the conversation so far. The list lives at
+    /// <root>/attached/<conv>, outside the workspace, so guest code cannot forge ids
+    /// into it (an old workspace .zinc-attached is ignored: it may be forged).
     pub fn attached(s: *const Store, a: std.mem.Allocator, conv: []const u8) ![]Info {
-        const raw = s.readWorkspace(a, conv, attached_list, 1 << 20) catch return &.{};
+        const p = try s.attachedPath(a, conv);
+        const raw = cwd().readFileAlloc(s.io, p, a, .limited(1 << 20)) catch return &.{};
         var out: std.ArrayList(Info) = .empty;
         var it = std.mem.tokenizeScalar(u8, raw, '\n');
         while (it.next()) |id| try out.append(a, s.info(a, id) catch continue);
         return out.items;
+    }
+
+    fn addAttached(s: *const Store, a: std.mem.Allocator, conv: []const u8, id: []const u8) !void {
+        const p = try s.attachedPath(a, conv);
+        try cwd().createDirPath(s.io, try s.path(a, &.{"attached"}));
+        const list = cwd().readFileAlloc(s.io, p, a, .limited(1 << 20)) catch "";
+        if (std.mem.indexOf(u8, list, id) == null) try cwd().writeFile(s.io, .{ .sub_path = p, .data = try std.fmt.allocPrint(a, "{s}{s}\n", .{ list, id }) });
     }
 
     /// Put file `id` into the conversation (workspace copy, archives unpacked) and return
@@ -130,8 +203,8 @@ pub const Store = struct {
             },
             .document, .code => {
                 try s.writeWorkspace(a, conv, f.name, data);
-                const list = s.readWorkspace(a, conv, attached_list, 1 << 20) catch "";
-                if (std.mem.indexOf(u8, list, id) == null) try s.writeWorkspace(a, conv, attached_list, try std.fmt.allocPrint(a, "{s}{s}\n", .{ list, id }));
+                try s.addAttached(a, conv, id);
+                s.recordSig(a, conv, id, f.name) catch {};
                 if (f.tokens > s.max_doc_tokens) return std.fmt.allocPrint(a, "\n\n[Attached file {s}: about {d} tokens, too large to include whole. Use search_files to find passages and read_file to read parts.]", .{ f.name, f.tokens });
                 return std.fmt.allocPrint(a, "\n\n[Attached file {s}]\n{s}", .{ f.name, try s.text(a, id) });
             },

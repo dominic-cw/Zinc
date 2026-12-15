@@ -91,6 +91,11 @@ fn clientGone(fd: libc.fd_t) bool {
 /// The arrivals count when this thread's idle work began.
 threadlocal var idle_mark: u64 = 0;
 
+/// Idle work begins on this thread: a request from now on ends it (userWaiting).
+pub fn markIdle() void {
+    idle_mark = http.model_arrivals.load(.monotonic);
+}
+
 /// A request is waiting or has come since idle work began, or the server is stopping.
 pub fn userWaiting() bool {
     return http.model_waiters.load(.monotonic) > 0 or http.model_arrivals.load(.monotonic) != idle_mark or shutdown.requested();
@@ -166,6 +171,7 @@ fn modelWriter(ctx: *anyopaque, a: Alloc, span: []const Value, attempt: u8) anye
     const root = try std.json.parseFromSliceLeaky(Value, a, schema, .{});
     const lm = try http.sessionFor(cfg, prompt.ids, &.{});
     defer http.doneWith(cfg);
+    lm.limit = .{}; // no time caps: max_out bounds it, and salvage would store a cut summary as partial
     http.reseed(cfg, lm, 1000 + @as(u64, attempt));
     // no thinking budget on the summary call (see above): lm.think stays null, so max_out
     // is the schema's alone; prompt.thinking is already false (effort off above).
@@ -692,7 +698,7 @@ fn fail(a: Alloc, env: *Env, conv: *cs.Conv, n: usize, e: anyerror) Outcome {
 /// trigger, swap it in and warm the prefix cache so the user's next message hits. Gives way to
 /// any waiting request. Returns whether a swap happened.
 pub fn idle(a: Alloc, env: *Env, conv: *cs.Conv) bool {
-    idle_mark = http.model_arrivals.load(.monotonic);
+    markIdle();
     const trig = env.opts().trigger(env.maxContext());
     if (trig == 0) return false;
     const n = count(a, env, conv) catch return false;

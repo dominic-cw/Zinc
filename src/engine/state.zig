@@ -153,6 +153,10 @@ pub const State = struct {
     /// How the KV cache is stored when not kv_f32; set before the first token.
     /// ZINC_KV=nvfp4 picks NVFP4 at init.
     kv_codec: KvCodec = .bf16,
+    /// KV bytes of the --ram share other requests hold or have reserved: kv_room leaves
+    /// them out of this state's room. The scheduler sets it around a check (kv_share.zig);
+    /// 0 elsewhere (the serial path, the CLI).
+    charge: u64 = 0,
     /// Tokens per prefill chunk: more reads each expert fewer times but needs more scratch.
     prefill_chunk: usize = 512,
     /// Prompt tokens still to come after this prefill call (the scheduler's slices): GPU

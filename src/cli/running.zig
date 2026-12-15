@@ -41,6 +41,13 @@ pub fn servePort(io: std.Io, a: std.mem.Allocator, home: []const u8) u16 {
     return jsonInt(a, readFile(io, a, data, "config.json"), "port") orelse 8080;
 }
 
+/// A count of seconds config.json gives `key` (null: none, or not a count).
+pub fn configSecs(io: std.Io, a: std.mem.Allocator, home: []const u8, key: []const u8) ?u64 {
+    const data = std.fmt.allocPrint(a, "{s}/{s}", .{ home, config.dataDirName(io, home) }) catch return null;
+    const v = jsonField(a, readFile(io, a, data, "config.json"), key) orelse return null;
+    return if (v == .integer) std.math.cast(u64, v.integer) else null;
+}
+
 fn readFile(io: std.Io, a: std.mem.Allocator, dir: []const u8, name: []const u8) []const u8 {
     const p = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }) catch return "";
     return std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 16)) catch "";

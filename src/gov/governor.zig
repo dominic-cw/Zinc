@@ -46,7 +46,14 @@ pub const Options = struct {
     /// Releases memory after idle_release_ms with no request, and on pause (idle.zig).
     idle: ?*Idle = null,
     idle_release_ms: u64 = 15 * 60_000,
+    /// How long `pause` waits for running requests to end before reporting busy
+    /// (100 s: under the CLI's 120 s socket timeout, so the user hears busy, not a timeout).
+    pause_deadline_ms: u64 = 100_000,
 };
+
+/// `pause`: paused; busy (a request still ran at the deadline, nothing released);
+/// failed (no idle unit here, or the experts are still being copied into RAM).
+pub const PauseResult = enum { paused, busy, failed };
 const Idle = @import("idle.zig").Idle;
 
 /// decide: read free VRAM, set a budget; apply: work toward it while no request runs
@@ -174,13 +181,18 @@ pub const Governor = struct {
         if (g.xl) |*x| _ = x.relock(g.level.load(.monotonic) == @backingInt(Level.ok));
     }
 
-    /// Free RAM and VRAM now (`zn pause`): waits for running requests to finish.
-    pub fn pause(g: *Governor) bool {
-        const i = g.o.idle orelse return false;
-        while (!g.tryGate()) std.Io.sleep(g.io, .fromMilliseconds(5), .awake) catch {};
+    /// Free RAM and VRAM now (`zn pause`): wait up to `deadline_ms` for running
+    /// requests, retrying the gate every 5 ms; then `busy` without pausing.
+    pub fn pause(g: *Governor, deadline_ms: u64) PauseResult {
+        const i = g.o.idle orelse return .failed;
+        const t0 = nowMs();
+        while (!g.tryGate()) {
+            if (nowMs() -| t0 >= deadline_ms) return .busy;
+            std.Io.sleep(g.io, .fromMilliseconds(5), .awake) catch {};
+        }
         defer g.gate.store(0, .release);
         i.release(.paused);
-        return i.state.load(.acquire) == .paused;
+        return if (i.state.load(.acquire) == .paused) .paused else .failed;
     }
 
     /// Undo pause or idle (`zn resume`); a request does it too.

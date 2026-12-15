@@ -6,7 +6,22 @@ const config = @import("../config.zig");
 /// `zn <cmd>: unknown flag '<flag>'\n<usage>` (usage as-is, one line or more), exit code.
 /// The flag name is the user's own text: it goes out unmirrored (never into a
 /// telemetry ring), whatever writer the caller passes.
+pub const help_text =
+    \\usage: zn <command> [options]   (zn <command> --help shows that command's usage)
+    \\  serve [--ram N | --lite]      chat [--ram N | --lite]      gen [--ram N | --lite]      plan [--ram N | --lite]      bench model [--ram N | --lite]
+    \\  setup | wizard | devices | doctor | service | pull | pack | pause | resume | telemetry | tokenize | tune | vision-check | version (--version)
+    \\  quant | zir | kld | expert-ladder | alloc | sensitivity | gate | calib | calib-gen | compile | mtp-accept | draft-dump | mtp-tune | qch-train
+    \\  preflight | perf | eval | metal-check | inspect <pack.qpk> | ple-extract | status | stop | bench
+    \\  claude | codex | pi [--persist] | hermes | opencode
+    \\gen and serve use indexed prompt lookup at depth 8 by default. --mtp FILE selects MTP at depth 2 by default. --spec 0 disables speculative decoding.
+;
+
 pub fn badFlag(out: *std.Io.Writer, cmd: []const u8, flag: []const u8, usage: []const u8) !u8 {
+    if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) {
+        try out.writeAll(usage);
+        try out.flush();
+        return @backingInt(config.ExitCode.ok);
+    }
     // the flag name is user text: never let it into a telemetry ring
     var ub: [256]u8 = undefined;
     var un = @import("telemetry.zig").Unmirrored.init(out, &ub);
@@ -21,6 +36,7 @@ pub fn badFlag(out: *std.Io.Writer, cmd: []const u8, flag: []const u8, usage: []
 /// `-n` [value] typo); with none, just the usage (unmirrored: callers pass it as
 /// stderr, and the usage itself carries no user text).
 pub fn badFlagFromArgs(out: *std.Io.Writer, cmd: []const u8, args: []const []const u8, usage: []const u8) !u8 {
+    for (args) |a| if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return badFlag(out, cmd, a, usage);
     for (args) |a| if (std.mem.startsWith(u8, a, "-") and a.len > 1) return badFlag(out, cmd, a, usage);
     try out.writeAll(usage);
     try out.flush();
@@ -30,6 +46,7 @@ pub fn badFlagFromArgs(out: *std.Io.Writer, cmd: []const u8, args: []const []con
 /// Like badFlagFromArgs, but names the first dash arg no known flag matches
 /// (for `?Opts` parsers, where the failure may be a bad value of a known flag).
 pub fn badFlagFromArgsKnown(out: *std.Io.Writer, cmd: []const u8, args: []const []const u8, usage: []const u8, known: []const []const u8) !u8 {
+    for (args) |a| if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return badFlag(out, cmd, a, usage);
     outer: for (args) |a| {
         if (!std.mem.startsWith(u8, a, "-") or a.len <= 1) continue;
         for (known) |k| if (std.mem.eql(u8, a, k)) continue :outer;
@@ -143,6 +160,18 @@ test "streaming stdout and stderr sharing one file keep every line, in order" {
     const got = try tmp.dir.readFileAlloc(io, "merged.log", testing.allocator, .limited(1 << 16));
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("stderr first\nstdout second\nstderr third\n", got);
+}
+
+test "badFlag --help writes only usage and returns 0; help lists every command" {
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectEqual(@as(u8, 0), try badFlag(&out.writer, "x", "--help", "usage: x\n"));
+    try testing.expectEqualStrings("usage: x\n", out.written());
+    for ([_][]const u8{ "setup", "wizard", "devices", "doctor", "service", "pull", "pack", "pause", "resume", "telemetry", "tokenize", "tune", "vision-check", "version", "serve", "chat", "gen", "plan", "bench" }) |c|
+        try testing.expect(std.mem.indexOf(u8, help_text, c) != null);
+    try testing.expect(std.mem.indexOf(u8, help_text, "--ram N") != null);
+    try testing.expect(std.mem.indexOf(u8, help_text, "--lite") != null);
 }
 
 test "bench subcommands: extra args name the flag, show usage, exit nonzero" {

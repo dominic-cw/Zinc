@@ -73,10 +73,13 @@ fn openAssistant(a: std.mem.Allocator, out: *std.ArrayList(Msg)) Error!*Msg {
 }
 
 pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) Error!void {
+    if (str(root, "previous_response_id")) |_| return Error.PreviousResponseUnsupported;
+    const input0 = root.get("input") orelse return Error.InvalidRequest;
+    if (input0 == .array and input0.array.items.len == 0) return Error.InvalidRequest;
     if (str(root, "instructions")) |s| {
         if (s.len > 0) try out.append(a, .{ .role = .system, .parts = try texts(a, .{ .string = s }) });
     }
-    const input = root.get("input") orelse Value{ .null = {} };
+    const input = input0;
     switch (input) {
         .string => try out.append(a, .{ .role = .user, .parts = try texts(a, input) }),
         .array => |items| for (items.items) |iv| {
@@ -220,4 +223,21 @@ test "a Codex turn becomes system, user, assistant-with-calls and tool messages"
     const ts = try tools(a, root);
     try std.testing.expectEqual(@as(usize, 2), ts.len);
     try std.testing.expectEqualStrings("mcp__x__go", ts[1].object.get("function").?.object.get("name").?.string);
+}
+
+test "previous_response_id is refused and a missing or empty input is invalid" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msgs: std.ArrayList(Msg) = .empty;
+    const with_prev = (try std.json.parseFromSliceLeaky(Value, a, "{\"previous_response_id\":\"resp_x\",\"input\":\"hi\"}", .{})).object;
+    try std.testing.expectError(Error.PreviousResponseUnsupported, fromResponses(a, with_prev, &msgs));
+    const null_prev = (try std.json.parseFromSliceLeaky(Value, a, "{\"previous_response_id\":null,\"input\":\"hi\"}", .{})).object;
+    try fromResponses(a, null_prev, &msgs);
+    try std.testing.expectEqual(@as(usize, 1), msgs.items.len);
+    msgs.clearRetainingCapacity();
+    const no_input = (try std.json.parseFromSliceLeaky(Value, a, "{}", .{})).object;
+    try std.testing.expectError(Error.InvalidRequest, fromResponses(a, no_input, &msgs));
+    const empty_input = (try std.json.parseFromSliceLeaky(Value, a, "{\"input\":[]}", .{})).object;
+    try std.testing.expectError(Error.InvalidRequest, fromResponses(a, empty_input, &msgs));
 }

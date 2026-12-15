@@ -99,6 +99,36 @@ pub const Pool = struct {
         var cores: [topo.max_cpus]topo.Mask = undefined;
         const n_cores = if (pin == .off) 0 else topo.cores(io, &cores);
         const on = n_cores >= n_threads; // one core each, or none pinned
+        if (on) {
+            // interleave cores across L3 caches (CCDs) so partial dispatches use both CCDs and double aggregate L3
+            var l3g: [topo.max_cpus]topo.Mask = undefined;
+            const ng = topo.l3(io, &l3g);
+            if (ng >= 2) {
+                var reordered: [topo.max_cpus]topo.Mask = undefined;
+                var used: [topo.max_cpus]bool = @splat(false);
+                var out_n: usize = 0;
+                var picked = true;
+                while (out_n < n_cores and picked) {
+                    picked = false;
+                    for (l3g[0..ng]) |grp| {
+                        for (cores[0..n_cores], 0..) |cm, ci| {
+                            if (!used[ci] and cm.intersectWith(grp).count() > 0) {
+                                reordered[out_n] = cm;
+                                out_n += 1;
+                                used[ci] = true;
+                                picked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (cores[0..n_cores], 0..) |cm, ci| if (!used[ci]) {
+                    reordered[out_n] = cm;
+                    out_n += 1;
+                };
+                @memcpy(cores[0..n_cores], reordered[0..n_cores]);
+            }
+        }
         for (cores[0..n_cores]) |*m| if (pin == .cpu) {
             m.* = topo.first(m.*);
         };

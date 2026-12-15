@@ -251,6 +251,20 @@ test "governor: a rung shrinks the experts' tier to half and gives it back" {
     try t.expectEqual(@as(u64, 1000), tier.b);
 }
 
+test "governor: pause while a request runs is busy, then pauses after it ends" {
+    const Idle = @import("idle.zig").Idle;
+    var idle: Idle = .{};
+    defer idle.deinit();
+    var g = gov.Governor.init(t.io, .{ .psi_trigger = false, .root = "/nonexistent", .idle = &idle });
+    defer g.deinit();
+    g.enter();
+    try t.expectEqual(gov.PauseResult.busy, g.pause(50));
+    try t.expectEqual(@import("idle.zig").State.active, idle.state.load(.acquire));
+    g.leave();
+    try t.expectEqual(gov.PauseResult.paused, g.pause(50));
+    try t.expectEqual(@import("idle.zig").State.paused, idle.state.load(.acquire));
+}
+
 test "idle: wake restores the ladder's PLE ways and the current VRAM cap, not the old ones" {
     const Idle = @import("idle.zig").Idle;
     const xadapt = @import("../engine/xadapt.zig");

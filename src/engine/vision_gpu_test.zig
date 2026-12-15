@@ -6,6 +6,7 @@ const vg = @import("vision_gpu.zig");
 const vr = @import("vision_rand.zig");
 const Gpu = @import("gpu.zig").Gpu;
 const Mat = @import("mat.zig").Mat;
+const mem = @import("../mem/mem.zig");
 
 const Diff = struct { cos: f64, worst: f32, scale: f32 };
 
@@ -88,6 +89,8 @@ test "a batch of images encodes as each alone; resident weights as streamed" {
     defer g.deinit();
     const c: vision.VConfig = .{ .depth = 2, .hidden = 144, .heads = 2, .inter = 200, .out = 64, .patch = 4, .merge = 2, .pos_side = 4 };
     const v = try vr.make(a, 7, c, .bf16, false);
+    const un0 = mem.vram.getPtrConst(.untagged).taken.load(.monotonic);
+    const vis0 = mem.vram.getPtrConst(.vision).taken.load(.monotonic);
     const grids = [_][2]usize{ .{ 4, 6 }, .{ 20, 14 }, .{ 2, 2 } };
     var imgs: [3]vision.Img = undefined;
     var alone: [3][]f32 = undefined;
@@ -104,4 +107,7 @@ test "a batch of images encodes as each alone; resident weights as streamed" {
     const out = try a.alloc(f32, imgs[1].out.len);
     try std.testing.expect(try vg.encode(&v, a, g, .{ .resident = &res }, &.{.{ .patches = imgs[1].patches, .gh = 20, .gw = 14, .out = out }}));
     try std.testing.expectEqualSlices(f32, alone[1], out);
+    // the ledger: the tower's weights and run buffers are `vision`, none untagged
+    try std.testing.expectEqual(un0, mem.vram.getPtrConst(.untagged).taken.load(.monotonic));
+    try std.testing.expect(mem.vram.getPtrConst(.vision).taken.load(.monotonic) > vis0);
 }

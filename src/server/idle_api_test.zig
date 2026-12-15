@@ -58,3 +58,18 @@ test "POST /zinc/pause and /zinc/resume: PLE cache to zero ways and back; key re
     defer a.free(r.body);
     try t.expectEqualStrings("501 Not Implemented", r.status);
 }
+
+test "POST /zinc/pause while a request runs: 409 busy, not paused" {
+    var idle: Idle = .{};
+    defer idle.deinit();
+    var g = gov.Governor.init(t.io, .{ .root = "/nonexistent", .psi_trigger = false, .idle = &idle, .idle_release_ms = 60_000, .pause_deadline_ms = 50 });
+    defer g.deinit();
+    const cfg: http.ServerConfig = .{ .governor = &g };
+    g.enter(); // a request holds the gate
+    const r = try http.handleRequest(t.allocator, cfg, "POST /zinc/pause HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer t.allocator.free(r.body);
+    try t.expectEqualStrings("409 Conflict", r.status);
+    try t.expect(std.mem.indexOf(u8, r.body, "busy: a request is running; run `zn pause` again when it ends") != null);
+    try t.expectEqual(@import("../gov/idle.zig").State.active, idle.state.load(.acquire));
+    g.leave();
+}

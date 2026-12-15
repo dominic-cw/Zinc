@@ -100,28 +100,111 @@ serve() {                                       # zinc lane: the GPU is ours unt
     for _ in $(seq 180); do health && return 0; sleep 2; done
     echo "zn serve did not come up (see $traces/serve.log)"; systemctl --user stop "$unit" 2>/dev/null; return 1
 }
+# processes still inside the job's worktree, by exact PID (cwd), never by a name pattern
+inwt() {
+    r=$(realpath "$wt")                         # -cont jobs reach their worktree through a symlink
+    for p in /proc/[0-9]*; do
+        p=${p#/proc/}
+        case "$(readlink "/proc/$p/cwd" 2>/dev/null)" in "$r" | "$r"/*) echo "$p" ;; esac
+    done
+}
+# a hung command once held a job idle for 4 h (2026-12-09): stop pi when its session has not grown for
+# AGENT_STALL seconds and no young zbuild (which waits for a slot, then has its own timeout) is running.
+# On a stall, log the last tool name (names only) and the newest zbuild's age, split queue/build via
+# zbuild's queue ticket (zbuild itself logs no such split).
+stall_watch() {
+    hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    while kill -0 "$1" 2>/dev/null; do
+        sleep 60
+        line=$(find "$traces" -maxdepth 1 -name '*.jsonl' -printf '%T@\t%p\n' | sort -n | tail -1)
+        [ -n "$line" ] || continue
+        now=$(date +%s)
+        [ $(( now - ${line%%.*} )) -gt "${AGENT_STALL:-3000}" ] || continue
+        zb_pid= zb_age=                       # newest (youngest) zbuild under the worktree
+        for p in $(inwt); do
+            iszb=0; [ "$(cat "/proc/$p/comm" 2>/dev/null)" = zbuild ] && iszb=1
+            # subshell+||true: a pid that exits mid-scan must not kill the watchdog (set -e, bg subshell)
+            [ "$({ while IFS= read -r -d '' a; do case "$a" in */zbuild | zbuild) echo 1; break ;; esac; done 2>/dev/null <"/proc/$p/cmdline"; } 2>/dev/null || true)" = 1 ] && iszb=1
+            [ "$iszb" = 1 ] || continue
+            st=$(awk '{print $22}' "/proc/$p/stat" 2>/dev/null) || continue
+            age=$(( $(awk '{print int($1)}' /proc/uptime) - st / hz ))
+            { [ -z "$zb_age" ] || [ "$age" -lt "$zb_age" ]; } && { zb_age=$age; zb_pid=$p; }
+        done
+        [ -n "$zb_age" ] && [ "$zb_age" -le "${AGENT_STALL:-3000}" ] && continue
+        sess=${line#*$'\t'}
+        tool=$(tail -n 2000 "$sess" 2>/dev/null | grep -oE '"type":"toolCall","id":"[^"]*","name":"[^"]+"' | tail -1 | sed 's/.*"name":"//;s/"$//' || true)
+        [ -n "$tool" ] || tool=$(tail -n 2000 "$sess" 2>/dev/null | tr -d ' \n' | grep -oE '"type":"toolCall","id":"[^"]*","name":"[^"]+"' | tail -1 | sed 's/.*"name":"//;s/"$//' || true)
+        [ -n "$tool" ] || tool=$(tail -n 2000 "$sess" 2>/dev/null | grep -oE '"toolName":"[^"]+"' | tail -1 | sed 's/.*"toolName":"//;s/"$//' || true)
+        zb=none
+        if [ -n "$zb_age" ]; then             # ticket present = still queued, gone = building
+            q=
+            for t in "$scratch"/locks/queue/*.$zb_pid; do
+                [ -e "$t" ] || continue
+                e=$(basename "$t" | cut -d. -f2); q=$(( now - ${e:0:10} ))
+            done
+            if [ -n "$q" ]; then zb="queued ${q}s, building 0s (pid $zb_pid)"; else zb="queued 0s, building ${zb_age}s (pid $zb_pid)"; fi
+        fi
+        echo "STALLED: no agent activity for $(( ${AGENT_STALL:-3000} / 60 )) min; stopping pi ($1); last tool: ${tool:-unknown}; newest zbuild age: $zb"
+        kill -TERM "$1" 2>/dev/null
+        return
+    done
+}
+# after pi is gone, nothing of the job may keep running (servers, captures it left behind)
+reap() {
+    left=$(inwt)
+    [ -n "$left" ] || return 0
+    for p in $left; do echo "leftover: $p $(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | cut -c1-100)"; done
+    kill -TERM $left 2>/dev/null; sleep 10
+    left=$(inwt); [ -n "$left" ] && kill -KILL $left 2>/dev/null
+    return 0
+}
 run() {
     unit=
     if [ "$lane" = zinc ]; then serve || return 1; fi
     key=
     [ "$lane" = ember ] && key=$(jq -r '.openrouter.key' "$HOME/.pi/agent/auth.json")
     start=$(date +%s)
-    (cd "$wt" && OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
-        --model "$model" "$(cat "$traces/brief.md")") || { rc=$?; echo "pi exited with $rc"; }
+    # env -C, not a subshell, so $! is timeout itself and the stall check can stop it by exact PID
+    env -C "$wt" PATH="$scratch/agent-lanes/bin-guard:$PATH" OPENROUTER_API_KEY=$key timeout --kill-after=60 "${AGENT_TIMEOUT:-4h}" "$pi" --print --agent-dir "$cfg" --session-dir "$traces" \
+        --model "$model" "$(cat "$traces/brief.md")" &
+    jp=$!
+    stall_watch "$jp" &
+    sw=$!
+    wait "$jp" || { rc=$?; echo "pi exited with $rc"; }
+    kill "$sw" 2>/dev/null || true
     echo "job time: $(( $(date +%s) - start )) s"
+    reap
+    # timed out with a dirty tree: keep the evidence next to run.log for a continuation job
+    if [ "${rc:-}" = 124 ] && [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+        git -C "$wt" status --porcelain >"$traces/timeout-git-status.txt" 2>/dev/null || true
+        git -C "$wt" diff --stat HEAD >"$traces/timeout-git-diffstat.txt" 2>/dev/null || true
+        : >"$traces/TIMEOUT_DIRTY"
+        echo "timeout: worktree kept for a continuation (TIMEOUT_DIRTY in $traces)"
+    fi
     # free-tier quota (1,000 requests a day): say so plainly, so the job can move to another lane
     [ -n "${rc:-}" ] && tail -n 40 "$traces/run.log" 2>/dev/null | grep -qiE "\b429\b|rate.?limit|too many requests|quota exceeded" && echo "EMBER_QUOTA_HIT"
     [ -n "$unit" ] && systemctl --user stop "$unit" 2>/dev/null || true
     if [ -s "$logs/$job.commit" ] && [ -n "$(git -C "$wt" status --porcelain)" ]; then
         sed -i '1{n;/^[[:space:]]*$/!{x;p;x}}' "$logs/$job.commit"   # a blank line after the subject
         cp "$logs/$job.commit" "$traces/commit.txt"
+        # never commit unresolved conflicts (a job once popped another job's stash into its tree)
+        if [ -n "$(git -C "$wt" ls-files -u)" ] || git -C "$wt" grep -qE '^(<<<<<<<|>>>>>>>) ' -- . 2>/dev/null; then
+            echo "NOT COMMITTED: unresolved merge conflicts in the worktree (see git status)"; exit 0
+        fi
         git -C "$wt" add -A
         git -C "$wt" -c user.name=bybrooklyn -c user.email="$(git -C "$root" config user.email)" \
             commit -q -s -F "$logs/$job.commit" && echo "committed: $(git -C "$wt" log --oneline -1)"
     else
-        echo "nothing committed (no message at $logs/$job.commit, or no change)"
+        n=$(git -C "$wt" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
+        if [ "${n:-0}" -gt 0 ]; then
+            echo "AGENT_COMMITTED: $n commits already on agent/$job"
+        else
+            echo "nothing committed (no message at $logs/$job.commit, or no change)"
+        fi
     fi
     git -C "$wt" diff origin/main...HEAD --stat >"$traces/diffstat.txt" 2>/dev/null || true
+    # the build cache is 2-5 GB a job and /home filled twice (12-11, 12-12): drop it once the job is done
+    rm -rf "${wt:?}/.zig-cache" "${wt:?}/zig-out"
 }
 if [ "$fg" = 1 ]; then
     run 2>&1 | tee "$traces/run.log"

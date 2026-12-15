@@ -120,7 +120,7 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, wa
                     sc[i] = j.scx[t * G ..].ptr;
                     yp[i] = j.slot_y[slot * H ..].ptr;
                 }
-                bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt]);
+                bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt], .prefill);
                 slots = slots[nt..];
             }
         }
@@ -148,7 +148,7 @@ fn prefill(io: std.Io, gpa: std.mem.Allocator, rnd: std.Random, l: bpx.Layer, wa
             bpx.gemm_min = gmin;
             const reps = 200;
             const t0 = Gpu.now();
-            for (0..reps) |r| bpx.expertTokens(l, (r * 7) % E, ap[0..nt], sp[0..nt], cp[0..nt], I, yp[0..nt]);
+            for (0..reps) |r| bpx.expertTokens(l, (r * 7) % E, ap[0..nt], sp[0..nt], cp[0..nt], I, yp[0..nt], .prefill);
             us[i] = @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e3 / reps;
         }
         try out.print(" {d}: {d:.0}/{d:.0}", .{ nt, us[0], us[1] });

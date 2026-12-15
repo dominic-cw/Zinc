@@ -39,7 +39,9 @@ parallel against this file; change it only together.
   127.0.0.1 stays (zn chat/status/stop use it).
 
 ## Built-in tools
-Names the model sees (JSON schema args), executed by zn:
+zn's built-in tools are a sandbox for the web UI and `zn chat`; coding on a real repo goes
+through harness clients (`zn claude`, opencode, pi) and their own Edit tools — no new tools
+in zn for that. Names the model sees (JSON schema args), executed by zn:
 - `web_search {query, n?, recency?: "day"|"week"|"month"|"year"}`: DuckDuckGo (no key; `recency`
   is its `df=`) or the backend in `<data>/search.json` (below). All hits on the page are parsed;
   listing, tag, search, login and feed pages are dropped, the same page (canonical URL) once, at
@@ -199,8 +201,10 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   `"zinc_conversation": id` picks the workspace; else each request gets a fresh one. The JSON
   (non-stream) reply adds `"zinc_tools": [steps]`.
 - `tool_approval` also carries `"conversation"`. Tool ids are `t` + 128 random bits in hex, so the
-  approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock), sends
-  keep-alives, ends when the client leaves, and is denied after 10 minutes. "always" holds for that tool in
+  approve endpoint finds the call by id. A waiting turn holds its seat (or the model lock) and sends
+  keep-alives. A /v1 turn's wait ends when the client leaves; a conversation turn outlives
+  its client, and its wait ends on /stop (the call is "Stopped by the user" and the turn
+  ends), answer-now, or a decision. Either is denied after 10 minutes. "always" holds for that tool in
   that conversation (a /v1 turn without `zinc_conversation` has its own id, so only that turn)
   until restart, in memory (`approvals.alwaysAllowed`, at most 4096 entries, then it starts
   over); it never skips the injection gate.
@@ -218,7 +222,9 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   always asks (the gate). The guard prompt tells the model its tools are authorized.
 - Injection gate (ENFORCE, `loop.gateReason`/`Outcome.tainted`): once a turn has
   read untrusted content (tool output flagged `untrusted` — web_search/fetch/file
-  reads/MCP results —, `Request.tainted` from stored history or pasted pages, or
+  reads/MCP results —, `Request.tainted` from stored history or pasted pages,
+  a conversation turn whose messages carry any attachment (attached documents
+  and code are inlined into the prompt), or
   the repo's AGENTS.md/CLAUDE.md in the prompt, not the user's own
   ~/.config/zinc/AGENTS.md or ~/.claude/CLAUDE.md: a local `zn chat -p`
   knows; against a server, zn chat says so with `"zinc_project_instructions":true`
@@ -256,6 +262,12 @@ Approve: `POST /zinc/tools/approve {"conversation":id,"id":"t1","decision":"allo
   never a silent wait.
 - Request `stop` strings and `reasoning_format: "none"` work as on the plain path. Errors before
   the first event (bad request, context too long) are a 4xx, not a stream.
+- Tags are found by token id, as the vendor's parser does: only a generated control token
+  (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<|im_end|>`, `<|endoftext|>`) switches
+  between thinking, answer and a call, or ends the reply. The same characters as ordinary tokens
+  (a file holding `</tool_call>`, an answer naming `<think>`) stay text, on every route. The
+  decoder reads a marked decode (`tok/ctl.zig`); stop strings match with the marks skipped, so a
+  stop string still matches a control tag as its text.
 - `/v1/chat/completions` non-stream JSON adds `"content_parts":[...]`: text that came
   with `tool_calls` is delivered as the protocol allows (delta.content in stream; in the
   JSON reply, `message.content` is the joined text and `content_parts` carries the rounds).
@@ -353,8 +365,17 @@ files when stale. Code: `src/server/conv_*.zig`.
   message; docs/research/openui-2026-12.md). 409 while a turn runs in that conversation.
 - A turn runs through the tool loop when serve has tools and the settings have them on. The
   client leaving does not stop it (reload and reattach); `POST …/stop` or a server stop ends it at
-  the next token, the reply so far stored with `stopped:true`. The reply is stored as
-  `streaming:true` at the start and every 2 s, then replaced.
+  the next token, the reply so far stored with `stopped:true` (no `error`). In a tool turn the
+  steps that ran are kept, a call not yet run (or waiting for approval) is stored as "Stopped by
+  the user" with that as its result, a running call finishes first (run_code: its own time
+  limit), and nothing more is generated. A turn cut by a time cap, the step limit or a full
+  context ends the same way: its `ids` answer every call they hold (an empty answer follows
+  the last results; a call cut mid-way is not in them, one the step limit left is, with a "Not
+  run" result, then the note). The session processed the cut call, so after such a turn the
+  stored history is primed back while idle; else the next turn would prefill the reply again. The reply is stored as `streaming:true` at the start, after each
+  step, and while text comes every 2 s per step held (2 s before any; the store only appends
+  and each record holds every step), with the steps so far and `tainted` (a crash or restart
+  mid-turn keeps them), then replaced.
 - `GET /zinc/conversations/:id/stream`: the running reply's events from its start, then on to the
   end; 404 when none runs. `POST …/stop` → `{stopped}`. `POST …/answer-now` → `{answer_now}`:
   the running turn stops thinking/tool use at the next safe point (the thinking budget's bridge
@@ -477,7 +498,7 @@ turn; `/v1/chat/completions`, `/v1/messages`, `/v1/responses` are API turns. Fea
 | Tools guard system message | never | with the built-ins | inside the system prompt |
 | Pasted-URL prefetch | never | never | yes |
 | Read-ahead drafts, auto compaction | never | never | yes (compaction only when built) |
-| Thinking budget | client's explicit (`budget_tokens`/effort), else `high` (about 90 s at the measured rate with `ZINC_THINK_SECONDS=90`, opt-in for now); Zinc Auto only on opt-in (below) | same | settings `thinking` (default Auto) |
+| Thinking budget | client's explicit (`budget_tokens`/effort), else `high` (about 90 s at the measured rate; `ZINC_THINK_SECONDS=0` turns that off); Zinc Auto only on opt-in (below) | same | settings `thinking` (default Auto) |
 | Repeat guard (looping reply; never a tool call's body or a constrained reply) | yes: ends it, `finish_reason: length` | yes | yes: ends it (`zn chat` adds a note) |
 | Doom guard (a failing tool call repeated) | never | never | yes |
 | Client's own tools + constrained decode | as sent | as sent, beside built-ins | n/a (no client tools) |
@@ -490,7 +511,7 @@ bound by that entry's `max_uses`/domains. Opting in to Zinc Auto thinking (API t
 budget/effort exactly (no ask: `high`); with it, Zinc Auto judges the user's typed words.
 `zn claude` sends it (via `ANTHROPIC_CUSTOM_HEADERS` in the environment it sets). `zn chat` (remote) and the web UI are harness clients;
 nothing in settings turns these features on for an API client.
-With no explicit budget or effort (Auto included), `ZINC_THINK_SECONDS=90` also stops the
+With no explicit budget or effort (Auto included), the thinking time cap (`ZINC_THINK_SECONDS`, default 90) also stops the
 thinking after about 90 s at the last measured decode rate (`think_req.TimeCap`: ~900 tokens
 at 10 tok/s, the level's cap from ~91 tok/s; none until a reply has been measured), closed as
 at a token cap so the model answers (owner decision 2026-12-11: 8,192 tokens is 11-17 min a
@@ -514,8 +535,12 @@ over the neutral base).
   (PrefixTooShort); a stop ends a warm prefill at its next chunk. `/health` reports `warm_prompt` {tokens, how: none|held|disk|
   prefilled|an error, ms}; `ZINC_WARM=0` turns it off.
 - `GET/PUT /zinc/admin` (config.json): `context` tokens, `ram`/`vram` MiB caps (0: what is free),
-  `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool; read-only
-  `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null). PUT refuses
+  `experts` (path, "none", "" default), `mtp` auto|on|off, `host` IPv4, `tailscale` bool,
+  `vram_keep` / `expert_cache_max` MiB or null (config.json's, for the next start); read-only
+  `tailscale_address`, `status` (last line of `~/.zinc/compile/status.jsonl`, or null),
+  `vram_running` `{vram_keep, expert_cache_max: {mib, from}}` (what serve runs with; `from` is
+  the flag, the variable, `config.json` or null). PUT refuses (409) a change of a VRAM knob
+  that serve's flag or variable set (a restart keeps both, and they win over the file). PUT refuses
   a host not of this machine, a context past 1048576, an experts path that is not an experts
   file (a regular file with a Q4ZX/Q4ZB header, as the loader checks), `mtp:on` without the head,
   and (403) a change of `host` or `tailscale` unless it comes from loopback with the key.

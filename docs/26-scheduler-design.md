@@ -569,13 +569,15 @@ The expert cache and the resident expert layers follow free VRAM while serve run
 |---|---|---|
 | Slabs | `xslab.zig`, `hal` VMM calls | One reserved address range; 64 MB slabs mapped and unmapped at its top (`cuMemCreate`/`cuMemMap`). The base never moves, so kernels and graphs keep their pointers. Without VMM: one fixed allocation |
 | Cache on slabs | `xcache.zig` `setQuota`, `xslots.zig` `resize` | xslots slot ids map to pool slots. A resize keeps each layer's strongest entries (lfu count, lru2 recency), copies kept ones out of a dropped slab, then unmaps it |
-| Decision | `gov/vram.zig` (pure) | Free < `headroom` (700 MB): shrink by the deficit + 256 MB at once. Free > headroom + 256 MB + reserve (MTP head to come) for 30 s since the last shrink: grow into it. Admin `vram` cap (read at startup): growth stops at the cap less the plan's fixed parts |
+| Decision | `gov/vram.zig` (pure) | Outside = total - free - the ledger's VRAM (mem.zig; kernels and untagged allocations are zn's). `Ctl` keeps zn's grant under total - outside - keep: under keep, cut at once by the deficit + 128 MiB; 5 s calm, then grow leaving keep + 128 MiB (64 MiB steps). `cacheBudget`: the cache gets the grant less zn's other VRAM and plans (mirror room, gather, MTP head); zn's own allocations take the band, then the cache byte for byte, given back at once. keep: 256 MiB with no display on a CUDA GPU, else 512 (`--vram-keep`, §11.1). Admin `vram` cap bounds the grant |
 | Layers or slots | `placement.split` (swappable: `xadapt.policy`) | The startup plan's rule over the budget: the cache first, whole layers past 96 slots a layer |
 | Apply | `xadapt.zig` | Step thread after each step's fills (`XCache.after_step`): shrinks whole; grows 256 MB of slabs and 4 experts of a new resident layer a step (published when whole). Governor thread between requests (gate): all slabs, 32 experts a chunk. One lock, try-locked on both sides |
 | Poll | `governor.zig` `vramTick` | Every 250 ms (the RAM tick stays at 2 s) |
 | OOM | `hal.oom_hook` -> `xadapt.oomHook` | A refused `Backend.alloc` on the step thread, outside a capture: budget less the size + 64 MB, applied at once, one retry. Other threads: no retry |
-| Prefill ring | `xpf.planner` -> `xadapt.xpfGrant` | Free less 300 MB; if short of the ring's least, the cache gives the rest back first |
-| Reporting | `/health` `memory.vram_adapt`, `/zinc/stats` `engine.vram_plan` | budget, held, free, cache MB, slab MB, slots a layer, resident layers, layer being filled, grows, shrinks, OOM retries, last/max shrink ms, MB freed |
+| Prefill ring | `xpf.planner` -> `xadapt.xpfGrant` | Free less keep; if short of the ring's least, the cache gives the rest back first |
+| Prefill chunks | `prefill_dev.run` -> `hal.oom_hook` | Before the first chunk: what the chunk buffers, attention's K/V (with its 300 MB reserve) and the ring have yet to take, past free; what is held (buffers, a kept slice's K/V) is not asked for again |
+| MTP head's experts | `mtp_x.room` -> `xadapt.mtpGrant` | Free less keep; short: the cache gives the rest back at once when it holds that much (step thread), else `mtp_want` (a plan) keeps it from growing into the room and the head waits |
+| Reporting | `/health` `memory.vram_adapt`, `/zinc/stats` `engine.vram_plan` | budget, held, free, outside, others, plans, grant, keep, cache MB, slab MB, slots a layer, resident layers, layer being filled, grows, shrinks, OOM retries, last/max shrink ms, MB freed |
 
 `zn bench vram` (3070 Ti, desktop running): `cuMemGetInfo` 18 us; 1 GB of slabs grows in ~5 ms
 and gives 1 GB back in 18 ms; a 396 MB resident layer allocates in 0.2 ms and frees in 0.3 ms;
@@ -589,7 +591,7 @@ schedule gives the same logits run to run. At a fixed size the slab cache gives 
 logits (golden hash at 2, 3 and 8 slots, one slab and many).
 
 Limits: no shrink during a prefill (no step ends, the gate is held) unless one of its own
-allocations is refused; a grown cache leaves prefill's ring only what is free less 300 MB
+allocations is refused; a grown cache leaves prefill's ring only what is free less keep
 (effect unmeasured); a leading 8-bit expert layer stops resident layers (`max_layers`).
 
 Not built: trunk tier changes (int8 <-> bf16) at idle (seconds of re-upload and every graph
@@ -606,6 +608,44 @@ Verifying on the owner's box (no model run done yet):
   `last_shrink_ms` should be tens of ms, `last_freed_mb` at least the deficit.
   `nvidia-smi` shows zn's share fall.
 - `ZINC_VRAM_ADAPT=0` for the old fixed plan, to compare tok/s.
+
+### 11.1 Sharing a GPU with another server (2026-12-12, issue 74)
+
+The cache grows into whatever VRAM is free. A second server that waits for free VRAM
+instead of allocating never puts zn under pressure, so when zn starts first the other one
+may never get its room. Two knobs, each a `zn serve` flag, a variable or a key in
+`~/.zinc/config.json` (flag over variable over file; also `zn plan`'s flags). Unset, zn
+behaves as before.
+
+| Knob | Flag / variable / config key | What it does |
+|---|---|---|
+| Experts' cap | `--expert-cache-max MIB` / `ZINC_XCACHE_MAX_MB` / `expert_cache_max_mib` | The most VRAM the routed experts hold, the cache's slots and resident layers together, at start (the plan, the first build, a pinned `ZINC_XCACHE_MB`) and in every growth after (a calm, zn's own VRAM coming back, a budget set directly, a resident layer being filled). A program that starts in the room it leaves is not pressure: the cache only gives way past keep. `0`: no VRAM expert cache. The rest of zn's VRAM is not under it: the trunk, the attention mirror (up to its planned size as a conversation grows), the MTP head, per-request buffers. |
+| Keep | `--vram-keep MIB` / `ZINC_VRAM_KEEP_MB` / `vram_keep_mib` | VRAM zn leaves free (per-request buffers aside: see the limits below). At start the plan, the trunk upload and its retry, the cache's first size, the MTP head and a vision tower kept resident plan around it as if another program held it (zn starts as it would second). While it runs the cache shrinks when free VRAM falls under it, grows only past it plus the 128 MiB band, and the attention mirror and the MTP head's experts leave it free. Default 256 MiB with no display on the GPU, 512 with one. |
+
+Keep is a standing margin: when another program takes it, zn frees about as much again
+(tiny-model test: a 200 MiB keep taken, the cache gave 200 MiB more). So for a known
+co-tenant use the cap, and leave keep at its default unless the desktop needs more:
+
+1. Start the other server alone; `nvidia-smi` shows what it holds (X).
+2. `zn plan` (or `zn serve --verbose`'s `zn: plan:` line) shows zn's fixed part: the trunk,
+   the attention mirror and the MTP head (F).
+3. The cap: total VRAM - X - F - keep - about 0.3 GiB for zn's CUDA context and
+   per-request buffers. Put it where a boot start reads it: `"expert_cache_max_mib": N` in
+   `~/.zinc/config.json`, or `ZINC_XCACHE_MAX_MB=N` in `~/.zinc/serve.env` (`zn service`).
+   Check it with zn alone, under load: `engine.vram_plan.free_mb` must be at least X (the
+   other server can start) plus keep and `plans_mb` (zn's cache does not give way when it
+   does); else lower the cap by the difference. Streams' state (~66 MB each) and a vision
+   tower kept resident are zn's too.
+4. `zn doctor` shows the setting; serve's ready line and `/zinc/stats`
+   (`engine.vram_limits`, `engine.vram_plan.cache_max_mb`) show what it runs with.
+
+Limits: per-request buffers (decode rounds, prefill chunks and its expert ring, an image's
+encode) can dip under keep for a moment when the cache has nothing left to give. The mirror's room the
+plan leaves for a growing conversation counts as zn's: another program that takes it makes
+the cache give as much back; with no cache left, that conversation's attention layers run
+on the CPU. The admin `vram` setting (`vram_mib`)
+caps all of zn's VRAM while it runs, not the plan at start. Tested on the tiny model and
+the plan's arithmetic; not run on the real model beside another server.
 
 ## 12. Measured in replay (2026-12-07): cache policy, miss split, VRAM
 

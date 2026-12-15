@@ -318,7 +318,7 @@ pub const Cpu = struct {
                     sc[s] = j.c.scx[t * G ..].ptr;
                     yp[s] = j.c.slot_y[slot * H ..].ptr;
                 }
-                bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt]);
+                bpx.expertTokens(j.l, e, ap[0..nt], sp[0..nt], sc[0..nt], I, yp[0..nt], .prefill);
                 slots = slots[nt..];
             }
         }

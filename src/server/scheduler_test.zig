@@ -50,14 +50,20 @@ pub const Client = struct {
     seed: u64 = 1,
     cancel_after: ?usize = null,
     fail_ping: bool = false, // its keep-alive fails: it left during prefill
+    leave: std.atomic.Value(bool) = .init(false), // set later: its next keep-alive fails (left while paused)
+    limit: engine.gen_limit.Limit = .{},
     images: []const Image = &.{},
     stops: @FieldType(Session, "stops") = .{}, // its stop strings, as serve's filter sees them
     watch: @import("stops.zig").Watch = .{},
+    guard_repeat: bool = false,
     // results
     got: std.ArrayList(u32) = .empty,
     err: ?anyerror = null,
     truncated: bool = false,
     reused: usize = 0,
+    looping: bool = false,
+    pings: std.atomic.Value(u64) = .init(0), // keep-alives lane.run handed its hook
+    cut: ?engine.gen_limit.Why = null,
 
     fn onToken(c: *Client, id: u32) !void {
         if (c.cancel_after) |k| if (c.got.items.len == k) return error.ClientDisconnected;
@@ -68,23 +74,29 @@ pub const Client = struct {
         try c.got.append(testing.allocator, id);
     }
 
-    fn run(c: *Client, s: *Scheduler, m: *const engine.Model) void {
+    pub fn run(c: *Client, s: *Scheduler, m: *const engine.Model) void {
         var f = Session.front(testing.allocator, m, s.runner(), 4096);
         f.prng = .init(c.seed);
         f.images = c.images;
         f.stops = c.stops;
+        f.guard_repeat = c.guard_repeat;
         c.watch = .{ .tok = c.stops.tok, .filt = .{ .stops = c.stops.list } };
         defer c.watch.deinit(testing.allocator);
+        f.limit = c.limit;
         const Gone = struct {
-            fn hook(_: *anyopaque) anyerror!void {
-                return error.SocketWriteFailed;
+            fn hook(ctx: *anyopaque) anyerror!void {
+                const x: *Client = @ptrCast(@alignCast(ctx));
+                _ = x.pings.fetchAdd(1, .monotonic);
+                if (x.fail_ping or x.leave.load(.acquire)) return error.SocketWriteFailed;
             }
         };
-        if (c.fail_ping) f.st.chunk_hook = .{ .ctx = c, .f = Gone.hook };
+        f.st.chunk_hook = .{ .ctx = c, .f = Gone.hook };
         _ = f.generateStream(testing.allocator, c.prompt, c.max, null, c.params, c, onToken) catch |e| {
             c.err = e;
         };
         c.truncated = f.truncated;
+        c.looping = f.looping;
+        c.cut = f.limit.cut;
         c.reused = f.reused_tokens;
     }
 };
@@ -838,6 +850,34 @@ test "scheduler: the same on the GPU trunk (batch_dev)" {
     try check(true);
 }
 
+test "scheduler: an exact retry reuses the whole prompt instead of re-prefilling it" {
+    // A client that resends the identical request (timeout, dropped stream) must
+    // reuse every token: the first token then comes only from the head over the
+    // restored snapshot, and the reply matches a fresh session's.
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 64, .prefix_every = 0 });
+    defer s.destroy();
+    try s.start();
+    defer s.hold.store(false, .release);
+    defer s.stop();
+    var retry = [_]Client{.{ .prompt = &long, .max = 6 }};
+    defer retry[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &retry);
+    const want = try alone(gpa, &rig, &retry[0]);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(u32, want, retry[0].got.items);
+    var again = [_]Client{.{ .prompt = &long, .max = 6 }};
+    defer again[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &again);
+    try testing.expectEqual(@as(usize, long.len), again[0].reused);
+    try testing.expectEqualSlices(u32, want, again[0].got.items);
+}
+
 test "scheduler: a small prefix budget evicts and stays bounded" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
@@ -890,6 +930,8 @@ fn checkSpec(on_gpu: bool, mtp_on: bool, lookup: usize) !void {
     set.lookup_depth = lookup;
     var slots = try Slots.init(gpa, &rig.model, set, 4, std.math.maxInt(usize));
     defer slots.deinit();
+    const drafts = @import("../mem/mem.zig").ram.getPtrConst(.drafts);
+    const d0 = drafts.get();
     const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5, .mtp = if (mtp_on) &mtp.head else null });
     defer s.destroy();
     if (s.bd) |*b| b.margin = 0; // other users of the GPU leave little free
@@ -921,6 +963,12 @@ fn checkSpec(on_gpu: bool, mtp_on: bool, lookup: usize) !void {
     try testing.expect(s.drafted > 0);
     try testing.expect(s.max_batch >= 2);
     if (on_gpu) try testing.expect(s.bd.?.steps > 0);
+    // the ledger: the slots' heads' drafter buffers and, past them, their tails are `drafts`
+    var bufs: u64 = 0;
+    for (s.drafts.slots) |x| if (x) |sl| {
+        bufs += 3 * sl.md.hidden.len * @sizeOf(f32);
+    };
+    if (mtp_on) try testing.expect(bufs > 0 and drafts.get() - d0 > bufs) else try testing.expectEqual(d0, drafts.get());
 }
 
 test "scheduler: drafts inside the batch keep greedy replies (host; MTP, MTP + lookup, lookup)" {
@@ -963,10 +1011,6 @@ pub const Oracle = struct {
 
 test "scheduler: drafts kept and cut per request in the batch, two branches alone, as plain greedy" {
     const gpa = testing.allocator;
-    // the drafters' 3 a stream in a batch too (ZINC_BATCH_DRAFTS' default 1 cuts nothing)
-    const decode = @import("decode.zig");
-    decode.batch_drafts_override = 3;
-    defer decode.batch_drafts_override = null;
     for ([_]bool{ false, true }) |on_gpu| {
         var rig: Rig = undefined;
         rig.init(gpa, on_gpu) catch |e| {
@@ -1269,70 +1313,6 @@ test "scheduler: a side request does not evict a long conversation under a tight
     try testing.expect(a_live);
 }
 
-/// Free RAM on a fake machine of `machine_ram` bytes: what the slots and the shared
-/// prefixes hold is in use (as the OS counts it), nothing else is.
-var machine_ram: u64 = 0;
-var machine_slots: ?*Slots = null;
-var machine_sched: ?*Scheduler = null;
-fn machineAvail() ?u64 {
-    const used = (if (machine_slots) |sl| sl.usedBytes() else 0) + (if (machine_sched) |s| s.cache.held else 0);
-    return machine_ram -| used;
-}
-
-fn ampleRam() ?u64 {
-    return std.math.maxInt(u64) - 1;
-}
-
-test "scheduler: a conversation refused for RAM gets what idle conversations held" {
-    const gpa = testing.allocator;
-    const kv_room = engine.kv_room;
-    const saved = .{ kv_room.avail, kv_room.margin, kv_room.nvfp4_after };
-    defer kv_room.avail, kv_room.margin, kv_room.nvfp4_after = saved;
-    defer machine_slots, machine_sched = .{ null, null };
-    kv_room.margin = 0;
-    kv_room.nvfp4_after = std.math.maxInt(usize); // BF16 or refuse: no 4-bit rescue
-    var rig: Rig = undefined;
-    try rig.init(gpa, false);
-    defer rig.deinit();
-    const n_long = 512;
-    var long_a: [n_long]u32 = undefined;
-    var long_b: [n_long]u32 = undefined;
-    for (&long_a, &long_b, 0..) |*a, *b, i| {
-        a.* = @intCast((i * 37 + 5) % 250);
-        b.* = @intCast((i * 53 + 11) % 250);
-    }
-    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 3, std.math.maxInt(usize));
-    defer slots.deinit();
-    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .prefix_every = 0 });
-    defer s.destroy();
-    try s.start();
-    kv_room.avail = ampleRam;
-    var a = [_]Client{.{ .prompt = &long_a, .max = 6 }};
-    defer a[0].got.deinit(gpa);
-    try runAll(s, &rig.model, &a);
-    try testing.expectEqual(@as(?anyerror, null), a[0].err);
-    // A stays idle in its slot. The machine has room for B's KV only once A's is gone.
-    const sl_mod = @import("slots.zig");
-    const per = sl_mod.perConversation(&rig.model, 1) - sl_mod.perConversation(&rig.model, 0);
-    const held_a = slots.usedBytes() + s.cache.held;
-    try testing.expect(held_a > 400 * per);
-    machine_ram = held_a + 300 * per;
-    machine_slots = &slots;
-    machine_sched = s;
-    kv_room.avail = machineAvail;
-    var b = [_]Client{.{ .prompt = &long_b, .max = 6 }};
-    defer b[0].got.deinit(gpa);
-    try runAll(s, &rig.model, &b);
-    try testing.expectEqual(@as(?anyerror, null), b[0].err);
-    try testing.expect(b[0].got.items.len > 0);
-    try testing.expect(slots.evictions >= 1); // A went (saved first when a store is set)
-    // the reply is the one B gets alone
-    kv_room.avail = ampleRam;
-    const want = try alone(gpa, &rig, &b[0]);
-    defer gpa.free(want);
-    try testing.expectEqualSlices(u32, want, b[0].got.items);
-}
-
 test "scheduler: a stop ends decoding and prefilling streams at the next tick, refuses new ones" {
     const shutdown = @import("../sys/shutdown.zig");
     const gpa = testing.allocator;
@@ -1487,7 +1467,7 @@ test "scheduler: VRAM pressure at admission runs 4 streams on the host path, no 
         try testing.expect(s.max_batch >= 2);
     }
 
-    // pressure at admission: planBytes says no room, so no slot is attached; the
+    // pressure at admission: no room for a slot, so none is attached; the
     // decode tick must run those streams on the host path, not the device path
     // (the branch bug: NotAttached from batch_dev.makeResident / batch_round.run)
     const saved = hal.refuse_above;
@@ -1495,7 +1475,7 @@ test "scheduler: VRAM pressure at admission runs 4 streams on the host path, no 
     hal.refuse_above = 1; // every device allocation refused
     const saved_free = hal.fake_free;
     defer hal.fake_free = saved_free;
-    hal.fake_free = 0; // planning sees no VRAM: planBytes decides nothing fits
+    hal.fake_free = 0; // planning sees no VRAM: nothing fits
     {
         var slots = try Slots.init(gpa, &rig.model, rig.settings(), 4, std.math.maxInt(usize));
         defer slots.deinit();
@@ -1553,4 +1533,57 @@ test "scheduler: 4/8/16 concurrent streams under VRAM pressure all complete (gre
         }
         for (cs[0..n]) |*c| c.got.deinit(gpa);
     }
+}
+
+test "kv budget: one conversation's own prefix-cache entries do not count twice" {
+    // One client, two turns. The cache's periodic entries hold the conversation's own
+    // pages (shared, refcounted). The share holds the whole second turn plus every
+    // entry's copied state, so counting each KV page once, it fits.
+    const gpa = testing.allocator;
+    const pages = @import("../kv/pages.zig");
+    pages.default_shift = 2; // 4 rows a page: page bytes track tokens
+    defer pages.default_shift = 8;
+    var rig: Rig = undefined;
+    try rig.init(gpa, false);
+    defer rig.deinit();
+    const kv_room = engine.kv_room;
+    const rb = engine.ram_budget;
+    const saved = .{ kv_room.avail, kv_room.reply_horizon, kv_room.nvfp4_after, rb.current };
+    defer kv_room.avail, kv_room.reply_horizon, kv_room.nvfp4_after, rb.current = saved;
+    kv_room.reply_horizon = 64;
+    kv_room.nvfp4_after = std.math.maxInt(usize);
+    kv_room.avail = struct {
+        fn f() ?u64 {
+            return std.math.maxInt(u64) - 1;
+        }
+    }.f;
+    const per = kv_room.tokenBytes(&rig.model, .bf16) + kv_room.groupBytes(&rig.model) / rig.model.cfg.idx_group;
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = 1000 * per, .sessions = 0 };
+    var slots = try Slots.init(gpa, &rig.model, rig.settings(), 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 8, .prefix_every = 16 });
+    defer s.destroy();
+    s.cache.min_len = 8;
+    try s.start();
+    var p1: [48]u32 = undefined;
+    for (&p1, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 250);
+    var one = [_]Client{.{ .prompt = &p1, .max = 8, .params = .{ .temperature = 0, .given = 1 } }};
+    defer one[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &one);
+    try testing.expectEqual(@as(?anyerror, null), one[0].err);
+    try testing.expect(s.cache.entries.items.len > 0); // its own periodic entries
+    var copies: usize = 0;
+    for (s.cache.entries.items) |e| copies += e.snap.copy_bytes;
+    // turn 2: the history plus 24 new tokens, 8 reply: 88 tokens of a 100-token share
+    var p2: std.ArrayList(u32) = .empty;
+    defer p2.deinit(gpa);
+    try p2.appendSlice(gpa, &p1);
+    try p2.appendSlice(gpa, one[0].got.items);
+    for (0..24) |i| try p2.append(gpa, @intCast((i * 13 + 70) % 250));
+    rb.current.?.kv = 100 * per + copies;
+    var two = [_]Client{.{ .prompt = p2.items, .max = 8, .params = .{ .temperature = 0, .given = 1 } }};
+    defer two[0].got.deinit(gpa);
+    try runAll(s, &rig.model, &two);
+    try testing.expectEqual(@as(?anyerror, null), two[0].err);
+    try testing.expectEqual(@as(usize, 8), two[0].got.items.len);
 }

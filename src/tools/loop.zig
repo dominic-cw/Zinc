@@ -41,9 +41,17 @@ pub const Sink = struct {
     answer_now: ?*const std.atomic.Value(bool) = null,
     /// The client sees tool_approval events (a stream): else calls that need one are denied.
     can_ask: bool = true,
+    /// The user stopped the turn (on `ctx`): the generation ends at the next token, calls
+    /// not run yet are cancelled, an approval wait ends, and nothing more is generated.
+    stopped: ?*const fn (ctx: *anyopaque) bool = null,
 
     pub fn send(s: Sink, ev: Event) !void {
         return s.f(s.ctx, ev);
+    }
+
+    pub fn isStopped(s: Sink) bool {
+        const f = s.stopped orelse return false;
+        return f(s.ctx);
     }
 };
 
@@ -82,12 +90,16 @@ pub const Choice = enum { request, auto, none };
 
 pub const StepOut = struct {
     ids: []const u32, // the reply's tokens (no stop token)
+    reasoning: usize = 0, // reply tokens generated before </think>
     calls: []const []const u8, // raw <tool_call> bodies
     truncated: bool = false,
     /// "Answer now" closed the thinking (the bridge went in): this reply already answers,
     /// so its calls (none can follow </think> in that reply) are not run.
     answered_now: bool = false,
     stop: ?[]const u8 = null, // the request stop string that ended the reply
+    /// A call the decoder dropped this step ("truncated"/"in_thinking", stream_decoder);
+    /// the harness loop feeds it back as a tool error instead of ending silently.
+    dropped_call: []const u8 = "",
     reused: usize = 0, // prompt tokens the session already had
     prompt_ns: u64 = 0,
     work_ns: u64 = 0,
@@ -146,6 +158,10 @@ pub const Env = struct {
     /// Harness callers only (zn chat / agent loop): stop a doom-looping turn.
     /// A plain /v1 caller never gets its reply cut or altered for repetition.
     doom_guard: bool = false,
+    /// Harness turn: an unknown/out-of-schema call is fed back as a tool error
+    /// (counted + logged) instead of ending the turn as a client call. Set from
+    /// turn_mode.features().harness; API turns keep routing to the client.
+    harness: bool = false,
 };
 
 pub const Turn = struct {
@@ -201,7 +217,7 @@ pub const Round = struct {
 };
 
 /// A generation's figures: the reuse test checks `reused` covers all of the last history.
-pub const Gen = struct { prompt: usize, reused: usize, produced: usize, prompt_ns: u64 = 0, work_ns: u64 = 0, ttft_ns: ?u64 = null };
+pub const Gen = struct { prompt: usize, reused: usize, produced: usize, reasoning: usize = 0, prompt_ns: u64 = 0, work_ns: u64 = 0, ttft_ns: ?u64 = null };
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };
 
@@ -239,6 +255,13 @@ pub const Outcome = struct {
     harness_warm: bool = false,
     /// The turn stopped because its next step did not fit the context (finish "length").
     context_full: bool = false,
+    /// `ids` past the first prompt hold tool turns (a stored reply's ids_span "steps").
+    ids_steps: bool = false,
+    /// `ids` leave out tokens the session processed (a call the last reply left open, or one
+    /// the generator dropped): its state is no prefix of the next prompt (conv_turn primes).
+    kv_ahead: bool = false,
+    /// The user stopped the turn (Sink.stopped): what ran is kept, the rest cancelled.
+    stopped: bool = false,
     /// The next source number ([n]), counted over the turn.
     next_source: usize = 1,
     /// The turn's sources: one number per page (n, title, url, domain, date).
@@ -339,8 +362,13 @@ const Tee = struct {
         if (t.out.tick) |k| try k(t.out.ctx);
     }
 
+    fn stopped(ctx: *anyopaque) bool {
+        const t: *Tee = @ptrCast(@alignCast(ctx));
+        return t.out.isStopped();
+    }
+
     fn sink(t: *Tee) Sink {
-        return .{ .ctx = t, .f = f, .tick = tick, .can_ask = t.out.can_ask, .answer_now = t.out.answer_now };
+        return .{ .ctx = t, .f = f, .tick = tick, .can_ask = t.out.can_ask, .answer_now = t.out.answer_now, .stopped = if (t.out.stopped != null) &stopped else null };
     }
 };
 
@@ -387,7 +415,9 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
     var ids: []const u32 = turn.prompt;
     var n: usize = 0;
     var finishing = false; // answer now: one last `none` step, then the turn ends
-    while (true) : (n += 1) {
+    // stopped already (while pasted URLs were fetched): nothing is generated
+    o.stopped = sink.isStopped();
+    while (!o.stopped) : (n += 1) {
         try sink.send(.{ .round_start = n });
         const last = finishing or n + 1 >= env.max_steps;
         const choice: Choice = if (last) .none else if (n == 0) .request else .auto;
@@ -400,6 +430,7 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                 std.debug.print("zn: tool loop stopped at step {d}: the next step does not fit ({s}, {d} tokens)\n", .{ n, @errorName(e), ids.len });
                 try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"context_full\",\"step\":{d},\"tokens\":{d},\"error\":\"{s}\",\"message\":\"{s}\"}}", .{ n, ids.len, @errorName(e), context_full_text }) });
                 try sink.send(.{ .round_end = n });
+                o.ids = try closeThink(a, env.tok, turn.thinking, ids); // the last results stay answered
                 break;
             }
             return e;
@@ -412,21 +443,44 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             o.round.next_token_ns += nt;
             o.round.next_token_ms += @as(f64, @floatFromInt(nt)) / std.time.ns_per_ms;
         }
-        try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns, .ttft_ns = r.ttft_ns });
+        try gens.append(a, .{ .prompt = ids.len, .reused = r.reused, .produced = r.ids.len, .reasoning = r.reasoning, .prompt_ns = r.prompt_ns, .work_ns = r.work_ns, .ttft_ns = r.ttft_ns });
+        const ids_before = ids;
         const history = try std.mem.concat(a, u32, &.{ ids, r.ids });
         o.ids = history;
         o.truncated = r.truncated;
         o.stop = r.stop;
         if (r.answered_now) o.answered_now = true; // its thinking was closed: an answer, not a tool round
-        if (r.calls.len == 0 or last) break;
+        // a stop in the generation ended it at a token: its calls are cancelled below
+        if (sink.isStopped()) o.stopped = true;
+        const dropped = if (env.harness and !o.stopped) r.dropped_call else ""; // API turns: counted+logged in the decoder, reply ends as before
+        if (r.calls.len == 0 and dropped.len == 0) {
+            // the turn ends on this reply with no call to run: one it left open (a cut) or that
+            // the generator dropped (a stop string, a server stop) is not in its ids, which end
+            // before it, so no call is replayed without a result
+            const keep = beforeCalls(env.tok, r);
+            o.ids = try std.mem.concat(a, u32, &.{ ids, r.ids[0..keep] });
+            o.kv_ahead = keep < r.ids.len;
+            // cut in its thinking (a stop, a cap, max_tokens): closed, so the ids are what the
+            // stored reasoning renders as
+            if (r.reasoning >= r.ids.len) o.ids = try closeThink(a, env.tok, turn.thinking, o.ids);
+            break;
+        }
+
         // a truncated generation that already completed calls still runs them (below),
         // then ends: dropping completed calls would lose their tool_start/tool_end.
         // "Answer now" while this step generated: its calls are cancelled (pairing kept
         // below), never run; the answer follows with no tools.
         const now_flag = out.answer_now != null and out.answer_now.?.load(.acquire);
         if (now_flag) finishing = true;
+        // calls not run: a stop's (the turn ends here), the last step's (never dropped
+        // silently: each says it did not run, and the turn ends with a note, finish "length"),
+        // or answer now's (an answer follows)
+        var cut: ?Cut = if (o.stopped) .stop else if (last) .limit else if (finishing) .answer_now else null;
         const t_decode = nowNs();
         var builtin: std.ArrayList(tool_call.Parsed) = .empty;
+        // per built-in call: a repeat of an earlier one in a cut reply (run once; each
+        // repeat still gets a tool turn, so the ids answer every call they hold)
+        var repeat: std.ArrayList(bool) = .empty;
         var client: std.ArrayList(Call) = .empty;
         // Argument typing sees the registry's current tail too (a deferred tool
         // loaded by tool_search in an earlier step has its real schema there).
@@ -440,7 +494,10 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             }
         } else |_| {}
         for (r.calls) |raw| {
-            const p = try tool_call.parse(a, raw, offered_tools);
+            // (the last step was not asked for calls: one it wrote anyway may not parse;
+            // check() never rejects a body, only on allocation, as parse did)
+            const chk: tool_call.Check = tool_call.check(a, raw, offered_tools) catch |e| if (cut == .limit or cut == .stop) .{ .call = .{ .name = "unknown_tool", .arguments = try a.dupe(u8, "{}") } } else return e;
+            const p = chk.call;
             // truncated: a looping generation repeats one call; run each distinct (name+args) once
             if (r.truncated) {
                 var dup = false;
@@ -448,6 +505,11 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                     dup = true;
                     break;
                 };
+                if (dup) {
+                    try builtin.append(a, p);
+                    try repeat.append(a, true);
+                    continue;
+                }
                 for (client.items) |q| if (std.mem.eql(u8, q.name, p.name) and std.mem.eql(u8, q.arguments, p.arguments)) {
                     dup = true;
                     break;
@@ -455,16 +517,118 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
                 if (dup) continue;
             }
             // only built-ins this turn offered: without the grammar a page could name any
-            if (env.reg.find(p.name) != null and offered(offered_tools, p.name)) try builtin.append(a, p) else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
+            const is_builtin = env.reg.find(p.name) != null and offered(offered_tools, p.name);
+            if (env.harness and chk.fault != null and cut == null) {
+                // An unparseable body (dropped parameter) or an unknown name is a
+                // failure the model can fix in a harness turn, not a run/client
+                // call: one counted line (tool_call.check) + tool error fed back.
+                const names = try availableNames(a, env, offered_tools);
+                try client.append(a, .{ .name = "__tool_error__", .arguments = try @import("../server/tool_fail.zig").message(a, .unparseable, p.name, chk.fault.?.detail, names) });
+                continue;
+            }
+            if (!is_builtin and env.harness and !listed(offered_tools, p.name) and (cut == null or cut == .limit)) {
+                // on a harness turn a limit-cut unknown call keeps its failure
+                // text (counted once) in the closing ids instead of a NoSuchTool step
+                @import("../server/tool_fail.zig").note(.unknown_tool, p.name);
+                const names = try availableNames(a, env, offered_tools);
+                try client.append(a, .{ .name = "__tool_error__", .arguments = try @import("../server/tool_fail.zig").message(a, .unknown_tool, p.name, "", names) });
+                continue;
+            }
+            // (the step limit's/stop's calls all stay here, as steps that did not run)
+            if (cut == .limit or cut == .stop or is_builtin) {
+                try builtin.append(a, p);
+                try repeat.append(a, false);
+            } else try client.append(a, .{ .name = p.name, .arguments = p.arguments });
         }
+        const any_repeat = std.mem.indexOfScalar(bool, repeat.items, true) != null;
         {
             const d = nowNs() - t_decode;
             o.round.decode_ns += d;
             o.round.decode_ms += @as(f64, @floatFromInt(d)) / std.time.ns_per_ms;
         }
+        // A completed call beside a dropped one still runs; the error rides
+        // along as a client entry and is fed back with the tool results below.
+        if (dropped.len > 0 and builtin.items.len == 0 and client.items.len == 0) {
+            const kind: @import("../server/tool_fail.zig").Kind = if (std.mem.eql(u8, dropped, "in_thinking")) .in_thinking else .truncated;
+            const names = try availableNames(a, env, offered_tools);
+            try client.append(a, .{ .name = "__tool_error__", .arguments = try @import("../server/tool_fail.zig").message(a, kind, "", "", names) });
+        }
+        // A dropped call beside completed builtins: its error is appended
+        // after their results (below) so the model sees every failure.
+        var dropped_text: ?[]const u8 = null;
+        if (dropped.len > 0 and builtin.items.len > 0) {
+            const kind: @import("../server/tool_fail.zig").Kind = if (std.mem.eql(u8, dropped, "in_thinking")) .in_thinking else .truncated;
+            const names = try availableNames(a, env, offered_tools);
+            dropped_text = try @import("../server/tool_fail.zig").message(a, kind, "", "", names);
+        }
         if (client.items.len > 0) { // the client's tools: back to it (built-ins beside them wait)
-            for (client.items) |c| try out.send(.{ .client_call = .{ .name = c.name, .arguments = c.arguments } });
-            o.client_calls = client.items;
+            // Harness tool errors (__tool_error__) are fed back in this turn's history
+            // as tool results and the loop continues; a real client call ends it.
+            // The pseudo-call never reaches the client: beside a real call it is
+            // answered (with its dropped sibling) in the stored ids instead.
+            var real_client = false;
+            for (client.items) |c| if (!std.mem.eql(u8, c.name, "__tool_error__")) {
+                real_client = true;
+            };
+            if (!real_client) {
+                var segs0: std.ArrayList(Seg) = .empty;
+                try segs0.append(a, .{ .text = "<|im_end|>\n", .special = true });
+                for (client.items) |c| {
+                    try segs0.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                    try segs0.append(a, .{ .text = c.arguments, .special = false });
+                    try segs0.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                }
+                try segs0.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
+                // Nothing can answer them after this step (the limit, a truncated
+                // reply, answer-now): close the turn with the errors in the ids,
+                // as the below path does for calls that ran. No client call goes out.
+                if (cut != null or r.truncated) {
+                    o.ids_steps = true;
+                    const keep = beforeOpenCall(env.tok, r);
+                    o.kv_ahead = true; // the stored ids end in the error tail, not the session's: prime back next turn
+                    const tail0 = try env.tok.encodeSegments(a, segs0.items);
+                    o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..keep], tail0 }));
+                    if (cut == .limit) o.truncated = true;
+                    break;
+                }
+                const tail0 = try env.tok.encodeSegments(a, segs0.items);
+                o.ids_steps = true;
+                ids = try std.mem.concat(a, u32, &.{ history, tail0 });
+                continue;
+            }
+            if (dropped_text == null and std.mem.indexOf(u8, dropped, "__none__") == null) {
+                for (client.items) |c| if (std.mem.eql(u8, c.name, "__tool_error__")) {
+                    dropped_text = c.arguments;
+                };
+            }
+            var real: std.ArrayList(Call) = .empty;
+            for (client.items) |c| if (!std.mem.eql(u8, c.name, "__tool_error__")) try real.append(a, c);
+            for (real.items) |c| try out.send(.{ .client_call = .{ .name = c.name, .arguments = c.arguments } });
+            o.client_calls = real.items;
+            // The ids answer every call they hold plus any dropped error; a real
+            // client call beside built-ins waits (as before), but its error text
+            // and a dropped sibling ride the stored ids, never a pseudo-call event.
+            if (dropped_text != null or builtin.items.len > 0) {
+                var segs0: std.ArrayList(Seg) = .empty;
+                try segs0.append(a, .{ .text = "<|im_end|>\n", .special = true });
+                for (builtin.items) |p| {
+                    try segs0.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                    try segs0.append(a, .{ .text = Cut.limit.text(), .special = false });
+                    try segs0.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                    _ = p;
+                }
+                if (dropped_text) |dt| {
+                    try segs0.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                    try segs0.append(a, .{ .text = dt, .special = false });
+                    try segs0.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                }
+                try segs0.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
+                o.ids_steps = true;
+                const keep = beforeOpenCall(env.tok, r);
+                o.kv_ahead = keep < r.ids.len;
+                const tail0 = try env.tok.encodeSegments(a, segs0.items);
+                o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..keep], tail0 }));
+            }
             break;
         }
         const t_execute = nowNs();
@@ -475,16 +639,28 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
         // still streams while its tool runs). Serial rounds run through
         // callOneFlag with the stream context, and each call's .step event
         // and doom check fire right after that call (API event order).
-        const serial = !env.parallel or builtin.items.len <= 1;
+        const serial = !env.parallel or builtin.items.len <= 1 or any_repeat;
         var pending: ?*Streamer = null;
         defer freeStreamers(&pending);
         // Once one call in a step does not stream, stop streaming for the
         // step: later calls would re-base on [] and evict the session cache.
-        var streamable = env.prefill != null and serial and !finishing;
-        const called = if (serial) try a.alloc(Called, builtin.items.len) else try runRound(o, env, turn.conversation, builtin.items, sink, finishing);
+        var streamable = env.prefill != null and serial and cut == null and !any_repeat;
+        const called = if (serial) try a.alloc(Called, builtin.items.len) else try runRound(o, env, turn.conversation, builtin.items, sink, cut);
+        // a stop inside a parallel round cancelled its calls there: the round ends the turn
+        if (!serial and cut == null and sink.isStopped()) cut = .stop;
+        var doomed = false;
         for (builtin.items, 0..) |p, ci| {
+            if (serial and cut == null and sink.isStopped()) cut = .stop; // this call and the rest are not run
+            if (repeat.items[ci]) {
+                // a repeat of an earlier call in this cut reply: not run and no card, but a
+                // tool turn, so the ids answer every call they hold
+                try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                try segs.append(a, .{ .text = Cut.repeat.text(), .special = false });
+                try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                continue;
+            }
             const s = if (serial) blk: {
-                const c = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, finishing, if (streamable) .{ .history = history, .pending = &pending } else null);
+                const c = try callOneFlag(o, env, turn.conversation, p.name, p.arguments, true, sink, cut, if (streamable) .{ .history = history, .pending = &pending } else null);
                 if (pending) |cur| {
                     if (!cur.began()) streamable = false;
                 }
@@ -503,8 +679,8 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             };
             try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
             // answer-now cancels must not count toward the doom streak (they never ran)
-            const doom = !finishing and !s.step.ok and std.mem.eql(u8, p.name, doom_name) and std.mem.eql(u8, p.arguments, doom_args);
-            if (finishing) {
+            const doom = cut == null and !s.step.ok and std.mem.eql(u8, p.name, doom_name) and std.mem.eql(u8, p.arguments, doom_args);
+            if (cut != null) {
                 doom_name = p.name;
                 doom_args = p.arguments;
                 doom_streak = 0;
@@ -515,32 +691,79 @@ pub fn runInto(o: *Outcome, env: Env, turn: Turn, out: Sink) !void {
             }
             if (env.doom_guard and doom_streak >= 3 and !doom_warned) {
                 doom_warned = true;
-                // roll back any half-fed stream before returning (sampling+stream)
+                // roll back any half-fed stream (sampling+stream): the turn ends here
                 if (pending) |_| if (env.prefill) |pf| pf.rollback(pf.ctx);
                 freeStreamers(&pending);
                 try sink.send(.{ .zinc = try std.fmt.allocPrint(a, "{{\"type\":\"doom_loop\",\"name\":\"{s}\"}}", .{p.name}) });
-                try tee.content.appendSlice(a, repeat_guard.doom_note);
-                try out.send(.{ .content = repeat_guard.doom_note });
-                o.ids = history;
-                o.content = tee.content.items;
-                o.reasoning = tee.reasoning.items;
-                o.steps = steps.items;
-                o.gens = gens.items;
-                return;
+                doomed = true;
             }
             try segs.append(a, .{ .text = s.text, .special = false });
             try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+            if (doomed) {
+                // the rest of the round keeps its tool turns too: a parallel round's calls ran,
+                // a serial round's are not run
+                for (builtin.items[ci + 1 ..], repeat.items[ci + 1 ..], ci + 1..) |q, rep, cj| {
+                    if (rep) {
+                        try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                        try segs.append(a, .{ .text = Cut.repeat.text(), .special = false });
+                        try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                        continue;
+                    }
+                    const c = if (serial) try cancelledStep(o, sink, null, q.name, q.arguments, .doom) else called[cj];
+                    var st = c.step;
+                    st.round = n;
+                    try steps.append(a, st);
+                    try sink.send(.{ .step = st });
+                    try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+                    try segs.append(a, .{ .text = c.text, .special = false });
+                    try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+                }
+                break;
+            }
+        }
+        if (doomed) {
+            // the same clean end as a stop: every call answered, an empty answer, then the note
+            try segs.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
+            const tail = try env.tok.encodeSegments(a, segs.items);
+            o.ids_steps = true;
+            const keep = beforeOpenCall(env.tok, r);
+            o.kv_ahead = keep < r.ids.len;
+            o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..keep], tail }));
+            // through the tee: content, this round's part (what a stored conversation keeps) and out
+            try sink.send(.{ .content = repeat_guard.doom_note });
+            o.ids = try std.mem.concat(a, u32, &.{ o.ids, try env.tok.encode(a, repeat_guard.doom_note) });
+            break;
         }
         {
             const d = nowNs() - t_execute;
             o.round.execute_ns += d;
             o.round.execute_ms += @as(f64, @floatFromInt(d)) / std.time.ns_per_ms;
         }
+        if (dropped_text) |dt| {
+            try segs.append(a, .{ .text = "<|im_start|>tool\n", .special = true });
+            try segs.append(a, .{ .text = dt, .special = false });
+            try segs.append(a, .{ .text = "\n<|im_end|>\n", .special = true });
+        }
         const t_prefill = nowNs();
         try segs.append(a, .{ .text = if (turn.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", .special = true });
-        if (r.truncated) break; // the calls ran; no room for another generation
         const tail = try env.tok.encodeSegments(a, segs.items);
         ids = try std.mem.concat(a, u32, &.{ history, tail });
+        o.ids_steps = true;
+        if (sink.isStopped()) o.stopped = true;
+        if (o.stopped or r.truncated or cut == .limit) {
+            // the calls ran (or did not: a stop, the step limit) and nothing answers them: the
+            // ids get their tool turns and an empty answer; a call the cut left open is not in them
+            const keep = beforeOpenCall(env.tok, r);
+            o.kv_ahead = keep < r.ids.len;
+            o.ids = try closeThink(a, env.tok, turn.thinking, try std.mem.concat(a, u32, &.{ ids_before, r.ids[0..keep], tail }));
+            if (cut == .limit) {
+                o.truncated = true;
+                // through the tee: content, this round's part (what a stored conversation keeps) and out
+                try sink.send(.{ .content = limit_note });
+                o.ids = try std.mem.concat(a, u32, &.{ o.ids, try env.tok.encode(a, limit_note) });
+            }
+            break;
+        }
         {
             const d = nowNs() - t_prefill;
             o.round.prefill_ns += d;
@@ -728,14 +951,10 @@ const Streamer = struct {
             s.fail();
             return;
         };
-        if (s.at < shown.len) {
-            s.feedTail(shown[s.at..]) catch {
-                s.fail();
-                return;
-            };
-        }
-        if (shown.len < text.len) {
-            s.feedTail(text[shown.len..]) catch {
+        // one feed: the tail and the clip note tokenize as one segment, as
+        // the next step encodes them, so the session state can be reused
+        if (s.at < text.len) {
+            s.feedTail(text[s.at..]) catch {
                 s.fail();
                 return;
             };
@@ -798,6 +1017,133 @@ pub const Seg = struct { text: []const u8, special: bool };
 
 /// `name` is among the turn's tools (OpenAI {function:{name}}, or Anthropic/Responses
 /// with a top-level name); no list: every built-in.
+/// A schema mismatch for `name`: required property missing, a declared
+/// property of the wrong JSON type, or (closed schema) an undeclared key.
+/// Returns an owned detail string the model can act on, or null when it fits.
+/// The schema comes from the registry tool (its real schema), so deferred
+/// stubs (additionalProperties) never mismatch.
+fn schemaProblem(a: std.mem.Allocator, env: Env, name: []const u8, args: Value) !?[]u8 {
+    const t = env.reg.find(name) orelse return null;
+    if (t.deferred and !t.loaded) return null; // unloaded stubs are open schemas
+    var schema = std.json.parseFromSlice(Value, a, if (t.loaded and t.full_schema.len > 0) t.full_schema else t.schema, .{}) catch return null;
+    defer schema.deinit();
+    const root = schema.value;
+    const props = if (root == .object) root.object.get("properties") orelse return null else return null;
+    if (props != .object or args != .object) return null;
+    if (root.object.get("required")) |req| {
+        if (req == .array) {
+            for (req.array.items) |r| {
+                if (r != .string) continue;
+                if (!args.object.contains(r.string)) return try std.fmt.allocPrint(a, "missing required argument '{s}'", .{r.string});
+            }
+        }
+    }
+    var it = args.object.iterator();
+    while (it.next()) |kv| {
+        const spec = props.object.get(kv.key_ptr.*);
+        if (spec == null) {
+            const closed = if (root.object.get("additionalProperties")) |ap| ap == .bool and !ap.bool else false;
+            if (closed) return try std.fmt.allocPrint(a, "unknown argument '{s}' for {s}", .{ kv.key_ptr.*, name });
+            continue;
+        }
+        if (typeMismatch(spec.?, kv.value_ptr.*)) return try std.fmt.allocPrint(a, "argument '{s}' has the wrong type (expected {s})", .{ kv.key_ptr.*, typeName(spec.?) });
+    }
+    return null;
+}
+
+/// The declared types of a property ("null" allowed, unions split), empty
+/// when it declares none (any value fits).
+fn typeNames(spec: Value, out: *[2][]const u8) []const []const u8 {
+    if (spec != .object) return &.{};
+    const ty = spec.object.get("type") orelse return &.{};
+    if (ty == .string) {
+        out[0] = ty.string;
+        return out[0..1];
+    }
+    if (ty == .array) {
+        var n: usize = 0;
+        for (ty.array.items) |alt| {
+            if (alt != .string) continue;
+            if (n < 2) {
+                out[n] = alt.string;
+                n += 1;
+            } else return &.{}; // 3+ alternatives: any mismatched reading is ours to get wrong; let it run
+        }
+        return out[0..n];
+    }
+    return &.{};
+}
+
+fn typeMismatch(spec: Value, v: Value) bool {
+    var buf: [2][]const u8 = undefined;
+    const wants = typeNames(spec, &buf);
+    if (wants.len == 0) return false;
+    for (wants) |want| {
+        const ok = switch (v) {
+            .null => std.mem.eql(u8, want, "null"),
+            .string => std.mem.eql(u8, want, "string"),
+            .integer => std.mem.eql(u8, want, "integer") or std.mem.eql(u8, want, "number"),
+            .float => std.mem.eql(u8, want, "number"),
+            .bool => std.mem.eql(u8, want, "boolean"),
+            .array => std.mem.eql(u8, want, "array"),
+            .object => std.mem.eql(u8, want, "object"),
+            else => false,
+        };
+        if (ok) return false;
+    }
+    return true;
+}
+
+fn typeName(spec: Value) []const u8 {
+    var buf: [2][]const u8 = undefined;
+    for (typeNames(spec, &buf)) |t| if (!std.mem.eql(u8, t, "null")) return t;
+    return "string";
+}
+
+/// The error text + Step for a call that never ran (schema mismatch): the
+/// model sees it as a tool result and the turn continues.
+fn schemaStep(o: *Outcome, sink: Sink, name: []const u8, arguments: []const u8, problem: []const u8, available: []const []const u8) !Called {
+    const a = o.arena.allocator();
+    @import("../server/tool_fail.zig").note(.schema_mismatch, name);
+    const text = try @import("../server/tool_fail.zig").message(a, .schema_mismatch, name, problem, available);
+    var idb: [approvals.id_len]u8 = undefined;
+    const id = try a.dupe(u8, approvals.nextId(&idb));
+    const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
+    const step: Step = .{ .id = id, .name = name, .args = args, .ok = false, .summary = "Arguments do not match the schema", .ms = 0, .preview = try tool.clip(a, text, 300), .text = text };
+    try sendEnd(a, sink, step);
+    return .{ .step = step, .text = text };
+}
+
+/// Strictly listed in the turn's tools (a null list lists nothing, unlike
+/// `offered` where null means unrestricted).
+fn listed(tools: ?Value, name: []const u8) bool {
+    const t = tools orelse return false;
+    if (t != .array) return false;
+    return offered(tools, name);
+}
+
+fn availableNames(a: std.mem.Allocator, env: Env, tools: ?Value) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    const seen = tools orelse .null;
+    if (seen == .array) {
+        for (seen.array.items) |x| {
+            if (x != .object) continue;
+            const holder = if (x.object.get("function")) |f| f else x;
+            const n = if (holder == .object) holder.object.get("name") orelse continue else continue;
+            if (n == .string) try names.append(a, n.string);
+        }
+    }
+    for (env.reg.list.items) |t| {
+        var dup = false;
+        for (names.items) |n| if (std.mem.eql(u8, n, t.name)) {
+            dup = true;
+            break;
+        };
+        if (!dup) try names.append(a, t.name);
+    }
+    return names.items;
+}
+
 fn offered(tools: ?Value, name: []const u8) bool {
     const t = tools orelse return true;
     if (t != .array) return true;
@@ -902,13 +1248,18 @@ fn askApproval(o: *Outcome, env: Env, conversation: []const u8, sink: Sink, id: 
         return .{ .blocked = step };
     }
     const ev = try std.json.Stringify.valueAlloc(a, .{ .type = "tool_approval", .id = id, .name = name, .args = args, .description = step.description, .conversation = conversation }, .{});
-    try sink.send(.{ .zinc = ev });
-    const d = try approvals.wait(id, conversation, name, env.approval_timeout_ms, sink.ctx, sink.tick, sink.answer_now);
+    // registered before it is announced: a decision sent the instant it arrives finds it
+    const pend = try approvals.register(id, conversation, name);
+    sink.send(.{ .zinc = ev }) catch |e| {
+        approvals.drop(id, pend);
+        return e;
+    };
+    const d = try approvals.waitOn(pend, id, env.approval_timeout_ms, .{ .ctx = sink.ctx, .tick = sink.tick, .cancel = sink.answer_now, .stop = sink.stopped });
     if (d == .deny) {
-        const now_asked = sink.answer_now != null and sink.answer_now.?.load(.acquire);
-        step.summary = if (now_asked) "Cancelled by the user" else if (gated_reason != null) "Blocked (tainted turn)" else "Denied";
+        const why: ?Cut = if (sink.isStopped()) .stop else if (sink.answer_now != null and sink.answer_now.?.load(.acquire)) .answer_now else null;
+        step.summary = if (why) |w| w.summary() else if (gated_reason != null) "Blocked (tainted turn)" else "Denied";
         try sendEnd(a, sink, step);
-        step.text = if (now_asked) "Cancelled by the user (answer now): the call was not run. Answer with what you have." else if (gated_reason) |r| r else "The user denied this tool call.";
+        step.text = if (why) |w| w.text() else if (gated_reason) |r| r else "The user denied this tool call.";
         return .{ .blocked = step };
     }
     if (d == .always and gated_reason == null) try approvals.allowAlways(conversation, name);
@@ -920,12 +1271,16 @@ fn askApproval(o: *Outcome, env: Env, conversation: []const u8, sink: Sink, id: 
 /// then run together, at most parallel_max at a time, except the serial ones (run_code,
 /// MCP) which run alone in order. Results are merged into the turn in call order, so
 /// source numbers and the model-facing text are exactly as if run one by one.
-fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool_call.Parsed, sink: Sink, finishing: bool) ![]Called {
+fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool_call.Parsed, sink: Sink, cut_in: ?Cut) ![]Called {
     const a = o.arena.allocator();
+    var cut = cut_in;
     // Fast path: serial, exactly as before (also /v1, which never sets parallel).
     if (!env.parallel or calls.len <= 1) {
         const out = try a.alloc(Called, calls.len);
-        for (calls, out) |p, *c| c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, finishing, null);
+        for (calls, out) |p, *c| {
+            if (cut == null and sink.isStopped()) cut = .stop;
+            c.* = try callOneFlag(o, env, conversation, p.name, p.arguments, true, sink, cut, null);
+        }
         return out;
     }
     // Phase 1 (this thread): ids, args, approvals one by one, tool_start each.
@@ -938,14 +1293,21 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     const guard: *SinkGuard = try a.create(SinkGuard);
     guard.* = .{ .sink = sink };
     for (calls, exs, skip, approved, 0..) |p, *e, *sk, *ap, i| {
-        if (finishing) {
-            sk.* = try cancelledStep(o, sink, p.name, p.arguments);
+        if (cut == null and sink.isStopped()) cut = .stop;
+        if (cut) |why| {
+            sk.* = try cancelledStep(o, sink, null, p.name, p.arguments, why);
             continue;
         }
         const t = env.reg.find(p.name) orelse return error.NoSuchTool;
+        const args0: Value = std.json.parseFromSliceLeaky(Value, a, p.arguments, .{}) catch .{ .object = .empty };
+        if (env.harness) if (try schemaProblem(a, env, p.name, args0)) |problem| {
+            const names = try availableNames(a, env, null);
+            sk.* = try schemaStep(o, sink, p.name, p.arguments, problem, names);
+            continue;
+        };
         var idb: [approvals.id_len]u8 = undefined;
         const id = try a.dupe(u8, approvals.nextId(&idb));
-        const args: Value = std.json.parseFromSliceLeaky(Value, a, p.arguments, .{}) catch .{ .object = .empty };
+        const args: Value = args0;
         const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
         e.t = t;
         e.obj = obj;
@@ -994,6 +1356,14 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     const cap = @max(1, @min(env.parallel_max, 4));
     var i: usize = 0;
     while (i < exs.len) {
+        if (sink.isStopped()) {
+            // a stop: what has not run yet is cancelled (its tool_start went out: same id)
+            for (exs[i..], skip[i..], approved[i..], calls[i..]) |*e, *sk, ap, p| if (sk.* == null and ap) {
+                sk.* = try cancelledStep(o, sink, e.id, p.name, p.arguments, .stop);
+                e.arena.deinit();
+            };
+            break;
+        }
         if (skip[i] != null or exs[i].dup_of != null) {
             i += 1;
             continue;
@@ -1068,27 +1438,93 @@ fn runRound(o: *Outcome, env: Env, conversation: []const u8, calls: []const tool
     return out;
 }
 
-fn cancelledStep(o: *Outcome, sink: Sink, name: []const u8, arguments: []const u8) !Called {
+/// What the last step says when it still called a tool (finish "length").
+const limit_note = "\n\n[Stopped: the step limit was reached before this tool call ran. Say continue to go on.]";
+
+/// The ids end in an open <think> (an empty answer after the last tool turns, or a reply
+/// cut in its thinking): </think> closes it, as the chat template writes a stored reply
+/// (thinking off: the prompt has "<think></think>" already).
+fn closeThink(a: std.mem.Allocator, tok: *const bpe.Tokenizer, thinking: bool, ids: []const u32) ![]const u32 {
+    if (!thinking) return ids;
+    const e = tok.special_to_id.get("</think>") orelse return ids;
+    return std.mem.concat(a, u32, &.{ ids, &.{e} });
+}
+
+/// Where a reply's ids stop when none of its calls run: before its first <tool_call>
+/// after the reasoning (none: all of them).
+fn beforeCalls(tok: *const bpe.Tokenizer, r: StepOut) usize {
+    const open = tok.special_to_id.get("<tool_call>") orelse return r.ids.len;
+    return std.mem.indexOfScalarPos(u32, r.ids, @min(r.reasoning, r.ids.len), open) orelse r.ids.len;
+}
+
+/// Where they stop when its calls ran: before a <tool_call> the cut left unclosed.
+fn beforeOpenCall(tok: *const bpe.Tokenizer, r: StepOut) usize {
+    const open = tok.special_to_id.get("<tool_call>") orelse return r.ids.len;
+    const close = tok.special_to_id.get("</tool_call>") orelse return r.ids.len;
+    const from = @min(r.reasoning, r.ids.len);
+    var at: ?usize = null;
+    for (r.ids[from..], from..) |id, k| {
+        if (id == open) at = k else if (id == close) at = null;
+    }
+    return at orelse r.ids.len;
+}
+
+/// Why a call is not run: answer now (an answer follows), the step limit or a stop (the
+/// turn ends).
+const Cut = enum {
+    answer_now,
+    limit,
+    stop,
+    repeat,
+    doom,
+    fn summary(c: Cut) []const u8 {
+        return switch (c) {
+            .answer_now => "Cancelled by the user",
+            .limit => "Not run (step limit)",
+            .stop => "Stopped by the user",
+            .repeat => "Not run (repeated call)",
+            .doom => "Not run (repeated failure)",
+        };
+    }
+    fn text(c: Cut) []const u8 {
+        return switch (c) {
+            .answer_now => "Cancelled by the user (answer now): the call was not run. Answer with what you have.",
+            .limit => "Not run: the step limit was reached before this call ran.",
+            .stop => "Stopped by the user: the call was not run.",
+            .repeat => "Not run: the same call came earlier in this reply; its result is above.",
+            .doom => "Not run: the same call failed three times in a row, so the turn stopped.",
+        };
+    }
+};
+
+/// A call that is not run, as a step (its tool turn tells the model so). `id_in`: the id
+/// its tool_start already carried, else a new one.
+fn cancelledStep(o: *Outcome, sink: Sink, id_in: ?[]const u8, name: []const u8, arguments: []const u8, why: Cut) !Called {
     const a = o.arena.allocator();
     var idb: [approvals.id_len]u8 = undefined;
-    const id = try a.dupe(u8, approvals.nextId(&idb));
+    const id = id_in orelse try a.dupe(u8, approvals.nextId(&idb));
     const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
-    const step: Step = .{ .id = id, .name = name, .args = args, .ok = false, .summary = "Cancelled by the user", .ms = 0, .preview = "", .text = "Cancelled by the user (answer now): the call was not run. Answer with what you have." };
+    const step: Step = .{ .id = id, .name = name, .args = args, .ok = false, .summary = why.summary(), .ms = 0, .preview = "", .text = why.text() };
     try sendEnd(a, sink, step);
     return .{ .step = step, .text = step.text };
 }
 
 pub fn callOne(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink) !Called {
-    return callOneFlag(o, env, conversation, name, arguments, ask, sink, false, null);
+    return callOneFlag(o, env, conversation, name, arguments, ask, sink, null, null);
 }
 
-fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink, cancelled_flag: bool, stream: ?StreamCtx) !Called {
-    if (cancelled_flag) return cancelledStep(o, sink, name, arguments);
+fn callOneFlag(o: *Outcome, env: Env, conversation: []const u8, name: []const u8, arguments: []const u8, ask: bool, sink: Sink, cut: ?Cut, stream: ?StreamCtx) !Called {
+    if (cut) |why| return cancelledStep(o, sink, null, name, arguments, why);
     const a = o.arena.allocator();
     const t = env.reg.find(name) orelse return error.NoSuchTool;
+    const args0: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
+    if (env.harness) if (try schemaProblem(a, env, name, args0)) |problem| {
+        const names = try availableNames(a, env, null);
+        return schemaStep(o, sink, name, arguments, problem, names);
+    };
     var idb: [approvals.id_len]u8 = undefined;
     const id = try a.dupe(u8, approvals.nextId(&idb));
-    const args: Value = std.json.parseFromSliceLeaky(Value, a, arguments, .{}) catch .{ .object = .empty };
+    const args: Value = args0;
     const obj = if (args == .object) args.object else std.json.ObjectMap.empty;
     var step: Step = .{ .id = id, .name = t.name, .args = args, .ok = false, .summary = "", .ms = 0, .preview = "", .description = tool.str(obj, "description") orelse "" };
 

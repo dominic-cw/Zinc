@@ -128,6 +128,7 @@ extern "c" fn zinc_cuda_set_device(device_ordinal: c_int) bool;
 extern "c" fn zinc_cuda_shutdown() void;
 extern "c" fn zinc_cuda_dev_info(out: *DevInfo) bool;
 extern "c" fn zinc_cuda_dev_info_at(ordinal: c_int, out: *DevInfo) bool;
+extern "c" fn zinc_cuda_display() c_int;
 extern "c" fn zinc_cuda_mem_info(out_free: *u64, out_total: *u64) bool;
 extern "c" fn zinc_cuda_buf_alloc(bytes: usize) DevPtr;
 extern "c" fn zinc_cuda_buf_free(ptr: DevPtr) void;
@@ -278,6 +279,17 @@ pub var oom_hook: ?*const fn (bytes: usize) bool = null;
 pub var refuse_above: ?usize = null;
 /// Tests: memInfo reports this many free bytes (VRAM pressure at planning time).
 pub var fake_free: ?u64 = null;
+/// Tests: a card of `total` bytes, `outside` of them another's: free is what the ledger
+/// leaves, and an allocation past it is refused at once (counted; no oom_hook retry).
+pub const FakeCard = struct {
+    total: u64,
+    outside: u64,
+    refused: usize = 0,
+    pub fn free(k: *const FakeCard) u64 {
+        return k.total -| k.outside -| mem.vramHeld();
+    }
+};
+pub var fake_card: ?*FakeCard = null;
 
 const GrowTable = struct {
     var seen: [32][]const u8 = @splat("");
@@ -449,6 +461,15 @@ pub const Api = enum { none, cuda, vulkan };
 pub var api: Api = .none;
 var chosen = false;
 
+/// Whether a display runs on the GPU (CUDA's KERNEL_EXEC_TIMEOUT: its watchdog); null when
+/// it cannot be told (Vulkan, HIP). A Mac always has one.
+pub fn displayOn() ?bool {
+    if (comptime metal) return true;
+    if (api != .cuda or hip) return null;
+    const v = zinc_cuda_display();
+    return if (v < 0) null else v != 0;
+}
+
 /// Whether the Vulkan HAL is the one in use.
 pub fn vulkan() bool {
     return !metal and api == .vulkan;
@@ -466,9 +487,11 @@ fn choose(ordinal: c_int) void {
     const want = if (std.c.getenv("ZINC_GPU")) |v| std.mem.span(v) else "";
     if (std.mem.eql(u8, want, "cpu") or std.mem.eql(u8, want, "metal")) return;
     const hip_on = if (std.c.getenv("ZINC_HIP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    // auto (-1) asks as ordinal 0 does: CUDA when any card answers, the pick after (was
+    // init(-1), always false: an NVIDIA box ran on Vulkan, its display unknown)
     if (std.mem.eql(u8, want, "vulkan")) {
         api = .vulkan;
-    } else if (hip_on or std.mem.eql(u8, want, "cuda") or watch.run(.cuda, zinc_cuda_init, .{ordinal})) {
+    } else if (hip_on or std.mem.eql(u8, want, "cuda") or watch.run(.cuda, zinc_cuda_init, .{@max(ordinal, 0)})) {
         api = .cuda; // (ZINC_HIP=1: the Cuda struct's calls go to hip_hal.c)
     } else api = .vulkan;
 }
@@ -564,6 +587,7 @@ const Dispatch = struct {
     pub fn memInfo() ?MemInfo {
         if (ctxDead()) return null;
         const m = memInfoReal() orelse return null;
+        if (fake_card) |k| return .{ .free = k.free(), .total = k.total };
         return if (fake_free) |f| .{ .free = f, .total = m.total } else m;
     }
     fn memInfoReal() ?MemInfo {
@@ -595,6 +619,10 @@ const Dispatch = struct {
     fn allocNow(bytes: usize) !DevPtr {
         if (ctxDead()) return error.GpuDead;
         if (refuse_above) |r| if (bytes > r) return error.GpuOom; // (tests: CUDA's and Vulkan's)
+        if (fake_card) |k| if (bytes > k.free()) {
+            k.refused += 1;
+            return error.GpuOom;
+        };
         if (!vulkan()) return Cuda.alloc(bytes);
         const p = Vk.alloc(bytes);
         if (p != 0) return p;
@@ -690,7 +718,9 @@ const Dispatch = struct {
         if (vulkan() or hip or metal) return null;
         return Cuda.hostMap(p);
     }
-    /// Pinned host memory, counted in RAM's `staging`.
+    /// Pinned host memory, counted in RAM's `staging`. Not in RssAnon: CUDA's pinned pages
+    /// are the driver's shared mapping (RssShmem; 12-12, 3070 Ti: a touched 64 MiB ring
+    /// moved RssAnon 0, RssShmem 64 MiB), so the ledger keeps staging out of `runtime`.
     pub fn allocHostRing(bytes: usize) !HostRing {
         const r = if (vulkan()) try Vk.allocHostRing(bytes) else try Cuda.allocHostRing(bytes);
         mem.ram.getPtr(.staging).take(r.bytes);
@@ -730,6 +760,9 @@ const Dispatch = struct {
     pub fn graphsAvailable() bool {
         return if (vulkan()) Vk.graphsAvailable() else Cuda.graphsAvailable();
     }
+    pub fn noBarrier(s: Stream) void {
+        if (vulkan()) Vk.noBarrier(s);
+    }
     pub fn captureBegin(s: Stream) bool {
         return if (vulkan()) Vk.captureBegin(s) else Cuda.captureBegin(s);
     }
@@ -741,15 +774,6 @@ const Dispatch = struct {
     }
     pub fn graphDestroy(exec: ?*anyopaque) void {
         if (vulkan()) Vk.graphDestroy(exec) else Cuda.graphDestroy(exec);
-    }
-    /// Vulkan: a capture another command broke ran already; it is never launched again.
-    pub fn graphBroken(exec: ?*anyopaque) bool {
-        return vulkan() and Vk.graphBroken(exec);
-    }
-    /// Vulkan: the next launch on s goes in without a barrier before it (it may overlap the
-    /// launches since the last one); elsewhere nothing (streams keep their order).
-    pub fn noBarrier(s: Stream) void {
-        if (vulkan()) Vk.noBarrier(s);
     }
     pub fn launch(f: Func, grid: [3]u32, block: [3]u32, smem: u32, s: Stream, params: []?*anyopaque) !void {
         return if (vulkan()) Vk.launch(f, grid, block, smem, s, params) else Cuda.launch(f, grid, block, smem, s, params);
@@ -1065,6 +1089,23 @@ test "another thread can use the GPU (serve answers on connection threads)" {
     const th = try std.Thread.spawn(.{}, T.run, .{&ok});
     th.join();
     try std.testing.expect(ok);
+}
+
+test "auto --gpu tries CUDA as --gpu 0 does: an NVIDIA card runs on CUDA, so its display is known" {
+    const kit = @import("../testkit.zig");
+    if (metal or hip or std.c.getenv("ZINC_GPU") != null or !kit.gpuAllowed()) return error.SkipZigTest;
+    // (the probe makes ordinal 0 current: one card, so no other test's device moves)
+    if (zinc_cuda_device_count() != 1) return kit.skip("one CUDA card", .{});
+    const was_chosen = chosen;
+    const was_api = api;
+    defer {
+        chosen = was_chosen;
+        api = was_api;
+    }
+    chosen = false;
+    choose(auto_ordinal);
+    try std.testing.expectEqual(Api.cuda, api);
+    try std.testing.expect(displayOn() != null);
 }
 
 fn fakeCand(ord: c_int, cc: c_int, total_gib: u64) Cand {

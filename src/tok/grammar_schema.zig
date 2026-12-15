@@ -3,6 +3,7 @@
 //! items/minItems/maxItems, minLength/maxLength, enum, const, anyOf/oneOf (picked by the
 //! first byte), $ref into $defs/definitions. Other keywords are ignored.
 const std = @import("std");
+const ctl = @import("ctl.zig");
 const pyjson = @import("pyjson.zig");
 const Value = std.json.Value;
 
@@ -33,7 +34,9 @@ pub const Tool = struct {
 };
 
 /// Literals the call frames use, at lits[0..fixed.len].
-pub const fixed = [_][]const u8{ "\n<function=", "<parameter=", "</function>\n</tool_call>", "\n</parameter>\n", "<tool_call>", "true", "false", "null", ": ", ", " };
+/// The call tags carry ctl.mark, as their control tokens' text does in the Vocab: the
+/// same characters as ordinary tokens never open or close a call.
+pub const fixed = [_][]const u8{ "\n<function=", "<parameter=", "</function>\n" ++ ctl.mark ++ "</tool_call>", "\n</parameter>\n", ctl.mark ++ "<tool_call>", "true", "false", "null", ": ", ", " };
 pub const L = struct {
     pub const fn_open = 0;
     pub const p_open = 1;

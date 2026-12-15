@@ -93,7 +93,7 @@ pub const Round = struct {
 pub fn tick(s: *Scheduler) void {
     var all: [64]*Ticket = undefined;
     var n: usize = 0;
-    for (s.active.items) |t| if (t.fed == t.prompt.len and t.ended) {
+    for (s.active.items) |t| if (t.fed == t.prompt.len and t.ended and !t.mem_paused) {
         all[n] = t;
         n += 1;
     };
@@ -127,19 +127,6 @@ pub fn tick(s: *Scheduler) void {
         if (nh > 0) hostOr(s, host_ts[0..nh]);
     } else hostOr(s, ts);
     s.steps += 1;
-}
-
-/// Tests: drafts a stream in a batch, in place of ZINC_BATCH_DRAFTS (whose default of 1 is
-/// a speed choice and leaves nothing for a round to cut).
-pub var batch_drafts_override: ?usize = null;
-
-fn batchDrafts() usize {
-    if (batch_drafts_override) |v| return v;
-    const S = struct {
-        var v: ?usize = null;
-    };
-    if (S.v == null) S.v = if (std.c.getenv("ZINC_BATCH_DRAFTS")) |e| std.fmt.parseInt(usize, std.mem.span(e), 10) catch 1 else 1;
-    return S.v.?;
 }
 
 /// Whether device rounds snapshot each stream first, for recoverRound (ZINC_ROUND_SNAP=1).
@@ -252,10 +239,7 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
         r.adapted = o.adapt and alone;
         if (r.adapted) ss.spec_depth.atContext(ss.st.pos);
         if (o.prior) |pr| ss.spec_depth.seed(pr);
-        // in a batch: ZINC_BATCH_DRAFTS a stream (default 1: the other streams' rows fill the
-        // round; 3 streams with MTP measured 74 tok/s at 3 drafts, 97 at 0, 107 at 1)
-        // a block drafter (taps: DFlash2) drafts its whole block, as Session's fixed_draft
-        const want = if (o.drafter.taps) out.len else if (r.adapted) ss.spec_depth.pick(out.len) else if (alone) out.len else @min(out.len, batchDrafts());
+        const want = if (r.adapted) ss.spec_depth.pick(out.len) else out.len;
         const t0 = Gpu.now();
         if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);
         r.draft_ns = Gpu.now() - t0;
@@ -362,18 +346,14 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             // a round-start snapshot: the host retry rewinds here if the GPU fails mid-pass
             if (roundSnaps()) saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
         }
-        // plan before allocating: round buffers and saves count against free VRAM.
+        // plan before allocating: the round's new buffers count against free VRAM.
         // (Only a planning gate: when short, shrink the cache/mirrors first and
         // still run the round on the device; the host path for a slotted stream
-        // would interleave two recurrent states.)
-        var need: u64 = 0;
-        for (group[0..k]) |t| {
-            const st = &s.sessionOf(t.slot).st;
-            need += b.planBytes(m, o);
-            if (!b.slotted(st)) break;
-        }
-        if (need > b.d.gpu.freeVram()) {
-            if (@import("../gpu/hal.zig").oom_hook) |h| _ = h(@intCast(need - b.d.gpu.freeVram()));
+        // would interleave two recurrent states.) What the streams hold is not asked
+        // for again: every stream's whole footprint + 256 MiB emptied the cache (D5).
+        const need = b.growBytes(m, o);
+        if (need > 0 and need +| b.margin > b.d.gpu.freeVram()) {
+            b.reclaim(need);
             for (group[0..k]) |t| if (b.find(&s.sessionOf(t.slot).st)) |slot| if (slot.ad) |a| a.dropMirror();
         }
         b.round(m, items[0..k], s.logits[0 .. o * V], if (fed) s.rows[0 .. o * W] else null) catch |e| {
@@ -648,7 +628,9 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
             s.accepted += own;
         }
     }
-    for (path[1..consumed]) |tok| if (!s.emit(t, tok)) return;
+    // Accepted drafts reach the guard here, as the serial path feeds every token;
+    // the stop watch was already fed them by the pre-scan above, so not emitWatched.
+    for (path[1..consumed]) |tok| if (!s.guardFeed(t, tok) or !s.emit(t, tok)) return;
     if (cut != null) { // handed over (the client cuts its text), not fed
         if (s.emit(t, stop_tok)) s.finish(t);
         return;

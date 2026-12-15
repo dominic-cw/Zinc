@@ -44,20 +44,34 @@ pub const Peer = struct {
         t.join();
     }
 
-    /// The reply without its timings and keep-alives.
+    /// The reply without timings, keep-alives or volatile created/id fields.
     fn text(p: *const Peer, out: *std.ArrayList(u8)) !void {
         var it = std.mem.splitSequence(u8, p.body.items, "\n\n");
         while (it.next()) |ev| {
             const k = ": keep-alive";
             const line = if (std.mem.lastIndexOf(u8, ev, k)) |at| ev[at + k.len ..] else ev;
             if (std.mem.indexOf(u8, line, "timings") != null) continue;
-            const c = "\"created\":"; // a clock reading: differs between two runs
-            if (std.mem.indexOf(u8, line, c)) |at| {
-                var end = at + c.len;
-                while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
-                try out.appendSlice(testing.allocator, line[0 .. at + c.len]);
-                try out.appendSlice(testing.allocator, line[end..]);
-            } else try out.appendSlice(testing.allocator, line);
+            var view = line;
+            // strip volatile fields: created (a clock reading) and id (unique per reply)
+            while (true) {
+                const c_at = std.mem.indexOf(u8, view, "\"created\":");
+                const i_at = std.mem.indexOf(u8, view, "\"id\":\"chatcmpl-zinc-");
+                if (c_at == null and i_at == null) break;
+                if (i_at == null or (c_at != null and c_at.? < i_at.?)) {
+                    const s = c_at.? + "\"created\":".len;
+                    try out.appendSlice(testing.allocator, view[0..s]);
+                    var end = s;
+                    while (end < view.len and std.ascii.isDigit(view[end])) end += 1;
+                    view = view[end..];
+                } else {
+                    const s = i_at.? + "\"id\":\"chatcmpl-zinc-".len;
+                    try out.appendSlice(testing.allocator, view[0..s]);
+                    var end = s;
+                    while (end < view.len and view[end] != '"') end += 1;
+                    view = view[end..];
+                }
+            }
+            try out.appendSlice(testing.allocator, view);
         }
     }
 };
@@ -131,4 +145,67 @@ test "serve batches concurrent streams: each gets its own reply; one leaving sto
         try testing.expectStringStartsWith(p.body.items["HTTP/1.1 ".len..], c[1]);
         try testing.expect(std.mem.indexOf(u8, p.body.items, "Retry-After: 10\r\n") != null);
     }
+}
+
+fn statsGenerating(cfg: http.ServerConfig) !bool {
+    var p: Peer = .{ .req = "GET /zinc/stats HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+    defer p.body.deinit(testing.allocator);
+    p.run(cfg);
+    try testing.expect(std.mem.indexOf(u8, p.body.items, "HTTP/1.1 200") != null);
+    if (std.mem.indexOf(u8, p.body.items, "\"generating\":true") != null) return true;
+    try testing.expect(std.mem.indexOf(u8, p.body.items, "\"generating\":false") != null);
+    return false;
+}
+
+test "stats: generating under the scheduler while a ticket is admitted" {
+    try http.ignoreSigpipe(null);
+    const alloc = testing.allocator;
+    var tok = try tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    var slots = try Slots.init(alloc, &model, .{ .max_context = 4096 }, 1, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(alloc, testing.io, &slots, .{ .chunk = 64 });
+    defer s.destroy();
+    try s.start();
+    s.hold.store(true, .release); // the loop idles until released below
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 64, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+    try testing.expect(!try statsGenerating(cfg));
+    // one client holds the scheduler: admit its ticket, then ask /zinc/stats
+    var held: Peer = .{ .req = chat("abc", "40") };
+    defer held.body.deinit(alloc);
+    const th = try std.Thread.spawn(.{}, Peer.run, .{ &held, cfg });
+    var spins: usize = 0;
+    while (s.waiting() == 0) : (spins += 1) {
+        try testing.expect(spins < 20_000_000);
+        std.atomic.spinLoopHint();
+    }
+    s.hold.store(false, .release); // ticks now: admit and work, until the reply ends
+    spins = 0;
+    while (@atomicLoad(u64, &s.steps, .acquire) == 0) : (spins += 1) {
+        try testing.expect(spins < 20_000_000);
+        std.atomic.spinLoopHint();
+    }
+    // pin it mid-reply: a 40-token reply on the tiny model can end before a free-running
+    // read. hold stops new ticks; pause waits out the one in progress (/zinc/stats takes
+    // neither lock)
+    s.hold.store(true, .release);
+    s.pause();
+    const during = statsGenerating(cfg);
+    s.unpause();
+    s.hold.store(false, .release);
+    try testing.expect(try during);
+    th.join(); // the request runs to its end on the scheduler thread
+    try testing.expect(std.mem.indexOf(u8, held.body.items, "[DONE]") != null);
+    spins = 0;
+    while (s.waiting() != 0 or s.seats.load(.acquire) != 0) : (spins += 1) {
+        try testing.expect(spins < 20_000_000);
+        std.atomic.spinLoopHint();
+    }
+    s.hold.store(true, .release); // hold the loop so the clear below is read at rest
+    try testing.expect(!try statsGenerating(cfg));
 }

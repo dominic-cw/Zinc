@@ -102,7 +102,13 @@ pub fn run(io: std.Io, a: std.mem.Allocator, args: []const []const u8, out: *std
         }
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, f, "--port")) o.port = std.fmt.parseInt(u16, v, 10) catch return bad else if (std.mem.eql(u8, f, "--model")) o.model = v else if (std.mem.eql(u8, f, "--sessions")) o.sessions = std.fmt.parseInt(usize, v, 10) catch return bad else {
+        if (std.mem.eql(u8, f, "--port")) o.port = std.fmt.parseInt(u16, v, 10) catch {
+            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
+            return bad;
+        } else if (std.mem.eql(u8, f, "--model")) o.model = v else if (std.mem.eql(u8, f, "--sessions")) o.sessions = std.fmt.parseInt(usize, v, 10) catch {
+            _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
+            return bad;
+        } else {
             _ = try @import("cli_io.zig").badFlag(out, "service", f, usage);
             return bad;
         }
@@ -147,6 +153,17 @@ fn lingerHint(io: std.Io, a: std.mem.Allocator, out: *std.Io.Writer) !void {
     const p = try std.fmt.allocPrint(a, "/var/lib/systemd/linger/{s}", .{user});
     if (std.Io.Dir.cwd().access(io, p, .{})) |_| return else |_| {}
     try out.print("  to start at boot without logging in:  loginctl enable-linger {s}\n", .{user});
+}
+
+test "service install --port x names the flag and returns 1 before writing" {
+    if (!supported(@import("builtin").os.tag)) return error.SkipZigTest; // systemd only: elsewhere install stops before the flags
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(@as(u8, 1), try run(testing.io, arena.allocator(), &.{ "install", "--port", "x" }, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "unknown flag '--port'") != null);
 }
 
 test "supported: systemd only on Linux" {

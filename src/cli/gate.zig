@@ -11,7 +11,7 @@ pub const report = @import("gate_report.zig");
 
 const usage =
     \\usage: zn gate --model DIR|PACKAGE [--experts FILE|none] --refs DIR [--json OUT]
-    \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N] [--long]
+    \\                [--thresholds FILE] [--threads N] [--gpu auto|off|N] [--long] [--prefill N]
     \\  Compares the model with each REFS/<set>.logits (from zn kld --save) and judges
     \\  KL, top-1 and top-5 against the thresholds (docs/04's gates by default).
     \\  --long: like the flag says, long references (0-16K positions): wanted sets default to
@@ -22,6 +22,8 @@ const usage =
     \\  it is stale or was not saved from the BF16 model over that text. Regenerate (docs/04).
     \\  Exit 0: passed (targets may be missed), 3: a hard fail, 1: usage, 4: cannot run (incl. a refused reference).
     \\  --route-bias EPS: ZINC_ROUTE_BIAS for this run (compare eps against the gates).
+    \\  --prefill N: the first N tokens go in as a prompt (the GPU-resident prefill, as serving
+    \\  runs it: st.trunk is set), the rest are scored step by step from the last of them.
     \\
 ;
 
@@ -66,11 +68,40 @@ pub fn pleCodec(model: *const engine.Model) []const u8 {
     return "bf16";
 }
 
-/// The trunk weights in VRAM: int8 or bf16 (gpu_opt picks by free VRAM; changes KL).
-pub fn gpuWeights(gpu: ?*engine.Gpu) []const u8 {
+/// The trunk weights in VRAM: bf16, int8, or tiered (hyper and GDN bf16 beside int8
+/// elsewhere; picks by free VRAM; changes KL). Only matrices resident on the GPU count:
+/// what upload left on the CPU is Meta.trunk_cpu_bytes.
+pub fn gpuWeights(model: *const engine.Model, gpu: ?*engine.Gpu) []const u8 {
     const g = gpu orelse return "n/a (cpu)";
-    for (g.regions.items) |r| if (r.q8) return "int8";
-    return "bf16";
+    var list: std.ArrayList(@import("../engine/mat.zig").Mat) = .empty;
+    defer list.deinit(g.gpa);
+    engine.offload.collect(g.gpa, &list, model, false) catch {
+        for (g.regions.items) |r| if (r.q8) return "int8";
+        return "bf16";
+    };
+    var saw_q8 = false;
+    var other_q8 = false;
+    var hg_bf16 = false;
+    for (list.items) |m| {
+        const q8 = g.residentQ8(m) orelse continue;
+        const c = engine.gpu_prec.classOf(model, m);
+        const hg = if (c) |cl| engine.gpu_prec.inList("hyper,gdn", cl) else false;
+        if (q8) {
+            saw_q8 = true;
+            if (!hg and c != .router) other_q8 = true;
+        } else if (hg) {
+            hg_bf16 = true;
+        }
+    }
+    if (!saw_q8) return "bf16";
+    if (other_q8 and hg_bf16) return "tiered";
+    return "int8";
+}
+
+/// --prefill N > 0 scores after the GPU prefill path, as serving does: st.trunk is set
+/// (kld.zig does the same). Without it the prefill runs on the host.
+pub fn setTrunkForPrefill(st: *engine.State, dev: ?*engine.devstep.Dev, prefill: usize) void {
+    if (prefill > 0) st.trunk = dev;
 }
 
 /// Size, header and samples across the file: cheap, and changes with any rebuild.
@@ -98,7 +129,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         engine.placement.mtp_pending = sm;
         @import("../engine/attn_dev.zig").max_cap = sa;
     }
-    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto", route_bias: ?f32 = null, long: bool = false } = .{};
+    var o: struct { model: ?[]const u8 = null, experts: ?[]const u8 = null, refs: ?[]const u8 = null, json: ?[]const u8 = null, th: ?[]const u8 = null, gpu: []const u8 = "auto", route_bias: ?f32 = null, long: bool = false, prefill: usize = 0 } = .{};
     // --long is a bare flag among pairs: pull it out first
     var filtered: std.ArrayList([]const u8) = .empty;
     defer filtered.deinit(gpa);
@@ -119,9 +150,14 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
             o.gpu = v;
         } else if (std.mem.eql(u8, a, "--route-bias")) {
             o.route_bias = engine.moe_mod.clampRouteBias(std.fmt.parseFloat(f32, v) catch return bad(out));
+        } else if (std.mem.eql(u8, a, "--prefill")) {
+            o.prefill = std.fmt.parseInt(usize, v, 10) catch return bad(out);
         } else return badFlag(out, a);
     }
     if (i != fargs.len or o.model == null or o.refs == null) return bad(out);
+    const saved_prefill = kld.prefill_n;
+    kld.prefill_n = o.prefill;
+    defer kld.prefill_n = saved_prefill;
 
     const th: check.Thresholds = blk: {
         var t: check.Thresholds = if (o.th) |p| blk2: {
@@ -184,10 +220,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     st.prefetch = true;
     const gpu = gpu_opt.setup(gpa, &model, gpu_spec, out) catch return fail(out);
     defer if (gpu) |g| g.deinit();
+    const trunk_cpu_bytes = gpu_opt.pending.missing;
     st.gpu = gpu;
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     defer if (dev) |d| d.deinit();
     st.dev = dev;
+    setTrunkForPrefill(&st, dev, o.prefill);
 
     const rs = try measure(gpa, &model, &st, fp, refs, .{ .io = io, .out = out });
     defer freeResults(gpa, rs);
@@ -209,7 +247,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         .kv = @tagName(st.kv_codec),
         .ple = pleCodec(&model),
         .act8 = if (gpu) |g| (if (g.act8) "on" else "off") else "n/a (cpu)",
-        .gpu_weights = gpuWeights(gpu),
+        .gpu_weights = gpuWeights(&model, gpu),
+        .prefill = o.prefill,
+        .trunk_cpu_bytes = trunk_cpu_bytes,
         .gpu = if (gpu != null) o.gpu else "off",
         .threads = threads,
         .route_bias = engine.moe_mod.routeBiasEps(),

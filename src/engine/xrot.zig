@@ -21,9 +21,9 @@ pub const XRot = struct {
         if (hidden > max_n or inter > max_n) return null;
         const r = try gpa.create(XRot);
         errdefer gpa.destroy(r);
-        const xq = try gpu.allocF32(hidden / 4);
+        const xq = try gpu.allocFor(.scratch, hidden / 4);
         errdefer gpu.freeDev(xq);
-        const xs = try gpu.allocF32(hidden / 64);
+        const xs = try gpu.allocFor(.scratch, hidden / 64);
         errdefer gpu.freeDev(xs);
         r.* = .{ .gpu = gpu, .hidden = hidden, .xq = xq, .xs = xs, .k_x = try gpu.func("k_xe_rot_x"), .k_act = try gpu.func("k_xe_act_rot") };
         return r;

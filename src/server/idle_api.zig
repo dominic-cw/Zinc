@@ -13,12 +13,11 @@ pub fn handle(a: std.mem.Allocator, g: ?*Governor, method: []const u8, path: []c
     const gv = g orelse return unavailable(a);
     const i = gv.o.idle orelse return unavailable(a);
     const t0 = @import("../sys/os.zig").monoNs();
-    const done = switch (which) {
-        .pause => gv.pause(),
-        .@"resume" => gv.@"resume"(),
-        .power => true,
-    };
-    if (!done) return .{ .status = "409 Conflict", .body = try a.dupe(u8, "{\"error\":{\"message\":\"not paused: the experts are still being copied into RAM; try again shortly\"}}") };
+    if (which == .pause) switch (gv.pause(gv.o.pause_deadline_ms)) {
+        .paused => {},
+        .busy => return .{ .status = "409 Conflict", .body = try a.dupe(u8, "{\"error\":{\"message\":\"busy: a request is running; run `zn pause` again when it ends\"}}") },
+        .failed => return .{ .status = "409 Conflict", .body = try a.dupe(u8, "{\"error\":{\"message\":\"not paused: the experts are still being copied into RAM; try again shortly\"}}") },
+    } else if (which == .@"resume" and !gv.@"resume"()) return .{ .status = "409 Conflict", .body = try a.dupe(u8, "{\"error\":{\"message\":\"not paused: the experts are still being copied into RAM; try again shortly\"}}") };
     const ms = @as(f64, @floatFromInt(@import("../sys/os.zig").monoNs() - t0)) / 1e6;
     var buf: [640]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);

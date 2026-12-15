@@ -5,7 +5,7 @@ const libc = @import("../sys/pc.zig").c;
 
 pub const Decision = enum { pending, allow, deny, always };
 
-const Pending = struct { conversation: []const u8, name: []const u8, decision: Decision = .pending };
+pub const Pending = struct { conversation: []const u8, name: []const u8, decision: Decision = .pending };
 
 var lock: std.atomic.Mutex = .unlocked;
 var pending: std.StringHashMapUnmanaged(*Pending) = .empty;
@@ -60,36 +60,59 @@ pub fn allowAlways(conversation: []const u8, name: []const u8) !void {
     try always.put(gpa, try gpa.dupe(u8, k), {});
 }
 
-/// Wait for `id`'s decision. `tick` runs about every 250 ms (an error ends the wait: the
-/// client left); past `timeout_ms` the call is denied. `cancel`: answer now ends the wait
-/// as a deny (the caller worded it "cancelled" only before asking; a waiting call the user
-/// interrupts is denied here and the loop answers now).
-pub fn wait(id: []const u8, conversation: []const u8, name: []const u8, timeout_ms: u64, tick_ctx: *anyopaque, tick: ?*const fn (*anyopaque) anyerror!void, cancel: ?*const std.atomic.Value(bool)) !Decision {
-    var p: Pending = .{ .conversation = conversation, .name = name };
-    {
-        take();
-        defer lock.unlock();
-        try pending.put(gpa, id, &p);
-    }
-    defer {
-        take();
-        _ = pending.remove(id);
-        lock.unlock();
-    }
+/// What a wait polls besides the decision: `tick` about every 250 ms (an error ends the
+/// wait: the client left); `cancel` (answer now) and `stop` (the user stopped the turn,
+/// on `ctx`) end it as a deny.
+pub const Checks = struct {
+    ctx: *anyopaque = undefined,
+    tick: ?*const fn (*anyopaque) anyerror!void = null,
+    cancel: ?*const std.atomic.Value(bool) = null,
+    stop: ?*const fn (*anyopaque) bool = null,
+};
+
+/// Put `id` up for a decision before it is announced, so a decision posted the instant
+/// the announcement arrives finds it. Then `waitOn` (or `drop`, if the announcement failed).
+pub fn register(id: []const u8, conversation: []const u8, name: []const u8) !*Pending {
+    const p = try gpa.create(Pending);
+    errdefer gpa.destroy(p);
+    p.* = .{ .conversation = conversation, .name = name };
+    take();
+    defer lock.unlock();
+    try pending.put(gpa, id, p);
+    return p;
+}
+
+/// Take a registered call back without waiting.
+pub fn drop(id: []const u8, p: *Pending) void {
+    take();
+    _ = pending.remove(id);
+    lock.unlock();
+    gpa.destroy(p);
+}
+
+/// Wait for a registered call's decision; past `timeout_ms` it is denied. Frees `p`.
+pub fn waitOn(p: *Pending, id: []const u8, timeout_ms: u64, c: Checks) !Decision {
+    defer drop(id, p);
     var waited: u64 = 0;
     while (true) : (waited += 50) {
-        if (cancel) |f| if (f.load(.acquire)) return .deny;
+        if (c.cancel) |f| if (f.load(.acquire)) return .deny;
+        if (c.stop) |f| if (f(c.ctx)) return .deny;
         take();
         const d = p.decision;
         lock.unlock();
         if (d != .pending) {
-            if (d == .always) try allowAlways(conversation, name);
+            if (d == .always) try allowAlways(p.conversation, p.name);
             return d;
         }
         if (waited >= timeout_ms) return .deny;
-        if (waited % 250 == 0) if (tick) |t| try t(tick_ctx);
+        if (waited % 250 == 0) if (c.tick) |t| try t(c.ctx);
         sleepMs(50);
     }
+}
+
+/// register + waitOn.
+pub fn wait(id: []const u8, conversation: []const u8, name: []const u8, timeout_ms: u64, c: Checks) !Decision {
+    return waitOn(try register(id, conversation, name), id, timeout_ms, c);
 }
 
 /// Decide `id` (from the approve endpoint). False: no such call is waiting (or it belongs
@@ -111,7 +134,7 @@ pub fn sleepMs(ms: u64) void {
 test "a waiting call gets its decision; always is remembered" {
     const T = struct {
         fn run(id: []const u8, out: *Decision) void {
-            out.* = wait(id, "c1", "web_search", 5000, undefined, null, null) catch .deny;
+            out.* = wait(id, "c1", "web_search", 5000, .{}) catch .deny;
         }
     };
     var buf: [id_len]u8 = undefined;
@@ -127,8 +150,20 @@ test "a waiting call gets its decision; always is remembered" {
     try std.testing.expect(alwaysAllowed("c1", "web_search"));
     try std.testing.expect(!alwaysAllowed("c2", "web_search") and !alwaysAllowed("", "web_search")); // not global
     try std.testing.expect(!decide(id, null, .allow)); // gone once decided
-    try std.testing.expectEqual(Decision.deny, try wait("tx", "c", "n", 0, undefined, null, null));
+    try std.testing.expectEqual(Decision.deny, try wait("tx", "c", "n", 0, .{}));
     // answer now ends a wait as a deny at the next tick
     var flag = std.atomic.Value(bool).init(true);
-    try std.testing.expectEqual(Decision.deny, try wait("ty", "c", "n", 5000, undefined, null, &flag));
+    try std.testing.expectEqual(Decision.deny, try wait("ty", "c", "n", 5000, .{ .cancel = &flag }));
+    // so does a stop
+    const S = struct {
+        fn yes(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    try std.testing.expectEqual(Decision.deny, try wait("tz", "c", "n", 5000, .{ .stop = S.yes }));
+    // a call registered first takes a decision before its wait
+    const p = try register("tw", "c", "n");
+    try std.testing.expect(decide("tw", "c", .allow));
+    try std.testing.expectEqual(Decision.allow, try waitOn(p, "tw", 0, .{}));
+    try std.testing.expect(!decide("tw", "c", .allow)); // gone after
 }

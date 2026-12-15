@@ -9,9 +9,9 @@ const compat = @embedFile("hip/compat.h");
 
 const src =
     \\#include "zinc_hip_compat.h"
-    \\extern "C" __global__ void k(const unsigned *a, const unsigned *b, const int *c, unsigned *vs, int *dp, unsigned n) {
+    \\extern "C" __global__ void k(const unsigned *a, const unsigned *b, const int *c, unsigned *vs, int *dp, int *dg, unsigned n) {
     \\    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i < n) { vs[i] = zvsub4(a[i], b[i]); dp[i] = __dp4a((int)a[i], (int)b[i], c[i]); }
+    \\    if (i < n) { vs[i] = zvsub4(a[i], b[i]); dp[i] = __dp4a((int)a[i], (int)b[i], c[i]); dg[i] = zdp4a_generic((int)a[i], (int)b[i], c[i]); }
     \\}
 ;
 
@@ -67,6 +67,8 @@ test "hip: compat dp4a and vsub4 equal their CPU references on the device" {
     defer B.free(dv);
     const dd = try B.alloc(n * 4);
     defer B.free(dd);
+    const dg = try B.alloc(n * 4);
+    defer B.free(dg);
     try B.upload(da, std.mem.sliceAsBytes(&a), s);
     try B.upload(db, std.mem.sliceAsBytes(&b), s);
     try B.upload(dc, std.mem.sliceAsBytes(&c), s);
@@ -75,17 +77,21 @@ test "hip: compat dp4a and vsub4 equal their CPU references on the device" {
     var pc = dc;
     var pv = dv;
     var pd = dd;
+    var pg = dg;
     var pn: u32 = n;
-    var params = [_]?*anyopaque{ &pa, &pb, &pc, &pv, &pd, &pn };
+    var params = [_]?*anyopaque{ &pa, &pb, &pc, &pv, &pd, &pg, &pn };
     try B.launch(f, .{ n / 256, 1, 1 }, .{ 256, 1, 1 }, 0, s, &params);
     var vs: [n]u32 = undefined;
     var dp: [n]i32 = undefined;
+    var dp_g: [n]i32 = undefined;
     try B.download(std.mem.sliceAsBytes(&vs), dv, s);
     try B.download(std.mem.sliceAsBytes(&dp), dd, s);
+    try B.download(std.mem.sliceAsBytes(&dp_g), dg, s);
     try B.syncStream(s);
     for (0..n) |i| {
         try std.testing.expectEqual(vsub4(a[i], b[i]), vs[i]);
         try std.testing.expectEqual(dp4a(a[i], b[i], c[i]), dp[i]);
+        try std.testing.expectEqual(dp4a(a[i], b[i], c[i]), dp_g[i]);
     }
 }
 
@@ -98,7 +104,7 @@ test "hip: device info, memory, events and a second thread" {
     const m = B.memInfo() orelse return error.TestUnexpectedResult;
     try std.testing.expect(m.free <= m.total);
     try std.testing.expectEqual(@as(usize, 0), B.vmmGranularity());
-    try std.testing.expect(!B.graphsAvailable());
+    try std.testing.expect(B.graphsAvailable());
     const s = B.createStream();
     defer B.destroyStream(s);
     const e0 = B.createTimedEvent();
@@ -120,4 +126,72 @@ test "hip: device info, memory, events and a second thread" {
     const th = try std.Thread.spawn(.{}, T.run, .{&ok});
     th.join();
     try std.testing.expect(ok);
+}
+
+test "hip: graph capture and replay match direct launches" {
+    try open();
+    defer B.shutdown();
+    try std.testing.expect(B.graphsAvailable());
+    const mod = try B.loadSource(src, &.{.{ .name = "zinc_hip_compat.h", .text = compat }});
+    defer B.unloadModule(mod);
+    const f = try B.getFunc(mod, "k");
+    const n = 1024;
+    var prng = std.Random.DefaultPrng.init(0x91A7);
+    var a: [n]u32 = undefined;
+    var b: [n]u32 = undefined;
+    var c: [n]i32 = undefined;
+    for (0..n) |i| a[i] = prng.random().int(u32);
+    for (0..n) |i| b[i] = prng.random().int(u32);
+    for (0..n) |i| c[i] = prng.random().int(i32) >> 8;
+    const s = B.createStream();
+    defer B.destroyStream(s);
+    const da = try B.alloc(n * 4);
+    defer B.free(da);
+    const db = try B.alloc(n * 4);
+    defer B.free(db);
+    const dc = try B.alloc(n * 4);
+    defer B.free(dc);
+    const dv = try B.alloc(n * 4);
+    defer B.free(dv);
+    const dd = try B.alloc(n * 4);
+    defer B.free(dd);
+    const dg = try B.alloc(n * 4);
+    defer B.free(dg);
+    try B.upload(da, std.mem.sliceAsBytes(&a), s);
+    try B.upload(db, std.mem.sliceAsBytes(&b), s);
+    try B.upload(dc, std.mem.sliceAsBytes(&c), s);
+    try B.syncStream(s);
+
+    var pa = da;
+    var pb = db;
+    var pc = dc;
+    var pv = dv;
+    var pd = dd;
+    var pg = dg;
+    var pn: u32 = n;
+    var params = [_]?*anyopaque{ &pa, &pb, &pc, &pv, &pd, &pg, &pn };
+    try std.testing.expect(B.captureBegin(s));
+    try B.launch(f, .{ n / 256, 1, 1 }, .{ 256, 1, 1 }, 0, s, &params);
+    const exec = B.captureEnd(s) orelse return error.TestUnexpectedResult;
+    defer B.graphDestroy(exec);
+
+    for (0..2) |iter| {
+        if (iter == 1) {
+            for (0..n) |i| c[i] +%= 7;
+            try B.upload(dc, std.mem.sliceAsBytes(&c), s);
+        }
+        try std.testing.expect(B.graphLaunch(exec, s));
+        var vs: [n]u32 = undefined;
+        var dp: [n]i32 = undefined;
+        var dp_g: [n]i32 = undefined;
+        try B.download(std.mem.sliceAsBytes(&vs), dv, s);
+        try B.download(std.mem.sliceAsBytes(&dp), dd, s);
+        try B.download(std.mem.sliceAsBytes(&dp_g), dg, s);
+        try B.syncStream(s);
+        for (0..n) |i| {
+            try std.testing.expectEqual(vsub4(a[i], b[i]), vs[i]);
+            try std.testing.expectEqual(dp4a(a[i], b[i], c[i]), dp[i]);
+            try std.testing.expectEqual(dp4a(a[i], b[i], c[i]), dp_g[i]);
+        }
+    }
 }

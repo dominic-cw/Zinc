@@ -118,7 +118,7 @@ pub fn run(
     const images = s.images;
     _ = try s.streamPlain(alloc, prompt, max_tokens, stop_id, params, &w, W.on);
     if (w.why == .answer) s.truncated = true;
-    if (w.why != .think) return w.ids.items.len;
+    if (w.why != .think or s.limit.cut != null) return w.ids.items.len; // a time cap: no answer leg
     const room = @min(s.replyCap(max_tokens), s.max_context -| prompt.len);
     if (w.ids.items.len + b.bridge.len + 2 >= room) { // no room for an answer: a cut reply
         s.truncated = true;

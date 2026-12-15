@@ -1,8 +1,9 @@
 //! `zn compile`: the experts file in one resumable command (compile_steps.zig runs it):
 //! calibration text, held-out error tables (GPTQ + rotation), optional KL sensitivities,
-//! a mixed-precision plan under the budget, the final file, KL against BF16 for it and
-//! for the current file, a JSON report beside it, and experts.q4x pointed at it only if
-//! its KL is lower (the old file is kept).
+//! a mixed-precision plan under the budget, the final file, KL against BF16 (prose and
+//! code) for it and for the current file, a JSON report beside it, and experts.q4x
+//! pointed at it only under the pooled switch rule (compile_report.better; the old
+//! file is kept).
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const steps = @import("compile_steps.zig");
@@ -14,15 +15,17 @@ pub const report = @import("compile_report.zig");
 const usage =
     \\usage: zn compile [--model DIR] [--experts FILE] [--work DIR] [--budget-gib X (15)]
     \\                  [--tokens N (131072)] [--text FILE[:W]]... [--gen-tokens N] [--seeds FILE]
-    \\                  [--kl-text FILE] [--sens] [--refine] [--scale-tune] [--gptaq] [--balance M]
+    \\                  [--kl-text FILE] [--kl-code-text FILE] [--sens] [--refine] [--scale-tune] [--gptaq] [--balance M]
     \\                  [--no-switch] [--status FILE] [--dry-run]
     \\  Builds a mixed-precision GPTQ experts file under the budget, resumably (finished
     \\  steps are skipped; changed inputs redo what depends on them). Without --text it
     \\  calibrates on calib/mix (tools/calib, fetched on demand; --tokens default 131072)
     \\  plus --gen-tokens of self-generated chat (default 4096 when the seeds file
     \\  exists), falling back to the built-in text when the mix is absent. Then KL
-    \\  against BF16 on --kl-text (default tools/gate/prose.txt) for the new and the
-    \\  current file; experts.q4x is pointed at the new one only if its KL is lower
+    \\  against BF16 on --kl-text (default tools/gate/prose.txt) and --kl-code-text
+    \\  (default tools/gate/code.txt) for the new and the current file; experts.q4x is
+    \\  pointed at the new one only if the pooled mean KL improves by more than 0.002
+    \\  and neither set regresses by more than 0.005 (code KL missing: prose-only rule)
     \\  (--no-switch: never), the old file kept.
     \\  --sens adds a base file and per-layer KL sensitivities for the plan (~25 min more).
     \\  Progress as JSON lines in --status (default WORK/status.jsonl); report FILE.json.
@@ -39,6 +42,7 @@ pub const Options = struct {
     gen_tokens: usize = 4096,
     seeds: []const u8 = "calib/seeds.jsonl",
     kl_text: []const u8 = "tools/gate/prose.txt",
+    kl_code_text: []const u8 = "tools/gate/code.txt",
     sens: bool = false,
     refine: bool = false,
     scale_tune: bool = false,
@@ -57,6 +61,9 @@ pub const Paths = struct {
     final: []const u8,
     kl_new: []const u8,
     kl_cur: []const u8,
+    ref_code: []const u8,
+    kl_new_code: []const u8,
+    kl_cur_code: []const u8,
     calib: []const u8,
     gen: []const u8,
 
@@ -80,6 +87,9 @@ pub const Paths = struct {
             .final = try std.fmt.allocPrint(a, "{s}/experts-{x:0>8}.q4x", .{ dir, @as(u32, @truncate(h.final())) }),
             .kl_new = try std.fmt.allocPrint(a, "{s}/kl-new.json", .{w}),
             .kl_cur = try std.fmt.allocPrint(a, "{s}/kl-current.json", .{w}),
+            .ref_code = try std.fmt.allocPrint(a, "{s}/ref-code.logits", .{w}),
+            .kl_new_code = try std.fmt.allocPrint(a, "{s}/kl-new-code.json", .{w}),
+            .kl_cur_code = try std.fmt.allocPrint(a, "{s}/kl-current-code.json", .{w}),
             .calib = try std.fmt.allocPrint(a, "{s}/calib.txt", .{w}),
             .gen = try std.fmt.allocPrint(a, "{s}/calib-gen.txt", .{w}),
         };
@@ -113,7 +123,7 @@ fn cat(a: std.mem.Allocator, parts: []const []const []const u8) ![]const []const
 
 /// The steps for these options. `gen`: generate calibration chat; `cur`: the current
 /// experts file to compare with (resolved), if any.
-pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, cur: ?[]const u8) ![]const steps.Step {
+pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, kl_code: bool, cur: ?[]const u8) ![]const steps.Step {
     var l: std.ArrayList(steps.Step) = .empty;
     var texts: std.ArrayList([]const u8) = .empty;
     var text_files: std.ArrayList([]const u8) = .empty;
@@ -152,6 +162,7 @@ pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, cur
         try l.append(a, .{ .name = "errors", .argv = try cat(a, &.{ q.items, &.{ "--errors", p.errors } }), .inputs = text_files.items, .outputs = try a.dupe([]const u8, &.{p.errors}), .minutes = 3 * walk_x + 1 });
     }
     if (kl) try l.append(a, .{ .name = "reference", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--text", o.kl_text, "--save", p.ref, "--tokens", "512" }), .inputs = try a.dupe([]const u8, &.{o.kl_text}), .outputs = try a.dupe([]const u8, &.{p.ref}), .minutes = 4 });
+    if (kl_code) try l.append(a, .{ .name = "reference-code", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--text", o.kl_code_text, "--save", p.ref_code, "--tokens", "512" }), .inputs = try a.dupe([]const u8, &.{o.kl_code_text}), .outputs = try a.dupe([]const u8, &.{p.ref_code}), .minutes = 4 });
     var al: std.ArrayList([]const u8) = .empty;
     try al.appendSlice(a, &.{ "alloc", "--errors", p.errors, "--budget-gib", o.budget, "--out", p.plan });
     if (o.sens) {
@@ -163,6 +174,10 @@ pub fn plan(a: std.mem.Allocator, o: Options, p: Paths, gen: bool, kl: bool, cur
     if (!kl) return l.items;
     try l.append(a, .{ .name = "kl-new", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--experts", p.final, "--ref", p.ref, "--json", p.kl_new }), .inputs = try a.dupe([]const u8, &.{ p.final, p.ref }), .outputs = try a.dupe([]const u8, &.{p.kl_new}), .minutes = 1.5 });
     if (cur) |c| try l.append(a, .{ .name = "kl-current", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--experts", c, "--ref", p.ref, "--json", p.kl_cur }), .inputs = try a.dupe([]const u8, &.{ c, p.ref }), .outputs = try a.dupe([]const u8, &.{p.kl_cur}), .minutes = 1.5, .optional = true });
+    if (kl_code) {
+        try l.append(a, .{ .name = "kl-new-code", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--experts", p.final, "--ref", p.ref_code, "--json", p.kl_new_code }), .inputs = try a.dupe([]const u8, &.{ p.final, p.ref_code }), .outputs = try a.dupe([]const u8, &.{p.kl_new_code}), .minutes = 1.5 });
+        if (cur) |c| try l.append(a, .{ .name = "kl-current-code", .argv = try a.dupe([]const u8, &.{ "kld", "--model", o.model, "--experts", c, "--ref", p.ref_code, "--json", p.kl_cur_code }), .inputs = try a.dupe([]const u8, &.{ c, p.ref_code }), .outputs = try a.dupe([]const u8, &.{p.kl_cur_code}), .minutes = 1.5, .optional = true });
+    }
     return l.items;
 }
 
@@ -215,7 +230,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
         } else if (std.mem.eql(u8, a, "--gen-tokens")) {
             o.gen_tokens = std.fmt.parseInt(usize, v, 10) catch return bad(out);
             gen_set = true;
-        } else if (std.mem.eql(u8, a, "--text")) try texts.append(arena, v) else if (std.mem.eql(u8, a, "--seeds")) o.seeds = v else if (std.mem.eql(u8, a, "--kl-text")) o.kl_text = v else if (std.mem.eql(u8, a, "--status")) status_path = v else return badFlag(out, a);
+        } else if (std.mem.eql(u8, a, "--text")) try texts.append(arena, v) else if (std.mem.eql(u8, a, "--seeds")) o.seeds = v else if (std.mem.eql(u8, a, "--kl-text")) o.kl_text = v else if (std.mem.eql(u8, a, "--kl-code-text")) o.kl_code_text = v else if (std.mem.eql(u8, a, "--status")) status_path = v else return badFlag(out, a);
     }
     o.texts = texts.items;
     const cwd = std.Io.Dir.cwd();
@@ -247,7 +262,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
 
     const kl = exists(io, o.kl_text);
     if (!kl) try out.print("zn compile: no KL text '{s}' (--kl-text FILE: any text not used for calibration): no KL check{s}\n", .{ o.kl_text, if (cur != null) ", so the current file stays" else "" });
-    const list = try plan(arena, o, p, gen, kl, cur);
+    const kl_code = kl and exists(io, o.kl_code_text);
+    if (kl and !kl_code) try out.print("zn compile: no code KL text '{s}' (--kl-code-text FILE): the switch rule falls back to prose KL only\n", .{o.kl_code_text});
+    const list = try plan(arena, o, p, gen, kl, kl_code, cur);
     if (dry) {
         for (list, 1..) |s, n| {
             try out.print("[{d}/{d}] {s} (~{d:.1} min{s}): zn", .{ n, list.len, s.name, s.minutes, if (steps.done(io, arena, o.work, s)) ", done" else "" });

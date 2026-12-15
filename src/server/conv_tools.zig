@@ -31,16 +31,19 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     if (t.reasoning_parts.items.len == 0) try t.reasoning_parts.append(a, try a.dupe(u8, o.reasoning));
     t.reasoning.clearRetainingCapacity();
     try t.reasoning.appendSlice(a, o.reasoning);
-    for (o.steps) |s| try t.tools.append(a, try std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, s, .{}), .{}));
+    t.tools.clearRetainingCapacity(); // Tap's, step by step; the loop's list is the whole one
+    for (o.steps) |s| try t.tools.append(a, try stepValue(a, s));
     t.tainted = o.tainted;
-    // the turn's tokens after its first prompt: replies and tool turns (conv_ids.splice)
+    // the turn's tokens after its first prompt: replies and tool turns (conv_ids.splice); a
+    // cut turn's too (the loop ends them so every call in them keeps its result)
     t.ids.clearRetainingCapacity();
     if (o.gens.len > 0 and o.ids.len >= o.gens[0].prompt and o.client_calls.len == 0) {
         try t.ids.appendSlice(a, o.ids[o.gens[0].prompt..]);
         t.after_end_think = !o.thinking;
-        t.ids_steps = o.gens.len > 1;
+        t.ids_steps = o.ids_steps;
+        t.kv_ahead = o.kv_ahead;
     }
-    var s: ct.Stats = .{ .stopped = tap.stopped, .truncated = o.truncated and !tap.stopped };
+    var s: ct.Stats = .{ .stopped = o.stopped, .truncated = o.truncated and !o.stopped };
     for (o.gens, 0..) |g, i| {
         if (i == 0) s.cache_n = g.reused;
         s.prompt_n += g.prompt -| g.reused;
@@ -54,16 +57,21 @@ pub fn run(t: *ct.Turn, attachments: []const []const u8, tainted: bool) !void {
     @import("stats.zig").recordRound(.{ .decode_ms = o.round.decode_ms, .execute_ms = o.round.execute_ms, .prefill_ms = o.round.prefill_ms, .next_token_ms = o.round.next_token_ms });
 }
 
-/// The loop's events into the turn's stream; /stop or a server stop ends the generation
-/// at the next token (a normal end: what came stays).
+/// The loop's events into the turn's stream. /stop or a server stop is the loop's to see
+/// (Sink.stopped): the generation ends at the next token, an approval wait ends, calls not
+/// run yet are cancelled, and the turn ends with what came (a normal end, no error).
 const Tap = struct {
     t: *ct.Turn,
-    stopped: bool = false,
     saved_ms: i64 = 0,
+    saved_len: usize = 0, // the text's length at the last clocked save
     round: usize = 0,
 
     fn sink(p: *Tap) tools.loop.Sink {
-        return .{ .ctx = p, .f = f, .tick = tick, .answer_now = p.t.answer_now };
+        return .{ .ctx = p, .f = f, .tick = tick, .answer_now = p.t.answer_now, .stopped = stopped };
+    }
+    fn stopped(ctx: *anyopaque) bool {
+        const p: *Tap = @ptrCast(@alignCast(ctx));
+        return p.t.stop.load(.acquire) or shutdown.requested();
     }
     fn ensureRound(t: *ct.Turn, k: usize) !void {
         while (t.content_parts.items.len <= k) {
@@ -80,6 +88,7 @@ const Tap = struct {
     fn f(ctx: *anyopaque, ev: tools.loop.Event) anyerror!void {
         const p: *Tap = @ptrCast(@alignCast(ctx));
         const t = p.t;
+        var now_save = false;
         switch (ev) {
             .round_start => |k| {
                 p.round = k;
@@ -105,23 +114,39 @@ const Tap = struct {
             },
             .zinc => |z| t.sink.write(try std.fmt.allocPrint(t.a, "event: zinc\ndata: {s}\n\n", .{z})),
             .zinc_progress => |pr| t.sink.write(try toolProgress(t.a, pr.id, pr.line)),
-            .client_call, .step, .answer_now => {}, // conversations send no client tools
+            .step => |s| {
+                // the reply's steps so far, saved at once: a long tool may run next, and a
+                // crash or restart then keeps this one (its card, and the next prompt's call)
+                try t.tools.append(t.a, try stepValue(t.a, s));
+                if (t.cfg.tools) |rt| if (rt.reg.find(s.name)) |tl| if (tl.untrusted) {
+                    t.tainted = true;
+                };
+                now_save = true;
+            },
+            .client_call, .answer_now => {}, // conversations send no client tools
         }
+        // the store only appends, and every snapshot holds all the steps so far (up to 32
+        // KiB each): text is saved on a clock that slows with them (2 s a step), and only
+        // when it grew, so a turn appends about linearly in its time, not steps x time
         const now = cs.nowMs();
-        if (t.progress) |cb| if (now - p.saved_ms >= 2000) {
-            if (p.saved_ms != 0) cb(t);
+        const every: i64 = 2000 * @as(i64, @intCast(@max(1, t.tools.items.len)));
+        const grown = t.content.items.len + t.reasoning.items.len;
+        if (t.progress) |cb| if (now_save or (now - p.saved_ms >= every and grown != p.saved_len)) {
+            if (now_save or p.saved_ms != 0) cb(t);
             p.saved_ms = now;
+            p.saved_len = grown;
         };
-        if (t.stop.load(.acquire) or shutdown.requested()) {
-            p.stopped = true;
-            return error.StopSequence;
-        }
     }
     fn tick(ctx: *anyopaque) anyerror!void {
         const p: *Tap = @ptrCast(@alignCast(ctx));
         p.t.sink.write(": keep-alive\n\n");
     }
 };
+
+/// A step as the stored reply's `tools` keeps it.
+fn stepValue(a: std.mem.Allocator, s: tools.loop.Step) !Value {
+    return std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, s, .{}), .{});
+}
 
 /// A tool_progress record: `line` is model-influenced (it carries the host of a
 /// model-supplied URL), so it goes through JSON, never raw into the SSE frame.
@@ -133,6 +158,16 @@ pub fn toolProgress(a: std.mem.Allocator, id: []const u8, line: []const u8) ![]c
 /// Whether an earlier reply brought untrusted content in (its `tainted` flag).
 pub fn taintedHistory(msgs: []const Value) bool {
     for (msgs) |m| if (m.object.get("tainted")) |v| if (v == .bool and v.bool) return true;
+    return false;
+}
+
+/// Whether any user message carries a non-empty `attachments` array.
+pub fn anyAttachments(msgs: []const Value) bool {
+    for (msgs) |m| {
+        if (m != .object) continue;
+        if (!std.mem.eql(u8, cs.str(m.object, "role") orelse "", "user")) continue;
+        if (m.object.get("attachments")) |v| if (v == .array and v.array.items.len > 0) return true;
+    }
     return false;
 }
 
@@ -264,6 +299,55 @@ fn partsOf(a: std.mem.Allocator, o: std.json.ObjectMap, key: []const u8) ![]cons
     const res = try a.alloc([]const u8, v.array.items.len);
     for (v.array.items, res) |x, *r| r.* = if (x == .string) x.string else "";
     return res;
+}
+
+test "conversation tools: each step joins the reply's tools and is saved at once, tainted when untrusted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const P = struct {
+        var saves: usize = 0;
+        var steps: usize = 0;
+        var tainted: bool = false;
+        fn save(t: *ct.Turn) void {
+            saves += 1;
+            steps = t.tools.items.len;
+            tainted = t.tainted;
+        }
+        fn none(_: *const tools.tool.Tool, _: *tools.tool.Ctx, _: std.json.ObjectMap) anyerror!tools.tool.Result {
+            return error.Unused;
+        }
+    };
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = std.testing.allocator } };
+    defer rt.reg.deinit();
+    try rt.reg.add(.{ .name = "web_search", .description = "s", .schema = "{}", .untrusted = true, .call = P.none });
+    var stop: std.atomic.Value(bool) = .init(false);
+    var sink: ct.Sink = .{ .fd = -1, .gone = true };
+    var t: ct.Turn = .{ .a = a, .cfg = .{ .tools = &rt }, .conv_id = "c", .body = "{}", .sink = &sink, .stop = &stop, .progress = P.save };
+    var tap: Tap = .{ .t = &t };
+    try Tap.f(&tap, .{ .content = "Looking." }); // text: saved every 2 s (the clock starts)
+    try std.testing.expectEqual(@as(usize, 0), P.saves);
+    const step: tools.loop.Step = .{ .id = "t1", .name = "web_search", .args = .{ .object = .empty }, .ok = true, .summary = "Found", .ms = 1, .preview = "p", .text = "zebras" };
+    try Tap.f(&tap, .{ .step = step });
+    try std.testing.expectEqual(@as(usize, 1), P.saves); // at once (before: never; the tools came at the end)
+    try std.testing.expectEqual(@as(usize, 1), P.steps);
+    try std.testing.expect(P.tainted);
+    try std.testing.expectEqualStrings("zebras", cs.str(t.tools.items[0].object, "text").?);
+    // nothing is saved on the clock while the text does not grow (a long tool's events)
+    tap.saved_ms = cs.nowMs() - 2500;
+    try Tap.f(&tap, .{ .zinc = "{}" });
+    try std.testing.expectEqual(@as(usize, 1), P.saves);
+    try Tap.f(&tap, .{ .content = " More." });
+    try std.testing.expectEqual(@as(usize, 2), P.saves);
+    // two steps held: text waits 2 s a step
+    try Tap.f(&tap, .{ .step = step });
+    try std.testing.expectEqual(@as(usize, 3), P.saves); // the step's own save
+    tap.saved_ms = cs.nowMs() - 3000;
+    try Tap.f(&tap, .{ .content = " Again." });
+    try std.testing.expectEqual(@as(usize, 3), P.saves);
+    tap.saved_ms = cs.nowMs() - 4500;
+    try Tap.f(&tap, .{ .content = "!" });
+    try std.testing.expectEqual(@as(usize, 4), P.saves);
 }
 
 test "toolProgress: a hostile line is JSON-escaped and carries the call id" {

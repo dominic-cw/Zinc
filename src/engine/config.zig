@@ -223,6 +223,22 @@ pub const Config = struct {
         // activation rows (hidden and moe_inter), attn.zig attendGroup [16] head rows.
         if (c.hidden_size > 8192 or c.moe_inter > 8192) return bad;
         if (c.num_heads > 16 or c.num_kv_heads > 16 or c.head_dim > 256) return bad;
+        if (c.moe_inter == 0) {
+            diag.set("config.json: 'moe_intermediate_size' must be > 0", .{});
+            return bad;
+        }
+        if (c.shared_inter == 0) {
+            diag.set("config.json: 'shared_expert_intermediate_size' must be > 0", .{});
+            return bad;
+        }
+        if (!std.math.isFinite(c.rms_norm_eps) or !(c.rms_norm_eps > 0)) {
+            diag.set("config.json: 'rms_norm_eps' must be positive and finite", .{});
+            return bad;
+        }
+        if (!std.math.isFinite(c.rope_theta) or !(c.rope_theta > 0)) {
+            diag.set("config.json: 'rope_theta' must be positive and finite", .{});
+            return bad;
+        }
         if (c.hidden_size == 0 or c.vocab_size == 0 or c.hc_count == 0 or c.hc_lowrank == 0) return bad;
         if (c.conv_kernel == 0 or c.num_k_heads == 0 or c.num_v_heads % c.num_k_heads != 0) return bad;
         if (c.k_head_dim == 0 or c.v_head_dim == 0) return bad;
@@ -240,7 +256,7 @@ pub const Config = struct {
             if (c.layer_kinds[id - 1] != .linear_attention) return bad;
         }
         if (c.ple_layer_ids.len > 0) {
-            if (c.ngram_size < 2 or c.heads_per_ngram == 0 or c.ple_conv_kernel == 0) return bad;
+            if (c.ngram_size < 2 or c.heads_per_ngram == 0 or c.ple_conv_kernel == 0 or c.ple_conv_kernel > 16) return bad; // ple.zig max_taps
             const heads = (c.ngram_size - 1) * c.heads_per_ngram;
             if (c.ple_embed_dim == 0 or c.ple_embed_dim % heads != 0) return bad;
         }
@@ -380,6 +396,24 @@ test "config: widths past the CPU kernels' fixed buffers are refused" {
     try expectBadConfig(a, tiny, "\"num_attention_heads\": 4", "\"num_attention_heads\": 17");
     try expectBadConfig(a, tiny, "\"num_key_value_heads\": 2", "\"num_key_value_heads\": 17");
     try expectBadConfig(a, tiny, "\"head_dim\": 32", "\"head_dim\": 257");
+}
+
+test "config: zero moe/shared widths and bad eps/theta are refused by name" {
+    const a = std.testing.allocator;
+    const tiny = @embedFile("../testdata/qwen4_tiny/config.json");
+    const cases = [_][2][]const u8{
+        .{ "\"moe_intermediate_size\": 20", "\"moe_intermediate_size\": 0" },
+        .{ "\"shared_expert_intermediate_size\": 24", "\"shared_expert_intermediate_size\": 0" },
+        .{ "\"rope_theta\": 10000000", "\"rope_theta\": 0" },
+        .{ "\"rms_norm_eps\": 1e-06", "\"rms_norm_eps\": -1" },
+    };
+    const names = [_][]const u8{ "moe_intermediate_size", "shared_expert_intermediate_size", "rope_theta", "rms_norm_eps" };
+    for (cases, names) |cs, name| {
+        const bad = try std.mem.replaceOwned(u8, a, tiny, cs[0], cs[1]);
+        defer a.free(bad);
+        try std.testing.expectError(Error.InvalidConfig, Config.parse(a, bad));
+        try std.testing.expect(std.mem.indexOf(u8, diag.last, name) != null);
+    }
 }
 
 test "config: the real model's widths fit the CPU kernels' fixed buffers" {

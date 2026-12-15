@@ -5,6 +5,9 @@ const fuzz = @import("../fuzz.zig");
 const http = @import("http.zig");
 const static_ui = @import("static_ui.zig");
 const hf = @import("http_fuzz.zig");
+const tools = @import("../tools/tools.zig");
+const files_test = @import("../tools/files_test.zig");
+const fixture = @import("../tok/grammar_fixture.zig");
 
 fn status(reply: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, reply, "HTTP/1.1 ")) return reply[0..@min(reply.len, 12)];
@@ -170,6 +173,110 @@ test "a tailnet device without the key gets plain chat: Zinc's tools and harness
             return e;
         };
     }
+}
+
+test "B9: handlers see exactly Content-Length bytes: an upload and /tokenize trailing junk" {
+    try http.ignoreSigpipe(null);
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = a }, .env = .{ .io = std.testing.io, .store = &store } };
+    defer rt.reg.deinit();
+    var tok = try fixture.tokenizer(a);
+    defer tok.deinit();
+    const cfg: http.ServerConfig = .{ .io = std.testing.io, .tokenizer = &tok, .tools = &rt };
+    // one write: Content-Length 2 with body "hi" followed by a pipelined request as junk
+    const up = "POST /zinc/files HTTP/1.1\r\nHost: localhost\r\nX-Filename: a.txt\r\nContent-Length: 2\r\n\r\nhiGET /health HTTP/1.1\r\n\r\n";
+    const r = try hf.exchange(gpa, cfg, up);
+    defer gpa.free(r);
+    try std.testing.expectEqualStrings("200", status(r));
+    const split = std.mem.indexOf(u8, r, "\r\n\r\n") orelse return error.NoSplit;
+    const info = try std.json.parseFromSliceLeaky(tools.files.Info, a, r[split + 4 ..], .{});
+    try std.testing.expectEqualStrings("hi", try store.read(a, info.id));
+    // trailing junk past the declared length must not reach the JSON parser
+    try expectStatus(cfg, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 15\r\n\r\n{\"content\":\"x\"}junk", "200");
+}
+
+test "B10: Expect: 100-continue is answered before the body" {
+    try http.ignoreSigpipe(null);
+    var fds: [2]libc.fd_t = undefined;
+    try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
+    defer _ = libc.close(fds[1]);
+    var tok = try fixture.tokenizer(std.testing.allocator);
+    defer tok.deinit();
+    const cfg: http.ServerConfig = .{ .io = std.testing.io, .tokenizer = &tok, .read_timeout_ms = 5000 };
+    const th = try std.Thread.spawn(.{}, http.connection, .{ std.testing.allocator, cfg, fds[0] });
+    defer th.join();
+    const hdrs = "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n";
+    try std.testing.expectEqual(@as(isize, hdrs.len), libc.write(fds[1], hdrs, hdrs.len));
+    var buf: [4096]u8 = undefined;
+    var pfd = [_]libc.pollfd{.{ .fd = fds[1], .events = libc.POLL.IN, .revents = 0 }};
+    try std.testing.expect(libc.poll(&pfd, 1, 200) > 0);
+    const n = libc.read(fds[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], "HTTP/1.1 100 Continue") != null);
+    try std.testing.expectEqual(@as(isize, 2), libc.write(fds[1], "{}", 2));
+    var got: usize = 0;
+    while (got == 0 or std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") == null) {
+        var pfd2 = [_]libc.pollfd{.{ .fd = fds[1], .events = libc.POLL.IN, .revents = 0 }};
+        if (libc.poll(&pfd2, 1, 2000) <= 0) break;
+        const m = libc.read(fds[1], (buf[@min(got, buf.len - 1)..]).ptr, buf.len - @min(got, buf.len - 1));
+        if (m <= 0) break;
+        got += @intCast(m);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..got], "HTTP/1.1 400") != null or std.mem.indexOf(u8, buf[0..got], "HTTP/1.1 200") != null);
+}
+
+test "B7: GET /zinc/files streams a 3 MiB file; traversal and symlink get 404; keyless tailscale 401/403" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try http.ignoreSigpipe(null);
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try files_test.tmpStore(a, &tmp);
+    var rt: tools.Runtime = .{ .reg = .{ .gpa = a }, .env = .{ .io = std.testing.io, .store = &store } };
+    defer rt.reg.deinit();
+    const cfg: http.ServerConfig = .{ .io = std.testing.io, .tools = &rt };
+    const ws = try store.workspace(a, "c1");
+    const big = try a.alloc(u8, 3 << 20);
+    for (big, 0..) |*c, i| c.* = @truncate(i * 31 + 7);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ ws, "big.bin" }), .data = big });
+    // symlink out: workspace is <root>/workspaces/c1, so ../../secret.txt is <root>/secret.txt
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ store.root, "secret.txt" }), .data = "SECRET" });
+    var wdir = try std.Io.Dir.cwd().openDir(std.testing.io, ws, .{});
+    defer wdir.close(std.testing.io);
+    try wdir.symLink(std.testing.io, "../../secret.txt", "escape", .{});
+    for ([_][]const u8{ "GET /zinc/files/w/c1/big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n", "GET /zinc/files/w/c1/escape HTTP/1.1\r\nHost: localhost\r\n\r\n", "GET /zinc/files/w/c1/%2e%2e%2fsecret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n" }) |req| {
+        const r = try hf.exchange(gpa, cfg, req);
+        defer gpa.free(r);
+        if (std.mem.startsWith(u8, req, "GET /zinc/files/w/c1/big")) {
+            try std.testing.expectEqualStrings("200", status(r));
+            try std.testing.expect(std.mem.indexOf(u8, r, "Content-Length: 3145728") != null);
+            const sp = std.mem.indexOf(u8, r, "\r\n\r\n").?;
+            try std.testing.expectEqualStrings(big, r[sp + 4 ..]);
+        } else {
+            try std.testing.expectEqualStrings("404", status(r));
+            try std.testing.expect(std.mem.indexOf(u8, r, "SECRET") == null);
+        }
+    }
+    // an upload downloads too (streamed <id>/data)
+    const doc = try store.save(a, "up.bin", "upload-bytes");
+    const up_req = try std.fmt.allocPrint(a, "GET /zinc/files/{s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{doc.id});
+    const ur = try hf.exchange(gpa, cfg, up_req);
+    defer gpa.free(ur);
+    try std.testing.expectEqualStrings("200", status(ur));
+    try std.testing.expect(std.mem.endsWith(u8, ur, "upload-bytes"));
+    const ts: http.ServerConfig = .{ .io = std.testing.io, .tools = &rt, .api_key = "k", .test_peer = .tailscale };
+    const r = try hf.exchange(gpa, ts, "GET /zinc/files/w/c1/big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    defer gpa.free(r);
+    try std.testing.expect(std.mem.eql(u8, status(r), "401") or std.mem.eql(u8, status(r), "403"));
 }
 
 fn pathOne(_: void, _: std.mem.Allocator, in: []const u8) !void {

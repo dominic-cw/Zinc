@@ -3,6 +3,7 @@
 const std = @import("std");
 const libc = @import("../sys/pc.zig").c;
 const fuzz = @import("../fuzz.zig");
+const ctl = @import("../tok/ctl.zig");
 const http = @import("http.zig");
 const responses = @import("responses.zig");
 const bpe = @import("../tok/bpe.zig");
@@ -178,7 +179,9 @@ fn outputTokenizer(gpa: std.mem.Allocator) ![]u8 {
     return b.toOwnedSlice(gpa);
 }
 
-fn formatOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
+fn formatOne(_: void, a: std.mem.Allocator, raw: []const u8) !void {
+    const in = try ctl.markAlloc(a, raw); // its tags as control tokens, as a marked decode has them
+    defer a.free(in);
     for ([_]*const fn (std.mem.Allocator, []const u8) anyerror![]u8{ http.formatOpenAiResponse, http.formatAnthropicResponse }) |f| {
         const s = try f(a, in);
         defer a.free(s);
@@ -192,7 +195,7 @@ fn formatOne(_: void, a: std.mem.Allocator, in: []const u8) !void {
     const r = try responses.format(a, in, true, null, &.{}, .{});
     defer a.free(r);
     try fuzz.expectJson(a, r);
-    if (http.parseToolCallAlloc(a, in)) |p| {
+    if (http.parseToolCallAlloc(a, raw)) |p| {
         defer p.deinit(a);
         try fuzz.expectJson(a, p.arguments);
     } else |_| {}
@@ -210,7 +213,7 @@ fn expectSse(a: std.mem.Allocator, s: []const u8) !void {
 
 test "an OpenAI SSE tool-call chunk is valid JSON (it closed the choice twice)" {
     const a = std.testing.allocator;
-    const s = try http.formatOpenAiSse(a, "<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>");
+    const s = try http.formatOpenAiSse(a, ctl.marked("<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>"));
     defer a.free(s);
     try std.testing.expect(std.mem.indexOf(u8, s, "\"tool_calls\":[{") != null);
     try expectSse(a, s);
@@ -221,7 +224,7 @@ test "a tool argument cut inside a character stays JSON, so Anthropic keeps it" 
     const p = try http.parseToolCallAlloc(a, "<function=f>\n<parameter=x\xe6>\nab\xe6\x97\n</parameter>\n</function>");
     defer p.deinit(a);
     try std.testing.expectEqualStrings("{\"x\xef\xbf\xbd\": \"ab\xef\xbf\xbd\"}", p.arguments);
-    const s = try http.formatAnthropicResponse(a, "<tool_call>\n<function=f>\n<parameter=x>\n\xff\n</parameter>\n</function>\n</tool_call>");
+    const s = try http.formatAnthropicResponse(a, ctl.marked("<tool_call>\n<function=f>\n<parameter=x>\n\xff\n</parameter>\n</function>\n</tool_call>"));
     defer a.free(s);
     try std.testing.expect(std.mem.indexOf(u8, s, "\"input\":{\"x\": \"\xef\xbf\xbd\"}") != null);
 }

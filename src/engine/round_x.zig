@@ -28,6 +28,11 @@ pub const Scratch = struct {
     tw: Ptr, // [cap][1 + mh] u32 tables, [cap][1 + mh] codes, [cap][mh] weights (mixed)
     yk: Ptr, // [cap][mh][H] the hits' outputs
     yc: Ptr, // [cap * mh][H] the CPU's
+    b_gu: Ptr = 0, // [b_cap * mh][2 * I] batched verify gate_up
+    b_aq: Ptr = 0, // [b_cap * mh][I] i8 batched act
+    b_as: Ptr = 0, // [b_cap * mh][I / 64] f32 batched act scales
+    b_grp: Ptr = 0, // [1 + b_cap * mh * 18] u32 grouped distinct experts
+    b_cap: usize = 0,
     host: []u32, // tw's host copy, then [cap * mh] the CPU's slots (mixed)
     cap: usize,
     k_quant: hal.Func = null,
@@ -36,7 +41,23 @@ pub const Scratch = struct {
     /// v: anything with alloc(d, floats) !Ptr (Verify), a: host memory.
     pub fn make(v: anytype, d: *Dev, a: std.mem.Allocator, H: usize, cap: usize) !Scratch {
         const tw = cap * (2 + 3 * mh);
-        return .{ .xq = try v.alloc(d, cap * H / 4), .xs = try v.alloc(d, cap * H / 64), .tw = try v.alloc(d, tw), .yk = try v.alloc(d, cap * mh * H), .yc = try v.alloc(d, cap * mh * H), .host = try a.alloc(u32, tw + cap * mh), .cap = cap };
+        const b_cap: usize = @min(cap, 16);
+        const I: usize = if (d.xc) |xc_| xc_.inter else 0;
+        const do_b = I > 0 and b_cap >= 2;
+        return .{
+            .xq = try v.alloc(d, cap * H / 4),
+            .xs = try v.alloc(d, cap * H / 64),
+            .tw = try v.alloc(d, tw),
+            .yk = try v.alloc(d, cap * mh * H),
+            .yc = try v.alloc(d, cap * mh * H),
+            .b_gu = if (do_b) try v.alloc(d, b_cap * mh * 2 * I) else 0,
+            .b_aq = if (do_b) try v.alloc(d, b_cap * mh * I / 4) else 0,
+            .b_as = if (do_b) try v.alloc(d, b_cap * mh * I / 64) else 0,
+            .b_grp = if (do_b) try v.alloc(d, 1 + b_cap * mh * 18) else 0,
+            .b_cap = if (do_b) b_cap else 0,
+            .host = try a.alloc(u32, tw + cap * mh),
+            .cap = cap,
+        };
     }
 };
 
@@ -60,13 +81,6 @@ fn plan(d: *Dev, c: *const Config, st: *const State, mo: anytype, li: usize) Pla
         return if (!devstep.cpu_route and !thin and c.top_k <= 32) .routed else .resident;
     }
     return if (x.quota > 0) .cached else .cpu;
-}
-
-/// Whether end runs layer li's n rows' routed experts at once on the GPU (runRoutedRows).
-pub fn rowsAtOnce(d: *Dev, c: *const Config, st: *const State, mo: anytype, li: usize, n: usize) bool {
-    if (plan(d, c, st, mo, li) != .routed or !xcache.rowsBatched()) return false;
-    const x = d.xc orelse return false;
-    return n > 1 and x.rowsReady() and c.top_k <= xcache.max_hits;
 }
 
 /// Before the GPU's work: the router logits and x down (one wait), unless layer li routes
@@ -104,22 +118,25 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
     x.setLayer(bp);
     cnt.gpu = n * k;
     if (p == .routed) { // nothing comes back
-        try quant(d, rx, bp, H, n);
         if (xcache.rowsBatched()) {
             try x.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
-            if (n > 1 and x.rowsReady() and k <= xcache.max_hits) { // every row at once (Vulkan)
-                const rot: ?[2]u32 = if (bp.rot) |rt| .{ rt.gu_seed, rt.dn_seed } else null;
-                try x.runRoutedRows(li, n, k, bf.x, rx.xq, rx.xs, rot, bf.y);
-                return cnt;
+            if (n >= 2 and n <= rx.b_cap and x.canBatchRows(bp.rot != null)) {
+                try x.quantRows(bf.x, rx.xq, rx.xs, n, if (bp.rot) |rt| rt.gu_seed else null);
+                try x.runRoutedRowsBatch(li, n, k, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, rx.yk, bf.y, if (bp.rot) |rt| rt.dn_seed else null);
+            } else {
+                try quant(d, rx, bp, H, n);
+                for (0..n) |r| {
+                    const q = try rowX(d, x, rx, bp, H, r);
+                    try x.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
+                }
             }
+        } else {
+            try quant(d, rx, bp, H, n);
             for (0..n) |r| {
                 const q = try rowX(d, x, rx, bp, H, r);
-                try x.runRoutedRow(li, r, k, q[0], q[1], off(bf.y, r * H));
+                try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
+                try x.runRouted(li, q[0], q[1], off(bf.y, r * H));
             }
-        } else for (0..n) |r| {
-            const q = try rowX(d, x, rx, bp, H, r);
-            try x.route(off(bf.logits, r * E), E, k, c.norm_topk_prob);
-            try x.runRouted(li, q[0], q[1], off(bf.y, r * H));
         }
         return cnt;
     }
@@ -133,11 +150,15 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
         rx: *Scratch,
         bp: bpx.Layer,
         H: usize,
+        pub const prequant = true;
         pub fn row(r: @This(), i: usize) ![2]Ptr {
             return rowX(r.d, r.x, r.rx, r.bp, r.H, i);
         }
+        pub fn xIn(r: @This()) Ptr {
+            return r.d.pf.x;
+        }
     };
-    cnt.gpu = try mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], p == .resident, R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, bf.y);
+    cnt.gpu = try mixed(d, x, rx, c, st, mo, li, &ch.mb, n, ch.xs[0 .. n * H], p == .resident, true, R{ .d = d, .x = x, .rx = rx, .bp = bp, .H = H }, bf.y);
     cnt.distinct = distinct(ch, E);
     return cnt;
 }
@@ -145,8 +166,9 @@ pub fn end(d: *Dev, m: *const Model, st: *State, li: usize, n: usize, ch: *prefi
 /// n rows' cached (or resident) experts, each row's summed into y + r H as the CPU sums
 /// them (routing order: sumRows), so the cache changes no bit. Hits run on the GPU (each
 /// row's int8 x from xr.row(r)), the rest on the CPU (hits' weights go to 0 in mb) while
-/// they do; misses may fill the cache. How many hits.
-pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *State, mo: anytype, li: usize, mb: *const moe.Batch, n: usize, xs: []const f32, resident: bool, xr: anytype, y: Ptr) !u64 {
+/// they do; misses may fill the cache, unless `count` is false (prefill: peek only, no
+/// LFU, hit/miss or candidate bookkeeping, review-b18 finding 3). How many hits.
+pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *State, mo: anytype, li: usize, mb: *const moe.Batch, n: usize, xs: []const f32, resident: bool, count: bool, xr: anytype, y: Ptr) !u64 {
     const k = c.top_k;
     const H = c.hidden_size;
     const bp = mo.bp.?;
@@ -166,7 +188,7 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
         const t = &T[r * (1 + mh)];
         const o = &O[r * (1 + mh)];
         W[r * mh + o.*] = w;
-        if (if (resident) e else x.lookupW(li, e, w)) |s| {
+        if (if (resident) e else if (count) x.lookupW(li, e, w) else x.peek(li, e)) |s| {
             T[r * (1 + mh) + 1 + t.*] = s;
             O[r * (1 + mh) + 1 + o.*] = t.*;
             t.* += 1;
@@ -182,17 +204,39 @@ pub fn mixed(d: *Dev, x: *xcache.XCache, rx: *Scratch, c: *const Config, st: *St
     };
     try d.gpu.put(rx.tw, @ptrCast(rx.host[0 .. 2 * rx.cap * (1 + mh) + n * mh]));
     const pool = if (resident) x.res[li] else x.pool;
-    for (0..n) |r| {
+    var batched = false;
+    if (n >= 2 and rx.b_cap >= 2 and x.canBatchRows(bp.rot != null)) {
+        const dn_seed: ?u32 = if (bp.rot) |rt| rt.dn_seed else null;
+        if (bp.rot == null and @hasDecl(@TypeOf(xr), "prequant") and @TypeOf(xr).prequant) {
+            batched = true;
+            var r0: usize = 0;
+            while (r0 < n) : (r0 += rx.b_cap) {
+                const cnt = @min(rx.b_cap, n - r0);
+                try x.hitsRowsBatch(pool, off(rx.tw, r0 * (1 + mh)), 1 + mh, cnt, rx.xq + r0 * H, off(rx.xs, r0 * H / 64), rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, off(rx.yk, r0 * mh * H), null);
+            }
+        } else if (@hasDecl(@TypeOf(xr), "xIn")) {
+            const gu_seed: ?u32 = if (bp.rot) |rt| rt.gu_seed else null;
+            const x_in = xr.xIn();
+            batched = true;
+            var r0: usize = 0;
+            while (r0 < n) : (r0 += rx.b_cap) {
+                const cnt = @min(rx.b_cap, n - r0);
+                try x.quantRows(off(x_in, r0 * H), rx.xq, rx.xs, cnt, gu_seed);
+                try x.hitsRowsBatch(pool, off(rx.tw, r0 * (1 + mh)), 1 + mh, cnt, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, off(rx.yk, r0 * mh * H), dn_seed);
+            }
+        }
+    }
+    if (!batched) for (0..n) |r| {
         const q = try xr.row(r);
         try x.hitsRow(pool, off(rx.tw, r * (1 + mh)), q[0], q[1], off(rx.yk, r * mh * H));
-    }
+    };
     try d.gpu.segEnd(); // the GPU's share runs while the CPU runs the rest
     moe.batchSlots(c, st, mo, li, mb, n, xs);
     // the CPU's rows packed in their codes' order (slots[i] >= i: in place)
     for (slots[0..nm], 0..) |sl, i| if (sl != i) @memcpy(mb.slot_y[i * H ..][0..H], mb.slot_y[sl * H ..][0..H]);
     if (nm > 0) try d.gpu.put(rx.yc, mb.slot_y[0 .. nm * H]);
     try x.sumRows(n, off(rx.tw, rx.cap * (1 + mh)), off(rx.tw, 2 * rx.cap * (1 + mh)), rx.yk, rx.yc, y);
-    if (!resident) for (misses, 0..) |w, i| {
+    if (!resident and count) for (misses, 0..) |w, i| {
         var b = w;
         while (b != 0) : (b &= b - 1) try x.missed(li, i * 64 + @ctz(b), bp);
     };

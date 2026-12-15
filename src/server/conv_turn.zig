@@ -11,6 +11,7 @@ const cs = @import("conv_store.zig");
 const sampler = @import("../tok/sampler.zig");
 const settings_api = @import("settings_api.zig");
 const sd = @import("../tok/stream_decoder.zig");
+const bpe = @import("../tok/bpe.zig");
 const engine = @import("../engine/model.zig");
 const Value = std.json.Value;
 const live = @import("conv_live.zig");
@@ -53,6 +54,7 @@ pub const Sink = struct {
     fd: libc.fd_t,
     gone: bool = false,
     live: ?*live.Live = null,
+    chat_id: []const u8 = "chatcmpl-zinc", // this turn's OpenAI chunk id
 
     pub fn write(s: *Sink, data: []const u8) void {
         if (s.live) |l| live.append(l, data);
@@ -71,7 +73,7 @@ pub const Sink = struct {
     /// A delta plus its reply round (the chunk carries no round; the zinc text_round does).
     pub fn deltaRound(s: *Sink, a: std.mem.Allocator, field: []const u8, text: []const u8, round: usize) void {
         _ = round;
-        const line = std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = Delta{ .field = field, .text = text }, .finish_reason = null }} }, .{})}) catch return;
+        const line = std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = s.chat_id, .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = Delta{ .field = field, .text = text }, .finish_reason = null }} }, .{})}) catch return;
         defer a.free(line);
         s.write(line);
     }
@@ -151,6 +153,9 @@ pub const Turn = struct {
     ids: std.ArrayList(u32) = .empty,
     after_end_think: bool = false,
     ids_steps: bool = false,
+    /// The session processed more than `ids` keep (a call the last reply left open): the
+    /// next prompt does not extend its state until the stored history is primed back.
+    kv_ahead: bool = false,
     /// Through zn's tool loop (conv_tools.zig) when serve has tools and they are on.
     use_tools: bool = false,
     attachments: []const []const u8 = &.{},
@@ -250,7 +255,7 @@ const Gen = struct {
         if (g.halt()) return error.StopSequence; // a normal end: the reply so far stays
         try g.t.ids.append(g.t.a, id);
         g.buf.clearRetainingCapacity();
-        try g.t.cfg.tokenizer.?.appendDecodedToken(g.t.a, &g.buf, id);
+        try g.t.cfg.tokenizer.?.appendDecodedTokenMarked(g.t.a, &g.buf, id);
         try g.dec.feed(g.buf.items, g, onEvent);
     }
     fn onEvent(g: *Gen, ev: sd.Event) !void {
@@ -539,9 +544,10 @@ pub fn failMode(fd: libc.fd_t, headers_sent: bool, e: anyerror, mode: @import("t
         error.ContextTooLargeForVram, error.AttentionNotInVram => fe.vramRefusedText(e, mode),
         error.ContextTooLong => fe.tooLongText(mode),
         error.ShuttingDown => "the server is shutting down (Ctrl+C): retry in a moment, or start it again with `zn serve`",
+        error.MemoryBusy => "the model's memory is held by other requests; retry in a moment",
         else => "chat generation failed: retry next moment; if it keeps failing, `zn doctor` names the problem and its fix",
     };
-    if (!headers_sent) return plain(fd, "500 Internal Server Error", shown);
+    if (!headers_sent) return plain(fd, if (e == error.MemoryBusy) "503 Service Unavailable" else "500 Internal Server Error", shown);
     var buf: [512]u8 = undefined;
     const ev = std.fmt.bufPrint(&buf, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{shown}) catch return;
     http.writeAll(fd, ev) catch {};
@@ -591,7 +597,8 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
     }
     try withPrompt(a, cfg, &s, &conv);
 
-    var sink: Sink = .{ .fd = fd };
+    http.startChunks();
+    var sink: Sink = .{ .fd = fd, .chat_id = try std.fmt.allocPrint(a, "chatcmpl-zinc-{x}", .{http.reply_id}) };
     sink.send(http.sse_headers);
     sent.* = true;
     sink.live = b;
@@ -615,7 +622,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
         return;
     }
     const vw = try compact.view(a, conv.msgs.items, conv.compactions.items);
-    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, vw, s, id), .msgs = vw, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items) or s.project_instructions, .sink = &sink, .stop = &b.stop, .answer_now = &b.answer_now, .progress = Progress.f, .progress_ctx = &progress };
+    var t: Turn = .{ .a = a, .cfg = cfg, .conv_id = id, .body = try bodyFor(a, cfg, vw, s, id), .msgs = vw, .use_tools = s.tools, .attachments = try conv_tools.lastAttachments(a, conv.msgs.items), .history_tainted = conv_tools.taintedHistory(conv.msgs.items) or s.project_instructions or conv_tools.anyAttachments(conv.msgs.items), .sink = &sink, .stop = &b.stop, .answer_now = &b.answer_now, .progress = Progress.f, .progress_ctx = &progress };
     const failed: ?anyerror = if (runTurn(&t)) |_| null else |e| e;
 
     // stored whatever happened: a stopped or broken reply keeps what was written
@@ -646,13 +653,14 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
 
     if (failed) |e| sink.write(try std.fmt.allocPrint(a, "data: {{\"error\":{{\"message\":\"{s}\"}}}}\n\n", .{@errorName(e)}));
     const finish = if (t.stats.truncated) "length" else "stop";
-    sink.write(try std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = "chatcmpl-zinc", .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = struct {}{}, .finish_reason = finish }}, .timings = t.stats }, .{})}));
+    sink.write(try std.fmt.allocPrint(a, "data: {f}\n\n", .{std.json.fmt(.{ .id = sink.chat_id, .object = "chat.completion.chunk", .model = http.model_id, .choices = .{.{ .index = 0, .delta = struct {}{}, .finish_reason = finish }}, .timings = t.stats }, .{})}));
     sink.zinc(a, .{ .type = "stored", .id = reply_id, .stats = t.stats });
 
     const vw2 = try compact.view(a, conv.msgs.items, conv.compactions.items);
     // an automatic title after the first exchange, while the model is still ours
     var users: usize = 0;
     for (conv.msgs.items) |x| users += @intFromBool(std.mem.eql(u8, cs.str(x.object, "role") orelse "", "user"));
+    var primed = false;
     if (conv.title.len == 0 and users == 1 and failed == null and !t.stats.stopped) {
         const title = makeTitle(a, cfg, vw2, s, id) catch fallbackTitle(conv.msgs.items);
         if (title.len > 0) {
@@ -660,6 +668,7 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
             sink.zinc(a, .{ .type = "title", .title = title });
         }
         primePrefix(a, cfg, vw2, s, id) catch {};
+        primed = true;
     }
     sink.write("data: [DONE]\n\n");
     // the client has its reply: the rest is idle work (a summary ahead of the trigger, the swap and
@@ -674,6 +683,13 @@ fn serveOr(gpa: std.mem.Allocator, cfg: http.ServerConfig, req: []const u8, fd: 
         cenv.stop = null;
         // idle priming and summaries give way to the next request via this hook
         cenv.abort = cr.user_abort;
+        // the stored reply ends before what the session processed (a call it left open):
+        // without this the next turn reuses only up to its last step's prompt and prefills
+        // the reply again; the stored history goes back in now, between turns
+        if (t.kv_ahead and !primed) {
+            cr.markIdle();
+            cr.primeWithAbort(a, cfg, vw2, s, id, cenv.abort) catch {};
+        }
         _ = cr.idle(a, &cenv, &conv);
     }
 }
@@ -731,6 +747,10 @@ const Progress = struct {
             for (t.reasoning_parts.items) |x| try rp.append(.{ .string = x });
             try m.object.put(a, "reasoning_parts", .{ .array = rp });
         }
+        // the steps so far (after a crash the reply shows them and the next prompt has them),
+        // and their taint, which the next turn's injection gate needs
+        if (t.tools.items.len > 0) try m.object.put(a, "tools", .{ .array = .fromOwnedSlice(a, try a.dupe(Value, t.tools.items)) });
+        if (t.tainted) try m.object.put(a, "tainted", .{ .bool = true });
         try m.object.put(a, "streaming", .{ .bool = true });
         try p.store.putMsg(a, p.conv, m);
     }
@@ -786,8 +806,7 @@ fn makeTitle(a: std.mem.Allocator, cfg: http.ServerConfig, msgs: []const Value, 
     if (prompt.ids.len + 12 >= lm.max_context) return error.ContextTooLong;
     const ids = try lm.generate(a, prompt.ids, 12, tok.special_to_id.get("<|im_end|>"), .{ .temperature = 0 });
     demote(cfg, prompt.ids);
-    const text = try tok.decode(a, ids);
-    return clean(text) orelse fallbackTitle(msgs);
+    return clean(try tok.decode(a, afterThink(tok, ids))) orelse fallbackTitle(msgs);
 }
 
 /// The conversation so far as the session holds it, to its last <|im_end|> (no open assistant
@@ -850,11 +869,17 @@ fn demote(cfg: http.ServerConfig, title_prompt: []const u32) void {
     };
 }
 
+/// The reply after its control </think>, if any (the same text written as ordinary
+/// tokens is the title's own).
+fn afterThink(tok: *const bpe.Tokenizer, ids: []const u32) []const u32 {
+    const end = tok.special_to_id.get("</think>") orelse return ids;
+    const i = std.mem.indexOfScalar(u32, ids, end) orelse return ids;
+    return ids[i + 1 ..];
+}
+
 /// The first line, without quotes, markup or a closing period; null if nothing is left.
 fn clean(text: []const u8) ?[]const u8 {
-    var t = text;
-    if (std.mem.indexOf(u8, t, "</think>")) |e| t = t[e + 8 ..];
-    t = std.mem.trim(u8, t, " \t\r\n");
+    var t = std.mem.trim(u8, text, " \t\r\n");
     t = t[0 .. std.mem.indexOfScalar(u8, t, '\n') orelse t.len];
     t = std.mem.trim(u8, t, " \t\"'*#`.");
     for (t) |ch| if (ch < 0x20) return null;
@@ -877,6 +902,45 @@ fn fallbackTitle(msgs: []const Value) []const u8 {
         return t[0..cs.utf8Cut(t, 80)];
     };
     return "";
+}
+
+test "conversation progress: a mid-turn snapshot keeps the steps and their taint; the next prompt has them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var store: cs.Store = .{ .io = std.testing.io, .dir = try std.fmt.allocPrint(a, "{s}/.zinc/conversations", .{home}) };
+    const cid = try store.create(a, "");
+    try store.putMsg(a, cid, try cs.message(a, "u1", "user", "zebras?"));
+    var halt: std.atomic.Value(bool) = .init(false);
+    var sink: Sink = .{ .fd = -1, .gone = true };
+    var prog: Progress = .{ .store = &store, .conv = cid, .reply_id = "r1" };
+    var t: Turn = .{ .a = a, .cfg = .{}, .conv_id = cid, .body = "{}", .sink = &sink, .stop = &halt, .progress = Progress.f, .progress_ctx = &prog };
+    // mid-turn: round 0 said a line and called web_search; its step is in
+    try t.content_parts.append(a, "Looking.");
+    try t.content.appendSlice(a, "Looking.");
+    var step: std.json.ObjectMap = .empty;
+    try step.put(a, "id", .{ .string = "t1" });
+    try step.put(a, "name", .{ .string = "web_search" });
+    try step.put(a, "args", .{ .object = .empty });
+    try step.put(a, "text", .{ .string = "[1] zebras have stripes" });
+    try step.put(a, "round", .{ .integer = 0 });
+    try t.tools.append(a, .{ .object = step });
+    t.tainted = true;
+    Progress.f(&t);
+    // after a restart, as conv_api loads it
+    var c = try store.load(a, cid);
+    const m = c.msgs.items[c.msgs.items.len - 1];
+    try std.testing.expect(m.object.get("streaming").?.bool);
+    const steps = m.object.get("tools") orelse return error.NoToolsInSnapshot; // before: none
+    try std.testing.expectEqual(@as(usize, 1), steps.array.items.len);
+    try std.testing.expect(conv_tools.taintedHistory(c.msgs.items)); // the gate stays shut
+    try c.msgs.append(a, try cs.message(a, "u2", "user", "go on"));
+    const body = try requestBody(a, c.msgs.items, .{ .thinking = "off" }, null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_calls\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "zebras have stripes") != null);
 }
 
 test "titles: cleaned, else the first words" {

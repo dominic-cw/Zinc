@@ -68,7 +68,8 @@ test "json_schema and tool_choice requests on the tiny model return valid JSON" 
     }
     // Responses text.format, and json_object
     {
-        const body = "{" ++ off ++ ",\"seed\":5,\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"r\",\"schema\":" ++ schema_json ++ "}}}";
+        const resp_off = "\"chat_template_kwargs\":{\"enable_thinking\":false},\"input\":\"hi\"";
+        const body = "{" ++ resp_off ++ ",\"seed\":5,\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"r\",\"schema\":" ++ schema_json ++ "}}}";
         const p = try post(alloc, cfg, "/v1/responses", body);
         defer p.deinit();
         try checkObject(alloc, get(p.value, &.{ "output", "0", "content", "0", "text" }).string);

@@ -324,7 +324,7 @@ pub const Engine = struct {
             try g.ids.append(g.e.gpa, id);
             if (g.e.tok.special_to_id.get("</think>") == id) g.thinking = false;
             g.buf.clearRetainingCapacity();
-            try g.e.tok.appendDecodedToken(g.e.gpa, &g.buf, id);
+            try g.e.tok.appendDecodedTokenMarked(g.e.gpa, &g.buf, id);
             try g.dec.feed(g.buf.items, g, onEvent);
         }
 

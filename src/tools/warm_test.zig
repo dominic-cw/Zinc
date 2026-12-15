@@ -290,6 +290,179 @@ test "warm: background jobs are killed after the command (audit #3)" {
     try t.expectEqualStrings("next\n", n.stdout);
 }
 
+test "warm: prepare reaps idle shells past pool.idle_ms, others stay (C5)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    pool.idle_ms = 50;
+    pool.prepare("c1", w.path, .{});
+    for (0..600) |_| {
+        if (pool.stats().live == 1) break;
+        std.Io.sleep(t.io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try t.expectEqual(@as(usize, 1), pool.stats().live);
+    std.Io.sleep(t.io, .fromMilliseconds(100), .awake) catch {};
+    pool.prepare("c2", w.path, .{});
+    // c1 is past idle_ms: prepare reaped it before queueing c2's spawn
+    std.Io.sleep(t.io, .fromMilliseconds(100), .awake) catch {};
+    pool.mutex.lockUncancelable(t.io);
+    defer pool.mutex.unlock(t.io);
+    for (pool.shells.items) |s| try t.expect(!std.mem.eql(u8, s.key, "c1"));
+    try t.expect(pool.spare == null or !std.mem.eql(u8, pool.spare.?.key, "c1"));
+}
+
+test "warm: a bash shell at quota may delete, then write again (C4)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    const L: warm.Limits = .{ .quota_bytes = 8 << 20 };
+    var r1 = try pool.run(t.allocator, "c1", w.path, .bash, "head -c 8388608 /dev/zero > big; echo wrote", L);
+    defer r1.deinit(t.allocator);
+    try t.expect(has(r1.stdout, "wrote"));
+    try t.expect(r1.quota_full);
+    var r2 = try pool.run(t.allocator, "c1", w.path, .bash, "rm -f big; X=kept; echo freed", L);
+    defer r2.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 0), r2.exit_code);
+    try t.expectEqualStrings("freed\n", r2.stdout);
+    const spawns0 = pool.stats().spawns;
+    var r3 = try pool.run(t.allocator, "c1", w.path, .bash, "head -c 4194304 /dev/zero > b && echo $X", L);
+    defer r3.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 0), r3.exit_code);
+    try t.expectEqualStrings("kept\n", r3.stdout);
+    try t.expectEqual(spawns0, pool.stats().spawns);
+    try t.expectEqual(@as(u64, 4 << 20), (try w.tmp.dir.statFile(t.io, "b", .{})).size);
+}
+
+test "warm: a python thread that keeps burning CPU gets the shell replaced (C2)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    var r = try pool.run(t.allocator, "c1", w.path, .python, "import threading\nthreading.Thread(target=lambda: [0 for _ in iter(int, 1)], daemon=True).start()\nprint('started')", .{});
+    defer r.deinit(t.allocator);
+    try t.expectEqualStrings("started\n", r.stdout);
+    const spawns0 = pool.stats().spawns;
+    std.Io.sleep(t.io, .fromMilliseconds(1500), .awake) catch {};
+    var n = try pool.run(t.allocator, "c1", w.path, .python, "print('clean')", .{});
+    defer n.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 0), n.exit_code);
+    try t.expectEqualStrings("clean\n", n.stdout);
+    try t.expect(pool.stats().spawns > spawns0);
+}
+
+test "warm: a forged python marker does not desync the next call (C2)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    const forged =
+        \\import os, sys
+        \\mark = sys._getframe(1).f_locals['marker']
+        \\os.write(1, b'before\n' + (mark + '7\n').encode())
+        \\while True:
+        \\    pass
+    ;
+    const L: warm.Limits = .{ .wall_ms = 2000 };
+    var r = try pool.run(t.allocator, "c1", w.path, .python, forged, L);
+    defer r.deinit(t.allocator);
+    try t.expect(has(r.stdout, "before"));
+    try t.expect(r.ms < 4000); // returned on the forged marker, inside its wall
+    const spawns0 = pool.stats().spawns;
+    std.Io.sleep(t.io, .fromMilliseconds(1300), .awake) catch {};
+    var n = try pool.run(t.allocator, "c1", w.path, .python, "print('clean')", .{ .wall_ms = 8000 });
+    defer n.deinit(t.allocator);
+    try t.expectEqual(@as(i32, 0), n.exit_code);
+    try t.expectEqualStrings("clean\n", n.stdout);
+    try t.expect(pool.stats().spawns > spawns0);
+}
+
+test "warm review: idle CPU baseline does not renew on every use (C2)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    var r = try pool.run(t.allocator, "c1", w.path, .python, "import threading; threading.Thread(target=lambda: [0 for _ in iter(int, 1)], daemon=True).start(); print('started')", .{});
+    defer r.deinit(t.allocator);
+    try t.expectEqualStrings("started\n", r.stdout);
+    const spawns0 = pool.stats().spawns;
+    // each probe burns ~0.6s of idle CPU; two probes renew the baseline twice,
+    // so a shell that re-baselines every use never crosses 1s in one gap
+    for (0..3) |_| {
+        std.Io.sleep(t.io, .fromMilliseconds(600), .awake) catch {};
+        var n = try pool.run(t.allocator, "c1", w.path, .python, "print('probe')", .{});
+        defer n.deinit(t.allocator);
+        try t.expectEqualStrings("probe\n", n.stdout);
+    }
+    try t.expect(pool.stats().spawns > spawns0);
+}
+
+test "warm review: ttl reap spares busy spare under lock (C5)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    pool.prepare("c1", w.path, .{});
+    for (0..600) |_| {
+        if (pool.stats().live == 1 and pool.stats().spare) break;
+        std.Io.sleep(t.io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try t.expect(pool.stats().spare);
+    // mark the spare busy behind the lock, then reap far past idle
+    pool.mutex.lockUncancelable(t.io);
+    pool.spare.?.busy = true;
+    pool.mutex.unlock(t.io);
+    pool.reapIdleAt(warm.idle_ms * 1000);
+    try t.expect(pool.stats().spare);
+}
+
+test "warm review: many forked leftovers do not survive (C2)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    // 120 sleepers (under the per-shell procs/scope caps of 64/128 tasks:
+    // 63 background `sleep` + the subshells still overflow the old 256 B
+    // children read ~35 pids, and pids here are 6-7 digits so a 4 KiB
+    // cgroup.procs read is within a factor of two of truncation)
+    const L: warm.Limits = .{ .procs = 200, .scope_tasks = 256 };
+    var r = try pool.run(t.allocator, "c1", w.path, .bash, "for i in $(seq 1 80); do sleep 30 & done; echo spawned; jobs -p | wc -l", L);
+    defer r.deinit(t.allocator);
+    try t.expect(has(r.stdout, "spawned"));
+    // give the kills a moment, then a marker file proves none survived to write later
+    std.Io.sleep(t.io, .fromMilliseconds(300), .awake) catch {};
+    var n = try pool.run(t.allocator, "c1", w.path, .bash, "echo next; jobs -p | wc -l", .{});
+    defer n.deinit(t.allocator);
+    try t.expectEqualStrings("next\n0\n", n.stdout);
+}
+
+test "warm review: quota delete at soft fs limit 0 (C4)" {
+    var w: Ws = undefined;
+    try w.init();
+    defer w.tmp.cleanup();
+    var pool = warm.Pool.init(t.allocator, t.io);
+    defer pool.deinit();
+    const L: warm.Limits = .{ .quota_bytes = 8 << 20 };
+    var r1 = try pool.run(t.allocator, "c1", w.path, .bash, "head -c 8388608 /dev/zero > big; echo wrote", L);
+    defer r1.deinit(t.allocator);
+    try t.expect(r1.quota_full);
+    var r2 = try pool.run(t.allocator, "c1", w.path, .bash, "rm -f big; echo freed", L);
+    defer r2.deinit(t.allocator);
+    try t.expectEqualStrings("freed\n", r2.stdout);
+    // bash soft limit is 0 now; a write must be refused cleanly, not kill rm next
+    var r3 = try pool.run(t.allocator, "c1", w.path, .bash, "echo hi > b; echo rc=$?; rm -f b; echo again", L);
+    defer r3.deinit(t.allocator);
+    try t.expect(has(r3.stdout, "again\n"));
+}
+
 test "warm: python cannot read the end marker (audit #3)" {
     var w: Ws = undefined;
     try w.init();

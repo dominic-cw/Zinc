@@ -71,7 +71,7 @@ test "a round's rows route the same batched or a row a launch" {
         defer dev.deinit();
         if (dev.xc) |x| x.deinit();
         dev.xc = (try xcache.XCache.init(gpa, gpu, L, c.num_experts, c.hidden_size, c.moe_inter, 0, k, .{})).?;
-        for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?);
+        for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?, .experts);
         var st = try model_zig.State.init(gpa, m);
         defer st.deinit();
         st.gpu = gpu;
@@ -117,7 +117,7 @@ fn check(m: *model_zig.Model, name: []const u8) !void {
         if (dev.xc) |x| x.deinit();
         dev.xc = null;
         if (pass > 0) dev.xc = (try xcache.XCache.init(gpa, gpu, L, c.num_experts, c.hidden_size, c.moe_inter, if (pass == 3) 2 * L * sb else 0, c.top_k, .{})).?;
-        if (pass == 1 or pass == 2) for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?);
+        if (pass == 1 or pass == 2) for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?, .experts);
         devstep.cpu_route = pass == 2;
         for (0..2) |k| {
             var st = try model_zig.State.init(gpa, m);

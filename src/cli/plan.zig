@@ -1,6 +1,7 @@
 //! The startup plan (placement.zig's rules over this model and machine) and `zn plan`, which
 //! prints it for the real model's sizes without loading anything.
 const std = @import("std");
+const libc = @import("../sys/pc.zig").c;
 const engine = @import("../engine/model.zig");
 const attn_dev = @import("../engine/attn_dev.zig");
 const xcache = @import("../engine/xcache.zig");
@@ -9,6 +10,7 @@ const load = @import("load.zig");
 const placement = engine.placement;
 const prec = engine.gpu_prec;
 const os = @import("../sys/os.zig");
+const vram_knobs = @import("vram_knobs.zig");
 
 /// The model's sizes as the allocators count them.
 pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
@@ -23,10 +25,12 @@ pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
         .trunk = .{ int8, tier(z, prec.roomy_exact, prec.default_fine), tier(z, "all", "") },
         .mirror_tok = if (m.ok()) n_attn * m.tokBytes() else 0,
         .mirror_tok_i8 = if (m.ok() and c.head_dim % @import("../kv/int8kv.zig").blk == 0) n_attn * (2 * m.nkv * @import("../kv/int8kv.zig").rowBytes(m.hd) + 4 * m.D / m.gsz) else 0,
+        .mirror_tok_nv4 = if (m.ok() and c.head_dim % @import("../kv/nvfp4.zig").blk == 0) n_attn * (2 * m.nkv * @import("../kv/nvfp4.zig").rowBytes(m.hd) + 4 * m.D / m.gsz) else 0,
         .mirror_align = 8 * m.gsz,
         .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size + draftRows(c),
         .mtp_tok = m.tokBytes(),
         .mtp_tok_i8 = if (c.head_dim % @import("../kv/int8kv.zig").blk == 0) 2 * m.nkv * @import("../kv/int8kv.zig").rowBytes(m.hd) + 4 * m.D / m.gsz else 0,
+        .mtp_tok_nv4 = if (c.head_dim % @import("../kv/nvfp4.zig").blk == 0) 2 * m.nkv * @import("../kv/nvfp4.zig").rowBytes(m.hd) + 4 * m.D / m.gsz else 0,
         // only bitplane experts can be cached or resident
         .slot = if (model.layers.len > 0 and model.layers[0].moe.bp != null) xcache.XCache.slotBytesBits(c.hidden_size, c.moe_inter, @import("../engine/bpx.zig").widest(model)) else 0,
         .layers = model.layers.len,
@@ -70,8 +74,7 @@ pub fn startup(model: *const engine.Model, free_vram: ?u64, out: *std.Io.Writer)
         const lk = std.c.getenv("ZINC_LONG_KEYS");
         attn_dev.long_on = lk != null and !std.mem.eql(u8, std.mem.span(lk.?), "0");
         attn_dev.long_keys = @intCast(placement.keysGrant(sizesOf(model, placement.experts_file), p.ctx));
-        // FP8 index keys by default on Vulkan (decode's indexer scan; ZINC_IDX_FP8=0: f32)
-        attn_dev.idx_fp8 = @import("../gpu/hal.zig").vulkan();
+        if (@import("../gpu/hal.zig").vulkan()) attn_dev.idx_fp8 = true;
         @import("../engine/pf_attn.zig").PfAttn.gather_vram = if (p.gather_bytes > 0) p.gather_bytes else null;
     }
     try placement.format(p, out);
@@ -147,9 +150,11 @@ fn nonZero(x: u64) ?u64 {
     return if (x == 0) null else x;
 }
 
-/// `zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]`
+/// `zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB]`
+/// The last two as serve takes them (flag, ZINC_*, config.json: vram_knobs.zig).
 pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var w: placement.Want = .{ .sessions = 3 };
+    var knobs: vram_knobs.Knobs = .{};
     var vram: ?u64 = null;
     var ram: ?u64 = null;
     var gpu = true;
@@ -173,29 +178,40 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
         i += 1;
         const v = args[i];
         if (std.mem.eql(u8, a, "--kv")) {
-            w.kv = if (std.mem.eql(u8, v, "int8")) .int8 else if (std.mem.eql(u8, v, "nvfp4")) .nvfp4 else if (std.mem.eql(u8, v, "bf16")) .bf16 else return usage(out);
-        } else if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return usage(out) else if (std.mem.eql(u8, a, "--ctx")) {
-            w.ctx = std.fmt.parseInt(usize, v, 10) catch return usage(out);
+            w.kv = if (std.mem.eql(u8, v, "int8")) .int8 else if (std.mem.eql(u8, v, "nvfp4")) .nvfp4 else if (std.mem.eql(u8, v, "bf16")) .bf16 else return badFlag(out, a);
+        } else if (std.mem.eql(u8, a, "--vram-free")) vram = placement.parseSize(v) orelse return badFlag(out, a) else if (std.mem.eql(u8, a, "--ram-free")) ram = placement.parseSize(v) orelse return badFlag(out, a) else if (std.mem.eql(u8, a, "--ple")) w.ple = placement.parseSize(v) orelse return badFlag(out, a) else if (std.mem.eql(u8, a, "--ctx")) {
+            w.ctx = std.fmt.parseInt(usize, v, 10) catch return badFlag(out, a);
             ctx_set = true;
-        } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return badFlag(out, a) else return badFlag(out, a);
+        } else if (std.mem.eql(u8, a, "--sessions")) w.sessions = std.fmt.parseInt(usize, v, 10) catch return badFlag(out, a) else if (std.mem.eql(u8, a, "--vram-keep")) {
+            knobs.keep = vram_knobs.parse(v) orelse return usage(out);
+        } else if (std.mem.eql(u8, a, "--expert-cache-max")) knobs.cache_max = vram_knobs.parse(v) orelse return usage(out) else return badFlag(out, a);
     }
+    const home = if (libc.getenv("HOME")) |h| std.mem.span(h) else "/tmp";
+    const k = vram_knobs.resolve(knobs, @import("wizard.zig").loadDeviceConfig(io, home));
+    w.keep = k.keep;
+    w.xcache_max = k.cache_max;
     if (os.darwin and !ctx_set) w.ctx = 8192; // 1M tokens of KV do not fit beside the model in 16-24 GB
     if (try dryPlan(io, gpa, w, vram, ram, gpu, out)) |p| try ledger(p, out);
     return 0;
 }
 
 fn usage(out: *std.Io.Writer) !u8 {
-    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]\n");
+    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB] [--ram N | --lite]\n");
     try out.flush();
-    return 2;
+    return @backingInt(@import("../config.zig").ExitCode.usage);
 }
 
 fn badFlag(out: *std.Io.Writer, flag: []const u8) !u8 {
+    if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) {
+        try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--ram N | --lite]\n");
+        try out.flush();
+        return @backingInt(@import("../config.zig").ExitCode.ok);
+    }
     // the flag name is user text: never let it into a telemetry ring
     try @import("telemetry.zig").unmirroredPrint(out, "zn plan: unknown flag '{s}'\n", .{flag});
-    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow]\n");
+    try out.writeAll("usage: zn plan [--vram-free 12G] [--ram-free 50G] [--ctx N] [--sessions N] [--mtp] [--ple 19G] [--cpu] [--kv bf16|int8|nvfp4] [--borrow] [--vram-keep MIB] [--expert-cache-max MIB] [--ram N | --lite]\n");
     try out.flush();
-    return 2;
+    return @backingInt(@import("../config.zig").ExitCode.usage);
 }
 
 test "the tiny model's sizes follow the allocators" {
@@ -215,18 +231,29 @@ test "the tiny model's sizes follow the allocators" {
     try std.testing.expectEqual(@as(usize, c.num_experts), z.experts);
 }
 
+test "plan: --help returns 0 and a bad --kv names the flag" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.io, std.testing.allocator, &.{"--help"}, &out.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn plan ") != null);
+    var out2: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out2.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, &.{ "--kv", "x" }, &out2.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "zn plan: unknown flag '--kv'") != null);
+}
+
 test "plan arguments" {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{"--vram-free"}, &w));
-    try std.testing.expectEqual(@as(u8, 2), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "x" }, &w));
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, &.{"--vram-free"}, &w));
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.io, std.testing.allocator, &.{ "--vram-free", "x" }, &w));
 }
 
 test "plan: an unknown flag names the flag, shows usage, exits nonzero" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     const code = try run(std.testing.io, std.testing.allocator, &.{"--bogus"}, &out.writer);
-    try std.testing.expectEqual(@as(u8, 2), code);
+    try std.testing.expectEqual(@as(u8, 1), code);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "zn plan: unknown flag '--bogus'\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "usage: zn plan ") != null);
 }
@@ -256,12 +283,13 @@ test "startup with no GPU sets no mirror globals" {
     defer model.deinit();
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    const before = .{ attn_dev.max_cap, attn_dev.plan_grant, attn_dev.long_keys, attn_dev.long_on };
+    const before = .{ attn_dev.max_cap, attn_dev.plan_grant, attn_dev.long_keys, attn_dev.long_on, attn_dev.idx_fp8 };
     defer {
         attn_dev.max_cap = before[0];
         attn_dev.plan_grant = before[1];
         attn_dev.long_keys = before[2];
         attn_dev.long_on = before[3];
+        attn_dev.idx_fp8 = before[4];
     }
     const before_g = @import("../engine/pf_attn.zig").PfAttn.gather_vram;
     defer @import("../engine/pf_attn.zig").PfAttn.gather_vram = before_g;

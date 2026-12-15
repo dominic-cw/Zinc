@@ -19,6 +19,8 @@ pub const Facts = struct {
     sessions: usize = 0,
     mtp: bool = false,
     batched: bool = false,
+    keep: ?u64 = null, // VRAM kept free for other programs, when set (vram_knobs)
+    cache_max: ?u64 = null, // the experts' VRAM cap, when set
 };
 
 pub const Filter = struct {
@@ -118,6 +120,7 @@ pub const Filter = struct {
         if (std.mem.startsWith(u8, line, serve)) return f.serveLine(line[serve.len..]);
         const body = line[loader.len..];
         const gpu_line = std.mem.indexOf(u8, body, " matrices, ") != null and std.mem.indexOf(u8, body, " in VRAM") != null;
+        if (std.mem.startsWith(u8, body, "RSS vs plan")) return f.put("{s}\n", .{line}); // planned vs measured, always shown
         if (isWarning(body) and !gpu_line) return f.warn(body);
         f.stage(body);
     }
@@ -285,6 +288,10 @@ pub const Filter = struct {
         var cb: [16]u8 = undefined;
         f.style.on(w, ui.dim) catch {};
         w.print("\n{s: >16}context {s}, {d} session{s}, MTP {s}{s}; OpenAI and Anthropic APIs", .{ "", ui.count(&cb, fx.ctx), fx.sessions, if (fx.sessions == 1) "" else "s", if (fx.mtp) "on" else "off", if (fx.batched) ", batched" else "" }) catch {};
+        if (fx.keep != null or fx.cache_max != null) {
+            w.print("\n{s: >16}", .{""}) catch {};
+            @import("vram_knobs.zig").describe(.{ .keep = fx.keep, .cache_max = fx.cache_max }, w) catch {};
+        }
         f.style.off(w) catch {};
         w.writeAll("\n") catch {};
     }
@@ -343,6 +350,26 @@ test "quiet startup: header, rows, warning, ready; plain ASCII on a pipe" {
     try std.testing.expect(std.mem.indexOf(u8, s, "web UI") == null);
     try std.testing.expect(std.mem.indexOf(u8, s, "\x1b") == null);
     try std.testing.expect(std.mem.indexOf(u8, s, "matrices") == null);
+}
+
+test "the ready line names a shared card's VRAM knobs when they are set, and only then" {
+    for ([_]bool{ false, true }) |set| {
+        var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer aw.deinit();
+        var f: Filter = undefined;
+        var buf: [256]u8 = undefined;
+        f.init(&aw.writer, -1, &buf);
+        f.verbose = false;
+        f.style = .{};
+        f.facts = .{ .model = "qwen4", .ctx = 32768, .sessions = 3 };
+        if (set) f.facts.keep = 3072 << 20;
+        if (set) f.facts.cache_max = 0;
+        f.w.writeAll("zn serve: listening on http://127.0.0.1:8080 (x)\n") catch {};
+        f.w.flush() catch {};
+        const line = std.mem.indexOf(u8, aw.written(), "experts at most 0 MiB of VRAM, 3072 MiB of VRAM kept free for other programs") != null;
+        try std.testing.expectEqual(set, line);
+        try std.testing.expectEqual(set, std.mem.indexOf(u8, aw.written(), "VRAM") != null);
+    }
 }
 
 test "verbose passes every line through unchanged" {

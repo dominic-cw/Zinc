@@ -35,8 +35,8 @@
 
 // one tile's step pair at src: low nibbles (w) into e, high (h) into o
 .macro T1 src, w, h, e, o
-    vpandd          \src, %zmm26, \w
     vmovdqu64       \src, \h
+    vpandd          %zmm26, \h, \w
     vpsrlw          $4, \h, \h        // not gf2p8affine: that shares dpbusd's pipes
     vpandd          %zmm26, \h, \h
     vpdpbusd        %zmm24, \w, \e

@@ -71,7 +71,14 @@ fn nextIdx(io: std.Io, dir: []const u8) u64 {
     // The map outlives every caller: it allocates from the process allocator,
     // never a per-request arena (whose backing would dangle under later keys).
     const gop = counters.getOrPut(std.heap.c_allocator, dir) catch return 0;
-    if (!gop.found_existing) gop.value_ptr.* = 0;
+    if (!gop.found_existing) {
+        // the key too: `dir` is often a request arena's bytes, freed after the call
+        gop.key_ptr.* = std.heap.c_allocator.dupe(u8, dir) catch {
+            counters.removeByPtr(gop.key_ptr);
+            return 0;
+        };
+        gop.value_ptr.* = 0;
+    }
     const cur = gop.value_ptr.*;
     gop.value_ptr.* = cur + 1;
     return cur;

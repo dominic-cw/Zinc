@@ -57,9 +57,12 @@ pub fn conversation(a: std.mem.Allocator, s: *engine.Session, tok: *const bpe.To
         if (ids.items.len + lim.turn_tokens > lim.context) break;
         // as chat.encode opens the reply
         if (k > 0) try scaffold(a, tok, if (p.effort == .off) "<|im_start|>assistant\n<think></think>" else "<|im_start|>assistant\n<think>", &ids, &text);
-        const reply = try turn(a, s, tok, params, lim.turn_tokens, &ids, &text);
+        const at = ids.items.len;
+        _ = try turn(a, s, tok, params, lim.turn_tokens, &ids, &text);
+        // a call ends at its control </tool_call>; the same text as ordinary tokens is not one
+        const called = if (tok.special_to_id.get("</tool_call>")) |c| std.mem.indexOfScalar(u32, ids.items[at..], c) != null else false;
         try scaffold(a, tok, "<|im_end|>\n", &ids, &text);
-        if (std.mem.indexOf(u8, reply, "</tool_call>") == null or k + 1 == lim.turns) break;
+        if (!called or k + 1 == lim.turns) break;
         if (ids.items.len + lim.tool_tokens + lim.turn_tokens > lim.context) break;
         try scaffold(a, tok, "<|im_start|>tool\n", &ids, &text);
         const r = try turn(a, s, tok, params, lim.tool_tokens, &ids, &text);

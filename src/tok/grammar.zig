@@ -199,6 +199,9 @@ fn isDigit(b: u8) bool {
     return b >= '0' and b <= '9';
 }
 
+/// A call's first byte: its control token's mark (grammar_schema.fixed).
+const call_start = schema.fixed[L.call_open][0];
+
 fn feed(g: *const Grammar, s: *State, b: u8) Res {
     const f = s.top();
     switch (f.kind) {
@@ -207,7 +210,7 @@ fn feed(g: *const Grammar, s: *State, b: u8) Res {
                 f.n += 1;
                 return .consumed;
             }
-            if (b == '<' and g.tools.items.len > 0) {
+            if (b == call_start and g.tools.items.len > 0) {
                 f.* = .{ .kind = .calls, .n = f.n }; // tool calls instead of the value
                 return .refeed;
             }
@@ -220,7 +223,7 @@ fn feed(g: *const Grammar, s: *State, b: u8) Res {
                 f.n += 1;
                 return .consumed;
             }
-            if (b != '<') return .reject;
+            if (b != call_start) return .reject;
             f.phase = 1;
             return if (s.push(one(L.call_open))) .refeed else .reject;
         },

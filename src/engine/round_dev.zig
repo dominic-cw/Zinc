@@ -6,7 +6,6 @@ const std = @import("std");
 const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
-const xcache = @import("xcache.zig");
 const devstep = @import("devstep.zig");
 const Dev = devstep.Dev;
 const prefill = @import("prefill.zig");
@@ -25,7 +24,7 @@ const grid = Dev.grid;
 pub const head_bank = 2;
 pub const graph_len = 14;
 pub const max_branch = 9;
-const chain_bank = head_bank + 2;
+const chain_bank = head_bank + 3;
 const cut_bank = chain_bank + graph_len;
 const tree_bank = cut_bank + 2 * graph_len;
 
@@ -54,7 +53,7 @@ test "graph banks never collide" {
             try s.put(k, {});
         }
     }.f;
-    for ([_]usize{ 0, 1, head_bank, head_bank + 1 }) |b| try put(&seen, b);
+    for ([_]usize{ 0, 1, head_bank, head_bank + 1, head_bank + 2 }) |b| try put(&seen, b);
     for (0..64) |n| try put(&seen, chainBank(n));
     for (0..2) |si| for (0..64) |n| try put(&seen, cutBank(si, n));
     for (0..max_branch + 1) |a| for (0..max_branch + 1) |b| try put(&seen, treeBank(a, b));
@@ -149,16 +148,19 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     const kv_dim = c.num_kv_heads * c.head_dim;
     const idn = (c.idx_heads + 1) * c.idx_head_dim;
     const pw = 2 * q_dim + 2 * kv_dim + idn;
+    var pending: ?prefill_dev.PendingInj = null;
     for (m.layers, st.layers, 0..) |*layer, *ls, li| {
         if (layer.ple) |*p| {
-            // one path: the n-gram rows, projections and core on the device (ZINC_PLE_ROUND_GPU=0: host)
-            if (segs.len == 1 and pleRoundGpu() and st.trace == null) try v.plePathDev(c, st, d, b, p, li, tokens) else {
-                try gpu.get(ch.streams[0 .. n * H4], b.streams);
-                for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
-                try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+            if (pending) |pj| {
+                try prefill_dev.finishPending(d, b, c, n, pj);
+                pending = null;
             }
+            try gpu.get(ch.streams[0 .. n * H4], b.streams);
+            for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
+            try gpu.put(b.streams, ch.streams[0 .. n * H4]);
         }
-        try prefill_dev.pre(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true);
+        try prefill_dev.preAdd(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true, pending);
+        pending = null;
         if (st.taps) |tp| try tp.capture(gpu, d.k.mix, li, n, c.hc_count, b.normed, b.gate, b.streams);
         switch (layer.kind) {
             .linear_attention => {
@@ -180,53 +182,36 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
                 if (ga) |g| {
                     for (0..segs.len) |si| {
                         if (si > 0) try g.restartTail(li);
-                        for (v.seg_off[si]..v.seg_off[si] + v.seg_len[si]) |t| try g.layerAt(li, t, v.proj + t * pw * 4, b.o + t * q_dim * 4);
+                        const t0 = v.seg_off[si];
+                        try g.layerRange(li, t0, v.seg_len[si], v.proj + t0 * pw * 4, b.o + t0 * q_dim * 4);
                     }
                 } else try cpuAttn(gpu, c, st, a, &ls.attn.?, li, v, p0, n, pw, b.o);
                 try gpu.mmDev(a.o, n, b.o, b.y);
             },
         }
-        try prefill_dev.inject(d, b, c, n);
-        try prefill_dev.pre(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true);
+        try prefill_dev.preAdd(d, b, c, &layer.mlp_hc, d.mlp_norm[li], n, true, .{ .y = b.y });
         const mo = &layer.moe;
         try gpu.mmDevEach(&.{ mo.router, mo.sh_scale }, n, b.x, &.{ b.logits, b.scale }); // (uploaded together)
         if (devstep.serial_shared) try batch_round.shared(d, b, c, mo, n, false);
-        // GPU-routed rows: the shared expert beside the routed experts' launches (overlap)
-        const lap = !devstep.serial_shared and round_x.rowsAtOnce(d, c, st, mo, li, n);
-        const SS = batch_round.SharedSide(@TypeOf(c), @TypeOf(mo));
-        var ss: SS = .{ .d = d, .bf = b, .c = c, .mo = mo, .n = n, .scale = false };
-        var side: xcache.Side = .{ .ctx = &ss, .f = SS.step, .n = 3 };
-        if (lap) xcache.side = &side else {
-            try round_x.begin(d, c, st, mo, li, n, ch); // the wait, then x (idle stream)
-            try batch_round.sharedBeside(d, b, c, mo, n, false); // runs while the CPU runs the routed ones
-        }
+        try round_x.begin(d, c, st, mo, li, n, ch); // the wait, then x (idle stream)
+        try batch_round.sharedBeside(d, b, c, mo, n, false); // runs while the CPU runs the routed ones
         const t0 = now();
-        const xn = round_x.end(d, m, st, li, n, ch, &v.rx) catch |e| {
-            xcache.side = null;
-            return e;
-        };
-        if (lap) {
-            xcache.side = null;
-            try side.finish(); // (whatever ran no launch beside)
-        }
+        const xn = try round_x.end(d, m, st, li, n, ch, &v.rx);
         st.step_prof.moe += now() - t0;
         v.prof.expert_ns += now() - t0;
         v.prof.slots += xn.slots;
         v.prof.distinct += xn.distinct;
         v.prof.gpu_uses += xn.gpu;
-        if (d.dfr) |f| try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], b.inj, n);
-        var y = b.y;
-        var shy = b.shy;
-        var sc = b.scale;
-        var Hu: u32 = @intCast(H);
-        var nn: u32 = @intCast(n);
-        var pa = [_]?*anyopaque{ &y, &shy, &sc, &Hu, &nn };
-        try gpu.launch(d.k.add_sig, grid(H * n), .{ 256, 1, 1 }, 0, &pa);
-        if (d.dfr) |f| try defer_rows.inject(f, d, c, li, b.streams, n);
-        try prefill_dev.inject(d, b, c, n);
+        if (d.dfr) |f| {
+            try defer_rows.land(f, d, li, mo.bp, ch.xs[0 .. n * H], b.inj, n);
+            try defer_rows.inject(f, d, c, li, b.streams, n);
+            try prefill_dev.finishPending(d, b, c, n, .{ .y = b.y, .shy = b.shy, .scale = b.scale });
+        } else {
+            pending = .{ .y = b.y, .shy = b.shy, .scale = b.scale };
+        }
     }
     // every position's logits, the new KV rows and the streams: one wait
-    try prefill_dev.pre(d, b, c, &m.mixer, d.mixer_norm, n, false);
+    try prefill_dev.preAdd(d, b, c, &m.mixer, d.mixer_norm, n, false, pending);
     if (d.qd) |q| try q.apply(gpu, b.x, n);
     try gpu.mmDev(m.lm_head, n, b.x, v.logits);
     if (d.greedy_rounds) try argmax(d, v.logits, V, n, v.am_part, v.ids); // the rows stay (verify_dev.rowTo)
@@ -275,12 +260,4 @@ fn cpuAttn(gpu: *@import("gpu.zig").Gpu, c: anytype, st: *State, a: *const attn.
     }
     st.pos = p0;
     try gpu.put(out, ch.o[0 .. n * q_dim]);
-}
-
-fn pleRoundGpu() bool {
-    const S = struct {
-        var v: ?bool = null;
-    };
-    if (S.v == null) S.v = if (std.c.getenv("ZINC_PLE_ROUND_GPU")) |e| !std.mem.eql(u8, std.mem.span(e), "0") else true;
-    return S.v.?;
 }

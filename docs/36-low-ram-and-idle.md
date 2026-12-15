@@ -128,7 +128,11 @@ copied as usual. `bench model` accepts a tiered run without `--force`.
 
 Not enforced: the fixed share; "KV before eviction" is the conversation budget (past it
 serve evicts conversations, it does not spill: the spill store is still not wired to
-`kv/pages.zig`, so the 1M context is reachable but its KV is in RAM); tiers are capped by
+`kv/pages.zig`, so the 1M context is reachable but its KV is in RAM; since issue #73 a reply
+that grows evicts the idle conversations as it goes, and with a budget the replies running
+at once share its KV share, counted as admission counts it: they are cut, finish length,
+where it is full; the prefix cache has its own budget; serial serving, ZINC_SERIAL=1, has
+no such check mid-reply); tiers are capped by
 `vm.max_map_count` (above); `--ram` plans RAM only, VRAM is planned as before.
 
 Plan at 8, 12 and 16 GB on the real model's sizes (12.97 GiB of experts; computed, modelled;

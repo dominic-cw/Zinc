@@ -749,6 +749,9 @@ const DevSide = struct {
         d.host_out = &.{};
         d.host_emb = &.{};
         errdefer d.deinit(df);
+        const was = gpu.weights;
+        gpu.weights = .mtp; // the ledger's account for drafters (mem.zig), as the plan counts it
+        defer gpu.weights = was;
         inline for (.{ .{ "rms", "k_group_rms" }, .{ "silu", "k_silu_mul" }, .{ "conv", "k_df_conv" }, .{ "rope", "k_df_rope" }, .{ "ring", "k_df_ring" }, .{ "attn", "k_df_attn" }, .{ "topk", "k_df_topk" } }) |e|
             @field(d.k, e[0]) = try gpu.func(e[1]);
         const bf16 = df.bf16;
@@ -799,7 +802,7 @@ const DevSide = struct {
 
     fn alloc(d: *DevSide, n: usize) !Ptr {
         try d.owned.ensureUnusedCapacity(std.heap.page_allocator, 1);
-        const p = try d.gpu.allocF32(n);
+        const p = try d.gpu.allocFor(.mtp, n);
         d.owned.appendAssumeCapacity(p);
         return p;
     }

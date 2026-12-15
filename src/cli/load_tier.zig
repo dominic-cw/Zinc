@@ -25,7 +25,11 @@ pub fn setup(io: std.Io, m: *const engine.Model, bytes: []const u8, out: *std.Io
         if (budget == 0) return;
     }
     const t = try xtier.Tiers.create(std.heap.page_allocator, layers, bytes, budget, copied);
-    t.willneed = willneedOn(bytes);
+    t.willneed = willneedOn();
+    // per-expert verdicts: probed lazily on an expert's first route (xtier.wnAllowed,
+    // cached), not derived here: probing every piece cost ~1.5 s at a cold load
+    // (review-b18) and ran even with WILLNEED off. One compressed shard still
+    // mutes only its own experts.
     t.hyst = if (std.c.getenv("ZINC_XTIER_HYST")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch 0 else xtier.hyst_default;
     xtier.current = t;
     if (mapped) {
@@ -34,11 +38,11 @@ pub fn setup(io: std.Io, m: *const engine.Model, bytes: []const u8, out: *std.Io
     }
 }
 
-/// Route-time WILLNEED: where the file has no compressed extent (engine/willneed.zig).
-/// ZINC_XTIER_WILLNEED=0 turns it off, any other value on.
-fn willneedOn(bytes: []const u8) bool {
+/// Route-time WILLNEED's master switch: ZINC_XTIER_WILLNEED=0 turns it off, any other
+/// value on; unset, on (the per-expert verdicts in deriveWillneed gate each piece).
+fn willneedOn() bool {
     if (std.c.getenv("ZINC_XTIER_WILLNEED")) |v| return !std.mem.eql(u8, std.mem.span(v), "0");
-    return engine.willneed.spanOk(bytes);
+    return true;
 }
 
 fn gib(b: u64) f64 {

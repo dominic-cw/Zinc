@@ -1,10 +1,10 @@
 # 04 — Quality pipeline
 
-**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, opt-in NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan. Calibration volume (128K-token balanced mix) is measured in the section below; the estimates for S2/S3 remain unbuilt.
+**Status 2026-12-07:** none of S0–S3 is built. What exists: `zn calib` (input importance), `zn quant` (fitted, importance-weighted scales), `zn kld` (KL, top-1 and perplexity against saved BF16 logits) and the fast gate, `zn gate` (below). Measured on this doc (511 positions, experts only quantized): bitplane BP3/Q4 **KL 0.108**, top-1 86.5%, ppl 6.357 vs 6.340. **The current experts fail the original gate:** KL 0.108 is over twice the 0.050 hard fail, and top-1 is under 92%. The gate reports that failure as it is, with exit code 3 (gate_failed); the thresholds were not loosened to let them pass. The only end-to-end check is still a Codex session that fixed a planted bug. The per-set figures wait for a run on the real model. Also waiting for the gate on the real model: the int8 activations of the tiled prefill GEMM, NVFP4 KV (tiny model: mean KL ~1e-3 vs BF16; not opt-in at runtime — `kv_room.zig` keeps BF16 while it fits, uses NVFP4 from the first token past `--kv-nvfp4-after` (131072) only when BF16 would not fit, and otherwise refuses the request; docs/22; its real-model KL is unmeasured, decision D6) and the q8g128 / q4g32 PLE row codecs of ZIR packages (docs/23). The estimates below are the plan. Calibration volume (128K-token balanced mix) is measured in the section below; the estimates for S2/S3 remain unbuilt.
 
 ### Running the gate
 
-`zn gate --model DIR [--experts FILE|none] --refs DIR [--json OUT] [--thresholds FILE]` compares the model with every `DIR/<set>.logits` reference that `zn kld --save` wrote from the BF16 model. For each set and for all positions pooled it reports KL mean, median, p99 and max, top-1, top-5 (the reference's top token in our top 5), top-5 overlap and perplexity before and after. It judges mean KL (the code bound for `code*` sets), p99 KL, top-1, top-5 and non-finite logits against the ship gates below. Defaults are built in; `tools/gate/thresholds.json` holds the same values. A value between target and hard fail is a MISS. A hard fail, a missing set (prose, code, tools, math) or a NaN logit gives exit 3 (`gate_failed` in src/config.zig); a pass gives exit 0. The text report and the `--json` file record the commit, the model and experts fingerprints, the KV codec (`ZINC_KV`), the PLE codec, int8 activations, the GPU trunk weight format (bf16 or int8, picked by free VRAM) and the thresholds used.
+`zn gate --model DIR [--experts FILE|none] --refs DIR [--json OUT] [--thresholds FILE]` compares the model with every `DIR/<set>.logits` reference that `zn kld --save` wrote from the BF16 model. For each set and for all positions pooled it reports KL mean, median, p99 and max, top-1, top-5 (the reference's top token in our top 5), top-5 overlap and perplexity before and after. It judges mean KL (the code bound for `code*` sets), p99 KL, top-1, top-5 and non-finite logits against the ship gates below. Defaults are built in; `tools/gate/thresholds.json` holds the same values. A value between target and hard fail is a MISS. A hard fail, a missing set (prose, code, tools, math) or a NaN logit gives exit 3 (`gate_failed` in src/config.zig); a pass gives exit 0. The text report and the `--json` file record the commit, the model and experts fingerprints, the KV codec (`ZINC_KV`), the PLE codec, int8 activations, the GPU trunk weight format (bf16, int8 or tiered — hyper and GDN bf16 beside int8 elsewhere; picked by free VRAM) and the thresholds used. With `--prefill N` the first `N` tokens of each set go in as a prompt through the GPU-resident prefill (`st.trunk`, as serving runs it) and only the rest is scored, from position `N-1`; without it, decode is scored from token 0 and the GPU prefill path is never measured. When the trunk upload left matrices on the CPU, the report also records those bytes and says so on the codecs line: part of the trunk was exact BF16 on the CPU, which is not what serve runs after its retry.
 
 ```
 just gate-refs   # real model, BF16: tools/gate/*.txt -> ~/.zinc/gate/*.logits (~1 MB a token)
@@ -51,6 +51,27 @@ zn eval --dry --local M --only tasks      # tiny model plumbing check (3 items)
 ```
 
 The items are hand-written and few on purpose: they catch a pack that lost a capability outright, which KL averaged over positions can hide. They are not a benchmark score.
+
+### Paired decisions (`zn kld` paired mode)
+
+The quick gate above stays the default: 512 tokens a set, hard thresholds, fast enough for CI. It cannot resolve small differences, and its first real run was corrupted by a state bug (tools KL 1.10) that a mean alone could not call out. Decisions between two candidates use paired mode on the cached top-k references (docs/34):
+
+```
+zn kld --model RAW --refs-topk --experts-a old.q4zb --experts-b new.q4zb --ref-topk KLREF [--rows N] [--json OUT] --gpu off
+zn kld --model RAW --experts PKG --env-a ZINC_KV=bf16 --env-b ZINC_KV=nvfp4 --ref-topk KLREF --gpu off
+```
+
+Both candidates score the **same rows**; the report gives, per domain and pooled, each candidate's mean KL and the per-row delta B−A with a paired bootstrap 95% interval (rows resampled, fixed seed 42, 2,000 resamples by default), a window-block interval alongside it, and the top-1-agreement delta. An interval clear of zero is a decision; one covering zero is not, however the means look. `--rows N` caps the rows a domain (`0` = all); the reference logits are the cached `.topk` files, so reruns cost only the two candidate passes.
+
+**Sizing.** For a paired delta with per-row sd σ, the 95% interval half-width is ≈ 1.96σ/√n. Basalt's published paired intervals imply σ ≈ 0.25 (e.g. −0.0225 ± 0.0013 over ~2×10⁵ rows gives σ ≈ 0.0013·√200000/1.96 ≈ 0.30; their ±0.001-scale intervals at ~10⁵ rows give σ ≈ 0.16–0.30). Taking σ = 0.25, resolving a 0.005 delta (interval narrower than the delta, so the true value lands clear of zero) needs half-width ≤ 0.0025, i.e. n ≥ (1.96·0.25/0.0025)² = 38,416 rows. The default `--rows 65536` a domain gives half-width ≈ 0.0019 at that σ, with margin for σ up to ~0.33. The report also prints each run's own `required_rows` for a 0.005 delta at its measured σ, so an under-powered run says so. If your domains are smaller, `--rows 0` scores every cached row and the interval is what it is.
+
+Paired mode refuses the GPU (VRAM expert state would go stale when candidates swap; the candidates must also be alike in kind: two files, or one file under two env switches). Tonight's expert-file comparison, once both files exist and the top-k reference is dumped:
+
+```
+zn kld --model RAW --experts-a tonight-old.q4zb --experts-b tonight-new.q4zb --ref-topk ~/data/zinc-scratch/kl-ref --json paired.json --gpu off
+```
+
+needs the real-model check before any shipping decision (see the run report).
 
 The goal is not "a 3.55-bit model". The goal is **a model that behaves like 4.5-bit while weighing 16 GB**, and a number that proves it before it is allowed to run.
 

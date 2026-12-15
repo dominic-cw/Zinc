@@ -8,12 +8,14 @@ const linux = std.os.linux;
 const bpx = @import("bpx.zig");
 const prefetch = @import("prefetch.zig");
 const filemap = @import("filemap.zig");
+const wn_mod = @import("willneed.zig");
 const warm = @import("warm.zig");
 const os = @import("../sys/os.zig");
 
 pub const Tiers = struct {
     layers: []const bpx.Layer,
-    counts: []std.atomic.Value(u32), // [layer * experts + e], routed uses since the last round
+    counts: []std.atomic.Value(u32), // [layer * experts + e], decode uses since the last round
+    pfcounts: []std.atomic.Value(u32), // prefill uses since the last round (fold adds at most 1 each)
     score: []f32, // the uses before, decayed: round's order (written under mu only, so the
     // sort's keys hold still; sorting live counts crashed std.mem.sort, #70)
     hot: []bool, // resident (anonymous); written under mu, read unlocked: atomic bytes
@@ -31,8 +33,17 @@ pub const Tiers = struct {
     /// it has stopped a round (said once).
     map_max: usize = 0,
     map_capped: bool = false,
-    /// WILLNEED on route: only on an uncompressed file (compressed, it reads synchronously).
+    /// WILLNEED on route, per expert: only where every file piece the expert lives in
+    /// allows it (willneed.zig's probe per piece; compressed, it reads synchronously).
+    /// `willneed` is the master switch (ZINC_XTIER_WILLNEED=0, tests forcing it on);
+    /// `willneed_shards` holds the verdict per expert (null: probed lazily into
+    /// `wn_cache` on first route). Written before threads start, read unlocked after.
     willneed: bool = false,
+    willneed_shards: ?[]const bool = null,
+    wn_owned: bool = false,
+    wn_cache: []std.atomic.Value(u8) = &.{}, // per expert: 0 unknown, 1 allow, 2 deny
+    /// Tests: in place of filemap.advise (the ranges note() advises).
+    advise_hook: ?*const fn ([]const u8) void = null,
     /// A full tier swaps a resident expert out only for one it scores under this share of
     /// (hysteresis: a fluid conversation must not thrash the boundary; `beats`). 0: a lead
     /// of one use is enough. Set from ZINC_XTIER_HYST or by load_tier (docs/38).
@@ -45,8 +56,10 @@ pub const Tiers = struct {
         const ne = layers[0].gu.len;
         const n = layers.len * ne;
         const t = try gpa.create(Tiers);
-        t.* = .{ .layers = layers, .span = span, .max_hot = n, .counts = try gpa.alloc(std.atomic.Value(u32), n), .score = try gpa.alloc(f32, n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .budget = .init(budget), .half_uses = half_per_expert * @as(f64, @floatFromInt(n)) };
+        t.* = .{ .layers = layers, .span = span, .max_hot = n, .counts = try gpa.alloc(std.atomic.Value(u32), n), .pfcounts = try gpa.alloc(std.atomic.Value(u32), n), .score = try gpa.alloc(f32, n), .hot = try gpa.alloc(bool, n), .expert_bytes = try gpa.alloc(u64, n), .wn_cache = try gpa.alloc(std.atomic.Value(u8), n), .budget = .init(budget), .half_uses = half_per_expert * @as(f64, @floatFromInt(n)) };
         @memset(t.counts, .init(0));
+        @memset(t.pfcounts, .init(0));
+        @memset(t.wn_cache, .init(0));
         @memset(t.score, 0);
         @memset(t.hot, all_hot);
         var total: u64 = 0;
@@ -87,9 +100,12 @@ pub const Tiers = struct {
 
     pub fn destroy(t: *Tiers, gpa: std.mem.Allocator) void {
         gpa.free(t.counts);
+        gpa.free(t.pfcounts);
         gpa.free(t.score);
         gpa.free(t.hot);
         gpa.free(t.expert_bytes);
+        gpa.free(t.wn_cache);
+        if (t.wn_owned) if (t.willneed_shards) |s| std.heap.page_allocator.free(s);
         gpa.destroy(t);
     }
 
@@ -103,28 +119,108 @@ pub const Tiers = struct {
         return null;
     }
 
-    /// Experts `sel` of layer `l` were routed (the step thread; a few atomics).
+    /// Experts `sel` of layer `l` were routed (the step thread; a few atomics): decode
+    /// uses, which advance the decay clock in fold().
     pub fn note(t: *Tiers, l: bpx.Layer, sel: []const u32) void {
         const li = t.layerOf(l) orelse return;
         const ne = t.layers[0].gu.len;
         for (sel) |e| if (e < ne) {
             _ = t.counts[li * ne + e].fetchAdd(1, .monotonic);
-            if (t.willneed and !@atomicLoad(bool, &t.hot[li * ne + e], .monotonic)) willNeed(t.layers[li], e);
+            if (t.willneed and !@atomicLoad(bool, &t.hot[li * ne + e], .monotonic) and t.wnAllowed(li, e)) t.willNeed(li, e);
         };
+    }
+
+    /// One prefill use of expert `e` of layer `l`: counted apart from decode, and fold()
+    /// adds at most one use per expert per round without advancing the decay clock, so a
+    /// short prompt cannot halve a long decode history (~40K near-flat uses: bpx/moe).
+    pub fn notePrefill(t: *Tiers, l: bpx.Layer, e: u32) void {
+        const li = t.layerOf(l) orelse return;
+        const ne = t.layers[0].gu.len;
+        if (e >= ne) return;
+        _ = t.pfcounts[li * ne + e].fetchAdd(1, .monotonic);
+        // the cold read still starts at route time (coldread_bench measures it here)
+        if (t.willneed and !@atomicLoad(bool, &t.hot[li * ne + e], .monotonic) and t.wnAllowed(li, e)) t.willNeed(li, e);
+    }
+
+    /// Whether route-time WILLNEED may read expert `e` of layer `li`: its file pieces'
+    /// verdicts (willneed.zig), probed once per piece and cached per expert.
+    fn wnAllowed(t: *Tiers, li: usize, e: u32) bool {
+        const ix = li * t.layers[0].gu.len + e;
+        if (t.willneed_shards) |s| return ix < s.len and s[ix];
+        if (ix >= t.wn_cache.len) return true;
+        return switch (t.wn_cache[ix].load(.monotonic)) {
+            1 => true,
+            2 => false,
+            else => blk: {
+                const ok = t.probeExpert(li, e);
+                t.wn_cache[ix].store(if (ok) 1 else 2, .monotonic);
+                break :blk ok;
+            },
+        };
+    }
+
+    /// decide() for every file piece of this expert's four ranges.
+    fn probeExpert(t: *Tiers, li: usize, e: u32) bool {
+        var rs: [4][]const u8 = undefined;
+        _ = prefetch.ranges(t.layers[li], &.{e}, &rs);
+        for (rs) |r| {
+            if (r.len == 0) continue;
+            var p = @intFromPtr(r.ptr);
+            const hi = p + r.len;
+            while (p < hi) {
+                const x = filemap.piece(p) orelse return false; // not a registered file: as spanOk
+                const end = @min(hi, x.hi);
+                if (!wn_mod.decide(wn_mod.probe(x.fd, x.off, end - p))) return false;
+                p = end;
+            }
+        }
+        return true;
+    }
+
+    /// Per-expert WILLNEED verdicts over the whole span, probed piece by piece (load_tier).
+    pub fn deriveWillneed(t: *Tiers, decide: *const fn (wn_mod.Fs) bool, probe: *const fn (c_int, usize, usize) wn_mod.Fs) !void {
+        const ne = t.layers[0].gu.len;
+        const out = try std.heap.page_allocator.alloc(bool, t.hot.len);
+        errdefer std.heap.page_allocator.free(out);
+        @memset(out, true);
+        for (t.layers, 0..) |lay, li| {
+            for (0..ne) |e| {
+                var rs: [4][]const u8 = undefined;
+                _ = prefetch.ranges(lay, &.{@intCast(e)}, &rs);
+                for (rs) |r| {
+                    if (r.len == 0) continue;
+                    var p = @intFromPtr(r.ptr);
+                    const hi = p + r.len;
+                    while (p < hi) {
+                        const x = filemap.piece(p) orelse {
+                            out[li * ne + e] = false; // not a registered file: as spanOk
+                            break;
+                        };
+                        const end = @min(hi, x.hi);
+                        if (!decide(probe(x.fd, x.off, end - p))) out[li * ne + e] = false;
+                        p = end;
+                    }
+                }
+            }
+        }
+        if (t.willneed_shards) |old| if (t.wn_owned) std.heap.page_allocator.free(old);
+        t.willneed_shards = out;
+        t.wn_owned = true;
     }
 
     /// Start reading a cold expert's pages (async readahead): a layer's misses then load
     /// together (bench-lowram experts: 8 in flight 2.6 GB/s vs 0.3 one fault at a time).
-    fn willNeed(l: bpx.Layer, e: u32) void {
+    fn willNeed(t: *Tiers, li: usize, e: u32) void {
         var rs: [4][]const u8 = undefined;
-        _ = prefetch.ranges(l, &.{e}, &rs);
-        for (rs) |r| filemap.advise(r);
+        _ = prefetch.ranges(t.layers[li], &.{e}, &rs);
+        for (rs) |r| (t.advise_hook orelse &filemap.advise)(r);
     }
 
     /// Keep the hottest experts within `budget` bytes resident (0: none); waits for a
     /// round in progress. All or none move the whole span at once (one mapping, 2 MB
     /// pages, warm.swapIn's 4 threads), not expert by expert.
     pub fn setBudget(t: *Tiers, budget: u64) void {
+        if (@import("tlsplit.zig").movesBlocked()) return; // a split mapping lives: mremap would move its pages
         _ = warm.moving.fetchAdd(1, .acq_rel); // no page-lock may start over pages moving
         defer _ = warm.moving.fetchSub(1, .acq_rel);
         t.budget.store(budget, .release);
@@ -146,6 +242,7 @@ pub const Tiers = struct {
     /// A driver round: at most `max_move` bytes, or fill_bytes while the tier is far from
     /// full (start, a seeded tier, after idle), copying for at most round_ms either way.
     pub fn rebalance(t: *Tiers, max_move: u64) void {
+        if (@import("tlsplit.zig").movesBlocked()) return; // (see setBudget)
         _ = warm.moving.fetchAdd(1, .acq_rel);
         defer _ = warm.moving.fetchSub(1, .acq_rel);
         if (!t.mu.tryLock()) return;
@@ -238,12 +335,16 @@ pub const Tiers = struct {
     }
 
     /// The uses since the last round into the scores, the old part decayed by those uses
-    /// (exact halving of integers took a once-routed expert to 0 in two rounds).
-    fn fold(t: *Tiers) void {
+    /// (exact halving of integers took a once-routed expert to 0 in two rounds). Prefill
+    /// uses join at most one each and do not advance the decay clock (notePrefill).
+    pub fn fold(t: *Tiers) void {
         var used: u64 = 0;
         for (t.counts) |*c| used += c.load(.monotonic);
         const f: f32 = @floatCast(std.math.exp2(-@as(f64, @floatFromInt(used)) / t.half_uses));
-        for (t.counts, t.score) |*c, *sc| sc.* = sc.* * f + @as(f32, @floatFromInt(c.swap(0, .monotonic)));
+        for (t.counts, t.pfcounts, t.score) |*c, *pc, *sc| {
+            const pf = pc.swap(0, .monotonic);
+            sc.* = sc.* * f + @as(f32, @floatFromInt(c.swap(0, .monotonic))) + @as(f32, @floatFromInt(@min(pf, 1)));
+        }
     }
 
     fn apply(t: *Tiers, i: usize, hot: bool) bool {
@@ -418,6 +519,18 @@ fn drive(period_ms: u64) void {
 
 pub fn note(l: bpx.Layer, sel: []const u32) void {
     if (current) |t| t.note(l, sel);
+}
+
+/// A prefill use (only batches whose caller set moe.Batch.prefill: prefill.run,
+/// prefill_dev.run, coldread_bench): capped in fold(), off the decode decay clock.
+pub fn notePrefill(l: bpx.Layer, e: u32) void {
+    if (current) |t| t.notePrefill(l, e);
+}
+
+/// One decode use (the batched CPU paths on decode: moe.bpBatchOf/bpSplit via
+/// batchSlots/batchChosen/moe.batch, and expertTokens with .decode).
+pub fn noteDecode(l: bpx.Layer, e: u32) void {
+    if (current) |t| t.note(l, &.{e});
 }
 
 test {

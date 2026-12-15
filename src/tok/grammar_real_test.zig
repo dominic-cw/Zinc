@@ -4,6 +4,7 @@
 //! (skipped otherwise, so the fast tier stays hermetic).
 const std = @import("std");
 const bpe = @import("bpe.zig");
+const ctl = @import("ctl.zig");
 const grammar = @import("grammar.zig");
 const schema = @import("grammar_schema.zig");
 const gc = @import("grammar_constraint.zig");
@@ -105,7 +106,7 @@ test "byte level: required-only calls close in any order" {
                     const key = if (rev) keys.items[keys.items.len - 1 - i] else keys.items[i];
                     try call.print(a, "<parameter={s}>\n{s}\n</parameter>\n", .{ key, sampleValue(props.get(key).?) });
                 }
-                try call.appendSlice(a, "</function>\n</tool_call>");
+                try call.appendSlice(a, ctl.marked("</function>\n</tool_call>"));
                 try std.testing.expect(callAccepts(&g, call.items));
             }
             // `</function>` is offered right after the required params
@@ -116,7 +117,7 @@ test "byte level: required-only calls close in any order" {
             var s = grammar.callBody();
             for (call.items) |b| try std.testing.expect(grammar.step(&g, &s, b));
             try std.testing.expect(grammar.nextBytes(&g, &s).isSet('<'));
-            for ("</function>\n</tool_call>") |b| try std.testing.expect(grammar.step(&g, &s, b));
+            for (ctl.marked("</function>\n</tool_call>")) |b| try std.testing.expect(grammar.step(&g, &s, b));
             try std.testing.expectEqual(@as(u8, 0), s.len);
         }
     }

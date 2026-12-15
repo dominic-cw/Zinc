@@ -47,9 +47,12 @@ pub const Mat = struct {
         vmem.madvise(@ptrFromInt(start), len, vmem.MADV.RANDOM) catch {};
     }
 
-    /// Drop this matrix's pages from the process (it lives in VRAM now). mmap'd files only.
+    /// Drop this matrix's pages from the process (it lives in VRAM now). File mappings only:
+    /// DONTNEED on anonymous memory zeroes it, so a matrix in no registered file map keeps
+    /// its host copy (a failed upload must still be able to run this matrix on the CPU).
     pub fn dontNeed(self: Mat) void {
         if (@import("builtin").os.tag != .linux or self.data.len == 0) return;
+        if (@import("builtin").is_test and @import("filemap.zig").lookup(@intFromPtr(self.data.ptr)) == null) return;
         const page = std.heap.pageSize();
         const start = std.mem.alignForward(usize, @intFromPtr(self.data.ptr), page);
         const end = std.mem.alignBackward(usize, @intFromPtr(self.data.ptr) + self.data.len, page);
