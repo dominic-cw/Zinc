@@ -1422,8 +1422,13 @@ test "scheduler: ZINC_KV_VRAM_ONLY refuses a mirror VRAM cannot hold, never the 
     try testing.expectEqual(@as(usize, 0), refused[0].got.items.len);
     try testing.expect(attn_dev.last_vram_fit.? < 40);
     try testing.expectEqual(@as(u64, 0), s.bd.?.cpu_rows);
-    // room again: answered on the mirror, as alone
+    // room again: answered on the mirror, as alone, though the plan's working context is
+    // shorter than the prompt (it was admitted, then failed AttentionNotInVram)
     hal.fake_free = null;
+    const saved_plan = .{ attn_dev.max_cap, attn_dev.plan_grant };
+    defer attn_dev.max_cap, attn_dev.plan_grant = saved_plan;
+    attn_dev.max_cap = 8;
+    attn_dev.plan_grant = 0;
     var ok = [_]Client{.{ .prompt = long[0..40], .max = 8 }};
     defer ok[0].got.deinit(gpa);
     try runAll(s, &rig.model, &ok);
