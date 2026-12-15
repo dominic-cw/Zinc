@@ -131,6 +131,16 @@ test "vramShort: fits, else the shortfall and the tokens that fit" {
     try std.testing.expect(last_vram_fit.? > bf);
 }
 
+test "rowsBudget: the plan's rows, but with ZINC_KV_VRAM_ONLY free VRAM alone bounds a mirror" {
+    const was = vram_only;
+    defer vram_only = was;
+    vram_only = false;
+    try std.testing.expectEqual(@as(usize, 40960 * 100), rowsBudget(40960, 100));
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), rowsBudget(std.math.maxInt(usize), 100));
+    vram_only = true;
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), rowsBudget(40960, 100));
+}
+
 test "require: only with ZINC_KV_VRAM_ONLY, only when the GPU core was asked for" {
     const was = vram_only;
     defer vram_only = was;
@@ -189,6 +199,15 @@ pub var long_keys: usize = 0;
 /// VRAM the mirror leaves free (scratch allocated later); the operator's keep instead when
 /// set (keepFree: the expert cache leaves that plus its band and the mirror's room).
 pub var vram_keep: usize = 256 << 20;
+
+/// Bytes mirrors planned for `cap` tokens may take together, at tok_bytes a token over
+/// every layer. The plan sizes them for the working context and spills what is past it to
+/// the CPU core; vram_only has no such spill, so there the free VRAM alone bounds a mirror,
+/// as vramShort admits requests (else a context past the plan is admitted and then fails).
+pub fn rowsBudget(cap: usize, tok_bytes: usize) usize {
+    if (vram_only) return std.math.maxInt(usize);
+    return std.math.mul(usize, cap, tok_bytes) catch std.math.maxInt(usize);
+}
 
 fn keepFree() usize {
     return @intCast(@import("placement.zig").keepSet() orelse vram_keep);
@@ -516,7 +535,7 @@ pub const AttnDev = struct {
             a.i8 = is_i8;
             var want: usize = 0;
             for (a.layers) |l| want += @intFromBool(l != null);
-            const planned = @max(plan_grant, a.long_held, std.math.mul(usize, a.own_cap orelse max_cap, want * m.tokBytes()) catch std.math.maxInt(usize));
+            const planned = @max(plan_grant, a.long_held, rowsBudget(a.own_cap orelse max_cap, want * m.tokBytes()));
             const keep = keepFree();
             if (grant) |g| g(@min(planned, (n + more + @max(min_room, n / 4)) * want * m.tokBytes()), keep);
             const avail = if (B.memInfo()) |mi| mi.free -| keep else std.math.maxInt(usize);
