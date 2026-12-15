@@ -187,7 +187,11 @@ test "compile report: no KL, better, worse and --no-switch" {
     try cwd.writeFile(io, .{ .sub_path = p.plan, .data = "{\"gate_up\":[\"bp3\"],\"down\":[\"q4\"],\"bytes\":3}" });
     var rb: [16]u8 = undefined;
     // no KL text, no current file: switched without a crash
-    var v = try report.finish(io, a, o, p, null, false, 1);
+    var v = report.finish(io, a, o, p, null, false, 1) catch |e| {
+        // Windows: the switch's symlink needs Developer Mode or admin
+        if (@import("builtin").os.tag == .windows and e == error.PermissionDenied) return error.SkipZigTest;
+        return e;
+    };
     try testing.expectEqualStrings("switched", v.verdict);
     try testing.expectEqualStrings("new", try cwd.readFile(io, o.experts, &rb));
     const rep = try cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}.json", .{p.final}), a, .limited(1 << 16));
@@ -266,7 +270,14 @@ test "compile switch: only a measured improvement, the old file kept, a link swa
     const cwd = std.Io.Dir.cwd();
     try cwd.writeFile(io, .{ .sub_path = experts, .data = "old" });
     try cwd.writeFile(io, .{ .sub_path = final, .data = "new" });
-    const kept = (try report.switchTo(io, a, experts, final)).?;
+    const kept = (report.switchTo(io, a, experts, final) catch |e| {
+        if (@import("builtin").os.tag == .windows and e == error.PermissionDenied) {
+            var ob: [8]u8 = undefined; // refused: the old file is back in place
+            try testing.expectEqualStrings("old", try cwd.readFile(io, experts, &ob));
+            return error.SkipZigTest; // Windows: symlinks need Developer Mode or admin
+        }
+        return e;
+    }).?;
     var rb: [8]u8 = undefined;
     try testing.expectEqualStrings("old", try cwd.readFile(io, kept, &rb));
     try testing.expectEqualStrings("new", try cwd.readFile(io, experts, &rb));

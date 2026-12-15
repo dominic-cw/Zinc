@@ -58,7 +58,11 @@ pub fn switchTo(io: std.Io, a: std.mem.Allocator, experts: []const u8, final: []
     errdefer if (kept) |k| cwd.rename(k, cwd, experts, io) catch {};
     // relative target when both sit in one directory
     const same_dir = std.mem.eql(u8, std.fs.path.dirname(experts) orelse ".", std.fs.path.dirname(final) orelse ".");
-    try cwd.symLinkAtomic(io, if (same_dir) std.fs.path.basename(final) else final, experts, .{});
+    cwd.symLinkAtomic(io, if (same_dir) std.fs.path.basename(final) else final, experts, .{}) catch |e| {
+        // no link (Windows without the symlink privilege): the old file goes back where it was
+        if (kept) |k| cwd.rename(k, cwd, experts, io) catch {};
+        return e;
+    };
     return kept;
 }
 
