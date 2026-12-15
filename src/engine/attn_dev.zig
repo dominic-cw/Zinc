@@ -93,6 +93,85 @@ pub const Dims = struct {
     }
 };
 
+/// ZINC_KV_VRAM_ONLY=1: decode attention runs on the mirror or not at all. A mirror that
+/// cannot hold every attention layer whole is not built in part (no keys-only layers, no
+/// layers on the CPU core); serve refuses a request whose mirror would not fit
+/// (fitsVram) and ends one whose mirror is lost mid-reply (error.AttentionNotInVram)
+/// instead of running its attention on the CPU, which at long contexts is many times
+/// slower. The host KV stays authoritative either way.
+pub var vram_only = false;
+
+/// vram_only from the environment (serve and chat read it once at start).
+pub fn vramOnlyFromEnv() void {
+    if (libc.getenv("ZINC_KV_VRAM_ONLY")) |v| vram_only = v[0] != 0 and v[0] != '0';
+    if (vram_only) std.debug.print("zn: ZINC_KV_VRAM_ONLY: decode attention on the GPU only; a request whose KV mirror does not fit in VRAM is refused\n", .{});
+}
+
+test "vramShort: fits, else the shortfall and the tokens that fit" {
+    var cfg: Config = undefined; // the real model's attention shapes
+    cfg.num_heads = 16;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 256;
+    cfg.rotary_dim = 64;
+    cfg.idx_heads = 4;
+    cfg.idx_head_dim = 128;
+    cfg.idx_group = 4;
+    cfg.idx_budget = 2048;
+    cfg.rms_norm_eps = 1e-6;
+    const m = Dims.of(&cfg);
+    try std.testing.expect(m.ok());
+    const sh = m.shape(false, false);
+    const need = sh.bytes(2, std.mem.alignForward(usize, 1000 + min_room, 8 * m.gsz));
+    try std.testing.expectEqual(@as(usize, 0), vramShort(&cfg, 2, false, 1000, need + vram_keep, 0));
+    try std.testing.expect(last_vram_fit == null);
+    // the conversation's own mirror counts as room (it is rebuilt in place)
+    try std.testing.expectEqual(@as(usize, 0), vramShort(&cfg, 2, false, 1000, vram_keep, need));
+    const short = vramShort(&cfg, 2, false, 1000, need / 2 + vram_keep, 0);
+    try std.testing.expect(short > 0 and short <= need - need / 2);
+    try std.testing.expect(last_vram_fit.? < 1000);
+    // NVFP4 rows are smaller: more tokens fit in the same VRAM
+    const bf = last_vram_fit.?;
+    _ = vramShort(&cfg, 2, true, 1000 * 1000, need / 2 + vram_keep, 0);
+    try std.testing.expect(last_vram_fit.? > bf);
+}
+
+test "require: only with ZINC_KV_VRAM_ONLY, only when the GPU core was asked for" {
+    const was = vram_only;
+    defer vram_only = was;
+    vram_only = false;
+    try require(null, true);
+    vram_only = true;
+    try std.testing.expectError(error.AttentionNotInVram, require(null, true));
+    try require(null, false); // ZINC_GPU_ATTN=0: the CPU core is what was asked for
+}
+
+/// With vram_only: error.AttentionNotInVram when this step's attention has no mirror
+/// (`ga` null) though the GPU core was asked for (`wanted`).
+pub fn require(ga: ?*const AttnDev, wanted: bool) error{AttentionNotInVram}!void {
+    if (vram_only and wanted and ga == null) return error.AttentionNotInVram;
+}
+
+/// Tokens the last fitsVram refusal said fit (for the client's message).
+pub var last_vram_fit: ?usize = null;
+
+/// VRAM short of a mirror of every attention layer whole for `tokens` tokens (and the
+/// room a build adds), given `free` bytes of VRAM plus `held` (this conversation's mirror
+/// now, given back when it is rebuilt); 0: it fits. Sets last_vram_fit when short.
+pub fn vramShort(cfg: *const Config, layers: usize, nv4: bool, tokens: usize, free: usize, held: usize) usize {
+    const m = Dims.of(cfg);
+    if (!m.ok() or layers == 0) return 0;
+    const f8 = idx_fp8 or libc.getenv("ZINC_IDX_FP8") != null;
+    const sh = m.shape(nv4, f8 and m.D % 4 == 0);
+    const room_b = (free -| vram_keep) +| held;
+    const need = sh.bytes(layers, std.mem.alignForward(usize, tokens + min_room, 8 * m.gsz));
+    if (need <= room_b) {
+        last_vram_fit = null;
+        return 0;
+    }
+    last_vram_fit = sh.maxTokens(layers, room_b) -| min_room;
+    return need - room_b;
+}
+
 /// A layer's mirror (K, V rows; group keys; the open group's sum) and its norms; on when
 /// mirrored (else its core runs on the CPU).
 /// keys: only its index keys mirrored (kg of them current), its core on the CPU (pick).
@@ -444,8 +523,9 @@ pub const AttnDev = struct {
             const sh0 = m.shape(nv4, a.f8_cfg);
             const rm = @max(min_room, n / 4);
             fit.threads = if (st.pool) |pl| pl.threads.len + 1 else 1;
-            const p = if (keys_mode and a.keys_ok and !keysOff()) fit.planKeys(sh0, want, n, more, rm, min_room, bud) else fit.plan(sh0, want, n, more, rm, min_room, bud);
+            const p = if (keys_mode and a.keys_ok and !keysOff() and !vram_only) fit.planKeys(sh0, want, n, more, rm, min_room, bud) else fit.plan(sh0, want, n, more, rm, min_room, bud);
             if (p.layers + p.keys == 0) return error.MirrorDoesNotFit;
+            if (vram_only and p.layers < want) return error.MirrorDoesNotFit; // whole or not at all
             a.f8 = a.f8_cfg or p.f8;
             const sh = if (is_i8) m.shapeI8(a.f8) else m.shape(nv4, a.f8);
             if (p.layers < want) std.debug.print("gpu attention: {d} of {d} layers fit in VRAM at {d} tokens, {d} more with index keys alone{s}\n", .{ p.layers, want, n, p.keys, if (p.f8) " (FP8)" else "" });

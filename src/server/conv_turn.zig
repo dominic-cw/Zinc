@@ -541,6 +541,7 @@ pub fn failMode(fd: libc.fd_t, headers_sent: bool, e: anyerror, mode: @import("t
             var buf: [512]u8 = undefined;
             break :blk fe.kvRefusedText(http.frontFit(), mode, &buf);
         },
+        error.ContextTooLargeForVram, error.AttentionNotInVram => fe.vramRefusedText(e, mode),
         error.ContextTooLong => fe.tooLongText(mode),
         error.ShuttingDown => "the server is shutting down (Ctrl+C): retry in a moment, or start it again with `zn serve`",
         error.MemoryBusy => "the model's memory is held by other requests; retry in a moment",

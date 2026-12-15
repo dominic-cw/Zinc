@@ -1640,6 +1640,7 @@ const ChatFailure = struct {
                 break :blk initRt(api, "400 Bad Request", msg, &refusal_body_buf);
             },
             error.InvalidContextLimit => init(api, "400 Bad Request", "invalid_request_error", "invalid_request_error", "max_context must be a whole number from 1 to the server's context (n_ctx in /props)"),
+            error.ContextTooLargeForVram, error.AttentionNotInVram => initRt(api, "400 Bad Request", @import("friendly_err.zig").vramRefusedText(err, mode), &refusal_body_buf),
             error.ContextTooLargeForMemory => blk: {
                 // static buffers: ChatFailure.body and its message outlive this frame;
                 // `fit` is this request's own (Session.last_fit), never a global another

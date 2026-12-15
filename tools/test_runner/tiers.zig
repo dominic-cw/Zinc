@@ -59,6 +59,7 @@ const gpu = [_][]const u8{
     "on the GPU",
     "an injected GPU fault",
     "VRAM pressure at admission",
+    "ZINC_KV_VRAM_ONLY refuses",
     "concurrent streams under VRAM pressure",
     "GPU trunk",
     "device",

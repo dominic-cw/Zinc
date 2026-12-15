@@ -283,6 +283,9 @@ pub const Dev = struct {
         if (libc.getenv("ZINC_GPU_ATTN")) |v| {
             gpu_attn = !std.mem.eql(u8, std.mem.span(v), "0");
         } else if (!@import("builtin").is_test) gpu_attn = true;
+        // ZINC_KV_VRAM_ONLY=1: refuse or stop instead of the CPU attention core
+        if (!@import("builtin").is_test) attn_dev.vramOnlyFromEnv();
+        if (attn_dev.vram_only and !gpu_attn) std.debug.print("zn: ZINC_KV_VRAM_ONLY is set but ZINC_GPU_ATTN=0 keeps attention on the CPU: every request will be refused\n", .{});
         // the PLE core on the GPU (ZINC_PLE_GPU=1)
         if (libc.getenv("ZINC_PLE_GPU")) |v| ple_gpu = !std.mem.eql(u8, std.mem.span(v), "0");
         gpu.graphs_on = hal.Backend.graphsAvailable() and libc.getenv("ZINC_NO_GRAPHS") == null;
@@ -1200,6 +1203,7 @@ pub const Dev = struct {
         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);
         const pos = st.pos;
         const ga = if (gpu_attn) d.attnFor(model, st, 1) else null;
+        try attn_dev.require(ga, gpu_attn); // ZINC_KV_VRAM_ONLY: never the CPU core
         errdefer if (ga) |a| {
             a.stale = true;
         };
