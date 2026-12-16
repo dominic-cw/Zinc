@@ -3,6 +3,7 @@
 // substitution, every chunk at once), state (the serial part), out (outputs, gated norm).
 // Scratch: W [nv][np][128], U [nv][np][128], L [nv][np]; np = chunks * 64.
 #include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
 #define GC 64
 
 float softplus(float ax) { return ax > 20.f ? ax : log(1.f + exp(ax)); }
@@ -61,21 +62,24 @@ void main() {
     // (I+A) X = R, column tid of R = [diag(beta e^L) K | diag(beta) V]
     float x[GC];
     uint64_t src = tid < 128 ? kg + tid * 4 : p.qkv + (2 * uint64_t(p.key_dim) + h * 128 + (tid - 128)) * 4;
-    for (uint i = 0; i < GC; i++) x[i] = t0 + i < n ? F32(src + uint64_t(t0 + i) * cd * 4).v[0] * sB[i] : 0.f;
+    [[unroll]] for (uint i = 0; i < GC; i++) x[i] = t0 + i < n ? F32(src + uint64_t(t0 + i) * cd * 4).v[0] * sB[i] : 0.f;
     if (tid < 128)
-        for (int i = 0; i < GC; i++) x[i] *= exp(sL[i]);
-    for (int i = 1; i < GC; i++) {
+        [[unroll]] for (int i = 0; i < GC; i++) x[i] *= exp(sL[i]);
+    // constant bounds, fully unrolled: x stays in registers (AMD spilled it to scratch)
+    [[unroll]] for (int i = 1; i < GC; i++) {
         float r0 = x[i], r1 = 0.f;
-        for (int j = 0; j < i; j += 4) {
-            r0 -= SA(i, j) * x[j];
-            r1 -= SA(i, j + 1) * x[j + 1];
-            r0 -= SA(i, j + 2) * x[j + 2];
-            r1 -= SA(i, j + 3) * x[j + 3];
+        [[unroll]] for (int j = 0; j < GC; j += 4) {
+            if (j < i) {
+                r0 -= SA(i, j) * x[j];
+                r1 -= SA(i, j + 1) * x[j + 1];
+                r0 -= SA(i, j + 2) * x[j + 2];
+                r1 -= SA(i, j + 3) * x[j + 3];
+            }
         }
         x[i] = r0 + r1;
     }
     uint64_t dst = tid < 128 ? W + tid * 4 : U + (tid - 128) * 4;
-    for (uint i = 0; i < GC; i++) F32(dst + uint64_t(t0 + i) * 128 * 4).v[0] = x[i];
+    [[unroll]] for (uint i = 0; i < GC; i++) F32(dst + uint64_t(t0 + i) * 128 * 4).v[0] = x[i];
     if (tid < GC) F32(p.scr).v[2 * nv * np * 128 + h * np + t0 + tid] = sL[tid];
 }
 #endif
