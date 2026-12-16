@@ -44,6 +44,7 @@ pub const Mtp = struct {
     bp_bytes: ?[]align(64) u8 = null,
     bp: ?@import("bpx.zig").Layer = null,
     hold: ?*mtp_x.Hold = null,
+    feed_hold: bool = false, // the experts are in VRAM for a prompt's entries (mtp_feed)
     /// The plan reserved the head's experts VRAM (placement.mtp_x): taken at load and
     /// re-taken while there is room, never given back by Hold's window.
     x_planned: bool = false,
@@ -274,6 +275,10 @@ pub const Mtp = struct {
 
     /// After each speculative round (drafted: it had drafts): hold or give back the experts.
     pub fn roundDone(self: *Mtp, drafted: bool) void {
+        if (self.feed_hold and drafted) { // taken for a prompt (mtp_feed): Hold's to keep or give back
+            self.feed_hold = false;
+            if (self.hold == null) self.giveExperts();
+        }
         if (self.x_planned) { // the plan's room: (re)take it, and leave Hold out of it
             if (!self.expertsHeld()) self.takeExperts();
             return;
@@ -1145,6 +1150,7 @@ test "a prompt's entries fed on the GPU leave the head as the CPU's feed does" {
     if (heads[0].dev == null) return @import("../testkit.zig").noGpu("the MTP head has no device step", .{});
     const was = mtp_feed.off;
     defer mtp_feed.off = was;
+    const pd = @import("prefill_dev.zig");
 
     const c = &model.cfg;
     const w = heads[0].state.streams.len;
@@ -1157,7 +1163,10 @@ test "a prompt's entries fed on the GPU leave the head as the CPU's feed does" {
     // three chunks: the second starts and ends inside an index group
     for ([_]usize{ 0, 130, 203 }, [_]usize{ 130, 203, n }) |from, to| for (&heads, 0..) |*h, i| {
         mtp_feed.off = i == 0;
+        pd.sink_ahead = n + 1 - to; // as a trunk with more of the prompt to come (it is cut short)
+        defer pd.sink_ahead = 0;
         try h.feedBatch(hid[from * w .. to * w], toks[from..to]);
+        try testing.expectEqual(i == 1, h.dev.?.pf_chunk != null); // kept for the next chunk
         try testing.expectEqual(to, h.state.pos);
         try testing.expectEqual(i == 1, h.dev.?.feed.cap > 0); // the path each was to take
     };
@@ -1182,5 +1191,6 @@ test "a prompt's entries fed on the GPU leave the head as the CPU's feed does" {
         std.debug.print("MTP feed, draft at {d}: CPU and GPU logits {d:.4} apart\n", .{ at, close(la, lb) });
         try testing.expect(close(la, lb) < 0.05);
         try testing.expectEqual(0, heads[1].dev.?.feed.cap); // given back before the draft
+        try testing.expect(heads[1].dev.?.pf_chunk == null and heads[1].dev.?.pfa == null and heads[1].dev.?.pfs == null);
     }
 }

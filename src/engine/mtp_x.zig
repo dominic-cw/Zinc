@@ -75,11 +75,14 @@ pub fn take(gpa: std.mem.Allocator, d: *Dev, bp: bpx.Layer, c: *const Config) !v
     errdefer x.deinit();
     try x.makeResident(0, bp, .mtp); // the plan's mtp row has them (placement.mtp_bytes)
     d.xc = x;
+    d.xpf_off = false; // prefill's experts ask again: they run from this layer
 }
 
 /// Back to the CPU's rows (between steps).
 pub fn give(d: *Dev) void {
     const x = d.xc orelse return;
+    if (d.xpf) |p| p.deinit(); // (reads this layer's slots)
+    d.xpf = null;
     d.ahead.detach(); // the prefetcher stops reading this cache's slot_of before it is freed
     d.xc = null;
     x.deinit();

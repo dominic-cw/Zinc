@@ -7,7 +7,12 @@ const Mtp = @import("mtp.zig").Mtp;
 const Dev = @import("devstep.zig").Dev;
 const prefill_dev = @import("prefill_dev.zig");
 const math = @import("math.zig");
+const mtp_x = @import("mtp_x.zig");
+const placement = @import("placement.zig");
 const Ptr = hal.DevPtr;
+
+/// Fewer entries than this do not move the head's experts to VRAM.
+const experts_min = 256;
 
 /// Fewer entries than this stay where they were.
 pub const min_tokens = 64;
@@ -63,6 +68,11 @@ pub fn drop(d: *Dev) void {
     if (d.feed.cap == 0) return;
     d.feed.free(d);
     d.gpu.dropSlots(); // (int8 slots may point into them)
+    if (d.pfa) |x| x.deinit(); // (kept for a slice that never came)
+    d.pfa = null;
+    if (d.pfs) |x| x.deinit();
+    d.pfs = null;
+    prefill_dev.dropChunk(d);
     d.pf.free(d);
     d.dropScratch();
 }
@@ -117,6 +127,15 @@ pub fn run(m: *Mtp, d: *Dev, hiddens: []const f32, tokens: []const u32) !void {
         var pa = [_]?*anyopaque{ &s, &y, &one, &Hu, &hcu, &nu };
         try gpu.launch(d.k.inject, .{ @intCast((W * n + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
     }
+    // the experts in VRAM for the prompt, where they fit beside everything else: no cache
+    // gives way here (the trunk's prefill, whose sink this is, reads its slots)
+    if (!m.expertsHeld() and n >= experts_min and placement.avail(gpu) >= mtp_x.gpuBytes(c) + placement.headroom) {
+        if (m.bp == null) m.bitplaneExperts(null) catch {};
+        m.takeExperts();
+        m.feed_hold = m.expertsHeld() and !m.x_planned;
+    }
+    st.pf_ahead = prefill_dev.sink_ahead; // (its K/V and buffers stay for the next chunk's)
+    defer st.pf_ahead = 0;
     prefill_dev.runFrom(&m.decoder, st, d, tokens, n, null, .{ .streams = b.s, .iq = iq }) catch |e|
         return if (e == error.NoVramForPrefill and st.pos == p0) error.Unsupported else e;
     // each entry's open-group sum, as attention's prep adds the index keys (rewind's)
