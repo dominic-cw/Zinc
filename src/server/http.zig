@@ -5146,6 +5146,7 @@ test "keepalive: ZINC_EARLY_200 off (unset or 0): no early headers, no whitespac
 }
 
 test "keepalive review: a prefill chunk before admission still notices a client that left" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: the socketpair is loopback TCP, where a close is a FIN, as a half-close is
     // lane's ping hook ran before admission: the buffered hook must still check
     // the connection (main's behaviour) even though it sends no bytes pre-admission.
     defer resetEarlyHeaders();
@@ -5158,6 +5159,7 @@ test "keepalive review: a prefill chunk before admission still notices a client 
 }
 
 test "keepalive review: a tool-loop step tick still notices a client that left" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: the socketpair is loopback TCP, where a close is a FIN, as a half-close is
     // Out.tick runs pre-admission on the ping path: checkConnection must not be
     // skipped just because tickJson sends nothing yet.
     defer resetEarlyHeaders();
