@@ -352,7 +352,30 @@ test "kv share: when every reply is paused the oldest runs on one window past th
     var pb: [20]u32 = undefined;
     var cs = [_]Client{ greedy(ids(&pa, 31), 24), greedy(ids(&pb, 32), 24) };
     defer for (&cs) |*c| c.got.deinit(gpa);
-    try st.runAll(s, &rig.model, &cs);
+    // The oldest some tokens ahead before the other is there. Admitted together, the wall clock
+    // paces the second's prefill against the first's decoding (Scheduler.owed): with both in
+    // step the oldest spends its one window short of its end, and the younger is cut.
+    {
+        s.hold.store(true, .release);
+        defer s.hold.store(false, .release);
+        s.pause(); // waits out a tick already running
+        s.unpause();
+        const t0 = try std.Thread.spawn(.{}, Client.run, .{ &cs[0], s, &rig.model });
+        errdefer t0.join();
+        while (s.waiting() < 1) std.Thread.yield() catch {};
+        var ahead = false;
+        while (!ahead) {
+            s.pause();
+            _ = s.tick();
+            ahead = s.active.items.len == 0 or s.active.items[0].produced >= 9;
+            s.unpause();
+        }
+        const t1 = try std.Thread.spawn(.{}, Client.run, .{ &cs[1], s, &rig.model });
+        while (s.waiting() < 1) std.Thread.yield() catch {};
+        s.hold.store(false, .release);
+        t0.join();
+        t1.join();
+    }
     const high = s.kv_high; // before the alone runs: live_bytes is the process's
     try expectAlone(&rig, &cs); // whole: the oldest not cut, the younger resumed whole
     try testing.expect(s.mem_pauses >= 1);

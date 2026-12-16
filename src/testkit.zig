@@ -272,6 +272,19 @@ pub fn zincTestGlobal(i: usize) ?Global {
             hBool(&h, xr.copy_probe != null);
             break :blk .{ .name = "xpf.copy_probe", .hash = h.final() };
         },
+        30 => blk: {
+            hBool(&h, attn_dev.idx_fp8);
+            break :blk .{ .name = "attn_dev.idx_fp8", .hash = h.final() };
+        },
+        31 => blk: {
+            hBool(&h, attn_dev.long_on);
+            h64(&h, attn_dev.long_keys);
+            break :blk .{ .name = "attn_dev.long_on/long_keys", .hash = h.final() };
+        },
+        32 => blk: {
+            hOptU(&h, @import("engine/pf_attn.zig").PfAttn.gather_vram);
+            break :blk .{ .name = "PfAttn.gather_vram", .hash = h.final() };
+        },
         else => null,
     };
 }
