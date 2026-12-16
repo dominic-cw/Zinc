@@ -5145,6 +5145,16 @@ test "keepalive: ZINC_EARLY_200 off (unset or 0): no early headers, no whitespac
     try std.testing.expectEqualSlices(u8, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"x\":1}", buf[0..n]);
 }
 
+/// Close fd so the other end sees a dead connection: an AF_UNIX pair's close does; Windows'
+/// pair is loopback TCP, where a plain close is a FIN, as a half-close's, so it resets.
+fn hangUp(fd: libc.fd_t) void {
+    if (@import("builtin").os.tag == .windows) {
+        const now_rst = [2]u16{ 1, 0 }; // LINGER { l_onoff, l_linger }
+        _ = libc.setsockopt(fd, libc.SOL.SOCKET, libc.SO.LINGER, &now_rst, @sizeOf(@TypeOf(now_rst)));
+    }
+    _ = libc.close(fd);
+}
+
 test "keepalive review: a prefill chunk before admission still notices a client that left" {
     // lane's ping hook ran before admission: the buffered hook must still check
     // the connection (main's behaviour) even though it sends no bytes pre-admission.
@@ -5153,7 +5163,7 @@ test "keepalive review: a prefill chunk before admission still notices a client 
     var fds: [2]libc.fd_t = undefined;
     try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
     defer _ = libc.close(fds[0]);
-    _ = libc.close(fds[1]); // peer gone: the next chunk check must fail
+    hangUp(fds[1]); // peer gone: the next chunk check must fail
     try std.testing.expectError(error.ClientDisconnected, bufferedHook(@ptrCast(&fds[0])));
 }
 
@@ -5165,7 +5175,7 @@ test "keepalive review: a tool-loop step tick still notices a client that left" 
     var fds: [2]libc.fd_t = undefined;
     try std.testing.expectEqual(0, libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds));
     defer _ = libc.close(fds[0]);
-    _ = libc.close(fds[1]); // peer gone
+    hangUp(fds[1]); // peer gone
     const Ctx = struct {
         fd: libc.fd_t,
         stream: bool = false,
