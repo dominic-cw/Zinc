@@ -40,6 +40,7 @@ fn has(s: []const u8, w: []const u8) bool {
 }
 
 test "zn doctor with a GPU driver that never answers: GPU FAIL, the rest reported, it returns" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // (the probes are children only there: doctor_gpu.zig)
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
