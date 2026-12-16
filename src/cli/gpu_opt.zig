@@ -259,10 +259,13 @@ test "gpu auto: a failed weight upload falls back to the CPU; on mode stays fata
     const gpu_probe = engine.Gpu.init(gpa, 0) catch return error.SkipZigTest;
     gpu_probe.deinit();
     const attn_dev = @import("../engine/attn_dev.zig");
+    const PfAttn = @import("../engine/pf_attn.zig").PfAttn;
     const saved_plan = .{ engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant };
+    const saved_keys = .{ attn_dev.long_keys, attn_dev.long_on, attn_dev.idx_fp8, PfAttn.gather_vram };
     const saved_prec = .{ engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact };
     defer {
         engine.placement.current, engine.placement.mtp_pending, attn_dev.max_cap, attn_dev.min_room, attn_dev.plan_grant = saved_plan;
+        attn_dev.long_keys, attn_dev.long_on, attn_dev.idx_fp8, PfAttn.gather_vram = saved_keys;
         engine.gpu_prec.trunk_q6, engine.gpu_prec.trunk_q4, engine.gpu_prec.auto_exact = saved_prec;
         hal.resetForTest();
         test_before_upload = null;
