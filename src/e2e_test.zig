@@ -533,7 +533,7 @@ test "serve soak (short): 100 turns over two growing histories leak no fds, thre
     defer a.free(root);
     var s = try startCtx(io, a, root, "4096");
     defer s.child.kill(io);
-    const pid: i32 = @intCast(s.child.id.?);
+    const pid: i32 = if (@import("builtin").os.tag == .windows) 0 else @intCast(s.child.id.?); // (Windows: a handle, and no /proc to read)
     const conv_dir = try std.fmt.allocPrint(a, "{s}/.zinc/cache/conv", .{s.home});
     defer a.free(conv_dir);
     // Two histories, each a JSON messages array body, growing by a tool-result

@@ -299,7 +299,8 @@ test "sandbox: workspace ids cannot escape" {
     const base = buf[0..try tmp.dir.realPath(t.io, &buf)];
     const p = try sb.workspaceDir(t.allocator, t.io, base, "conv-1_a");
     defer t.allocator.free(p);
-    try t.expect(std.mem.endsWith(u8, p, "/workspaces/conv-1_a"));
+    try t.expectEqualStrings("conv-1_a", std.fs.path.basename(p));
+    try t.expectEqualStrings("workspaces", std.fs.path.basename(std.fs.path.dirname(p).?));
     try tmp.dir.access(t.io, "workspaces/conv-1_a", .{});
     for ([_][]const u8{ "", "..", "../x", "a/b", "a b" }) |bad|
         try t.expectError(error.BadConversationId, sb.workspaceDir(t.allocator, t.io, base, bad));
