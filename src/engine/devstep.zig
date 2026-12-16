@@ -813,7 +813,7 @@ pub const Dev = struct {
             try d.gpu.launch(kc[2], .{ @intCast(nv), nch, 1 }, .{ 256, 1, 1 }, 0, &po);
         } else if (dk == 128 and dv <= 128) { // the state in registers (the real model's shape)
             if (d.k128 == null) d.k128 = try d.gpu.func("k_gdn_head_n128");
-            try d.gpu.launch(d.k128.?, .{ @intCast(nv), 1, 1 }, .{ 128, 1, 1 }, 0, &ph);
+            try d.gpu.launch(d.k128.?, .{ @intCast(nv), 1, 1 }, .{ if (hal.vulkan()) 512 else 128, 1, 1 }, 0, &ph); // (Vulkan: head1n's 512)
         } else try d.gpu.launch(kn[2], .{ @intCast(nv), 1, 1 }, .{ hb, 1, 1 }, @intCast(2 * dk * 4), &ph);
         if (!d.gdn_on_dev) {
             try d.gpu.get(gs.s, gd.s);
