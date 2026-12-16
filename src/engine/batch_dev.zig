@@ -386,7 +386,7 @@ pub const BatchDev = struct {
         const a = s.ad orelse return null;
         var want: usize = 0;
         for (a.layers) |l| want += @intFromBool(l != null);
-        const total = std.math.mul(usize, attn_dev.max_cap, want * a.m.tokBytes()) catch std.math.maxInt(usize);
+        const total = attn_dev.rowsBudget(attn_dev.max_cap, want * a.m.tokBytes());
         var others: usize = if (b.d.ad) |x| x.bytes() else 0;
         for (b.slots.items) |o| if (o != s) if (o.ad) |x| {
             others += x.bytes();
