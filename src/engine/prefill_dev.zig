@@ -303,9 +303,20 @@ pub fn inject(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
     try d.gpu.launch(d.k.inject, grid(H * hc * nn), .{ 256, 1, 1 }, 0, &p);
 }
 
+/// A caller's own first-layer input for a one-layer decoder (mtp_feed.zig): `streams` in VRAM
+/// ([tokens][hc H] f32) in place of the tokens' embeddings; `iq` gets the layer's index rows
+/// ([tokens][(idx_heads + 1) idx_head_dim]) as the trunk multiplied them, before any prep.
+pub const Input = struct { streams: Ptr, iq: []f32 };
+
 /// Feed `tokens` into st through the GPU-resident trunk (same result as prefill.run). The
 /// chunk's streams come down anyway (for the last row): a sink reads them, no extra copy.
 pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize, sink: ?prefill.Sink) !void {
+    return runFrom(m, st, d, tokens, per_in, sink, null);
+}
+
+/// run, from `input`'s streams if set. May run inside another model's run (its sink).
+pub fn runFrom(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize, sink: ?prefill.Sink, input: ?Input) !void {
+    std.debug.assert(input == null or m.layers.len == 1);
     const rt = @import("route_trace.zig");
     const was = rt.prefill;
     rt.prefill = true;
@@ -325,8 +336,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const graphs = gpu.graphs_on;
     gpu.graphs_on = false; // chunk sizes vary
     defer gpu.graphs_on = graphs;
+    const bf_tc = gpu.bf_tc; // (set already inside another run)
     gpu.bf_tc = true; // a bf16 trunk's GEMMs on the tensor cores
-    defer gpu.bf_tc = false;
+    defer gpu.bf_tc = bf_tc;
     // decode's attention mirror is rebuilt from the host after every prefill (push marks it
     // stale): a long prompt takes its VRAM meanwhile (~300 MB at 11K tokens)
     if (tokens.len >= 1024) if (d.ad) |a| a.dropMirror();
@@ -489,7 +501,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         const chunk = tokens[done..@min(tokens.len, done + per)];
         const n = chunk.len;
         const p0 = st.pos;
-        try embedToGpu(d, st, m.embed, chunk, p0, ch.streams, b.x, b.streams, H, c.hc_count);
+        if (input) |in| try gpu.copy(b.streams, in.streams + done * H4 * 4, n * H4) else try embedToGpu(d, st, m.embed, chunk, p0, ch.streams, b.x, b.streams, H, c.hc_count);
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         pp.mark(.embed);
         const gpu_prep = pfa != null and pfs != null and attn.batched(n) and !st.kv_f32 and st.kv_codec != .int8 and pfa.?.canGpuPrep() and pfs.?.canGpuPrep(c.rotary_dim);
@@ -533,6 +545,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                 .indexed_attention => {
                     const a = &layer.attn.?;
                     try gpu.mmDevEach(&.{ a.q, a.k, a.v, a.idx }, n, b.x, &.{ b.pq, b.pk, b.pv, b.pi });
+                    if (input) |in| try gpu.get(in.iq[done * idn ..][0 .. n * idn], b.pi);
                     pp.mark(.attn_mm);
                     const on_dev = pfa != null and pfa.?.has(li) and attn.batched(n);
                     const gsel = pfs != null and attn.batched(n);
