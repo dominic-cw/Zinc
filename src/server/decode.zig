@@ -28,6 +28,7 @@ pub const Round = struct {
     logits: []f32, // a round alone: [2 (cap + 1)][vocab]
     rows: []f32, // its final streams, for a stream-fed drafter
     snap: ?Snapshot = null, // the host's cut back
+    snap_live: bool = false, // snap holds this round's start (saveHost ran this tick)
     gdn_rd: ?gdn_round.Round = null, // the host round through GDN (no copies)
     rate: f32 = 1, // the gate (Session.Gate)
     paused: u32 = 0,
@@ -128,20 +129,39 @@ pub fn tick(s: *Scheduler) void {
     s.steps += 1;
 }
 
-/// A GPU step/round failed mid-pass: rewind each stream to its round-start snapshot
-/// and redo the round on the host, so the client never sees the failure. The snapshot
-/// must exist before the round (saveHost); drafts are dropped (pending token only).
-fn recoverRound(s: *Scheduler, ts: []const *Ticket) void {
+/// Whether device rounds snapshot each stream first, for recoverRound (ZINC_ROUND_SNAP=1).
+/// A snapshot lands the stream's whole recurrent state from VRAM and copies it every round
+/// (Qwen4-35B-A3B: 30 GDN layers, ~60 MiB, ~120 MiB moved a token). On Strix Halo that
+/// cost a quarter to a third of decode (serve, MTP 3, 2026-12-12: greedy code 86 -> 108
+/// tok/s, sampled prose 57 -> 75, 32K sampled prose 52 -> 71), so it is off by default:
+/// a GPU failure then fails that round's requests, the device path still retires and the
+/// host serves the next ones.
+fn roundSnaps() bool {
+    const S = struct {
+        var v: ?bool = null;
+    };
+    if (S.v == null) S.v = if (std.c.getenv("ZINC_ROUND_SNAP")) |e| std.mem.eql(u8, std.mem.span(e), "1") else false;
+    return S.v.?;
+}
+
+/// A GPU step/round failed mid-pass: with roundSnaps, rewind each stream to its round-start
+/// snapshot and redo the round on the host, so the client never sees the failure (the
+/// snapshot must exist before the round: saveHost; drafts are dropped, pending token only).
+/// Without one (roundSnaps off, the default) the stream's state is lost: the request fails
+/// with `fault`.
+fn recoverRound(s: *Scheduler, ts: []const *Ticket, fault: anyerror) void {
     for (ts) |t| {
         const r = t.rd.?;
         const ss = s.sessionOf(t.slot);
         const st = &ss.st;
         st.gdn_round = null; // the chain was for the device round; the host replay is plain
-        if (r.snap) |*sn| {
-            sn.restore(st) catch ss.forget();
+        if (r.snap != null and r.snap_live) {
+            r.snap.?.restore(st) catch ss.forget();
         } else {
-            // no snapshot (should not happen): the state is inconsistent, forget it
+            // no snapshot of this round: the state is inconsistent, forget it and fail
             ss.forget();
+            s.fail(t, fault);
+            continue;
         }
         undraft(s, r);
         r.len = 1;
@@ -181,6 +201,7 @@ fn devSlotted(s: *Scheduler, st: *engine.State) bool {
 /// t's drafts for this round into its buffers (the second branch too when it is alone).
 fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     const r = t.rd.?;
+    r.snap_live = false;
     r.len = 1;
     r.k = 0;
     r.proposed = 0;
@@ -323,7 +344,7 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
             t.rd.?.batched = true;
             o += t.rd.?.len;
             // a round-start snapshot: the host retry rewinds here if the GPU fails mid-pass
-            saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
+            if (roundSnaps()) saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
         }
         // plan before allocating: the round's new buffers count against free VRAM.
         // (Only a planning gate: when short, shrink the cache/mirrors first and
@@ -341,7 +362,7 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
                 b.retireAll();
                 s.bd = null;
                 s.retireDevices();
-                recoverRound(s, group[0..k]);
+                recoverRound(s, group[0..k], e);
             } else {
                 for (group[0..k]) |t| s.fail(t, e);
             }
@@ -359,14 +380,14 @@ fn onDevice(s: *Scheduler, b: *batch_dev.BatchDev, ts: []*Ticket) void {
         t.rd.?.batched = false;
         t.rd.?.dev = true;
         t.rd.?.t0 = Gpu.now();
-        saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
+        if (roundSnaps()) saveHost(s, t.rd.?, &s.sessionOf(t.slot).st) catch undraft(s, t.rd.?);
         solo(s, b, t) catch |e| {
             if (gpuFault(e)) {
                 b.d.gpu.fail(e);
                 b.retireAll();
                 s.bd = null;
                 s.retireDevices();
-                recoverRound(s, &.{t});
+                recoverRound(s, &.{t}, e);
             } else {
                 s.fail(t, e);
             }
@@ -435,6 +456,7 @@ fn saveHost(s: *Scheduler, r: *Round, st: *engine.State) !void {
     if (s.bd) |*b| b.landGdn(st) catch {};
     if (r.snap == null) r.snap = try Snapshot.initGdn(s.gpa, st, gdn_round.old());
     try r.snap.?.save(st);
+    r.snap_live = true;
     if (!r.snap.?.gdn and r.len > 1) try gdn_round.beginChain(&r.gdn_rd, s.gpa, s.model, st, r.len);
 }
 
