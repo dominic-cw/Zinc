@@ -10,6 +10,7 @@ const qmat = @import("qmat.zig");
 const quantize = @import("quantize.zig");
 const trunk_cache = @import("trunk_cache.zig");
 const mtp_x = @import("mtp_x.zig");
+const mtp_feed = @import("mtp_feed.zig");
 const lowrank = @import("lowrank_head.zig");
 const predict_trace = @import("predict_trace.zig");
 const mem = @import("../mem/mem.zig");
@@ -448,6 +449,12 @@ pub const Mtp = struct {
         try self.tails.ensureUnusedCapacity(st.allocator, n * d);
         self.noteTails();
         const p0 = st.pos;
+        if (self.dev) |dv| if (n >= mtp_feed.min_tokens and mtp_feed.enabled()) {
+            if (mtp_feed.run(self, dv, hiddens, tokens)) |_| return else |e| if (e != error.Unsupported) {
+                self.rewind(p0);
+                return e;
+            }
+        };
         const tail0 = try st.allocator.dupe(f32, st.layers[0].attn.?.tail);
         defer st.allocator.free(tail0);
         errdefer self.rewind(p0);
@@ -548,6 +555,7 @@ pub const Mtp = struct {
     /// append on the head's device step: the norms here, the fusion and the layer there.
     /// state_hidden null: the chain path, the streams already in d.streams.
     fn devAppend(self: *Mtp, d: *engine.devstep.Dev, state_hidden: ?[]const f32, token: u32, want_logits: bool, argmax_only: bool) !?[]const f32 {
+        if (want_logits) mtp_feed.drop(d); // the prompt is done: its VRAM back
         const c = &self.decoder.cfg;
         const st = &self.state;
         const now = engine.Gpu.now;
@@ -1109,4 +1117,70 @@ test "chained MTP drafts on the GPU match the host chain, draft by draft" {
     try heads[1].truncate(p0 + 1);
     std.debug.print("MTP chain, 8 drafts: host chain {d} round trips, chained {d}\n", .{ trips_host, trips_chain });
     try testing.expect(trips_chain < trips_host);
+}
+
+test "a prompt's entries fed on the GPU leave the head as the CPU's feed does" {
+    const hal = @import("../gpu/hal.zig");
+    if (hal.metal) return @import("../testkit.zig").skip("the GPU feed is not on Metal", .{});
+    const Gpu = @import("gpu.zig").Gpu;
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return @import("../testkit.zig").noGpu("no GPU", .{});
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var base_ckpt = engine.Checkpoint.init(gpa);
+    defer base_ckpt.deinit();
+    try base_ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(gpa, &base_ckpt, engine.testdata.config);
+    defer model.deinit();
+    try gpu.uploadQ8(model.lm_head);
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(try tinyMtpFile(a, model.cfg));
+    var heads: [2]Mtp = undefined;
+    for (&heads) |*h| h.* = try Mtp.init(gpa, &model, &ckpt);
+    defer for (&heads) |*h| h.deinit();
+    for (&heads) |*h| h.useGpu(gpu);
+    if (heads[0].dev == null) return @import("../testkit.zig").noGpu("the MTP head has no device step", .{});
+    const was = mtp_feed.off;
+    defer mtp_feed.off = was;
+
+    const c = &model.cfg;
+    const w = heads[0].state.streams.len;
+    const n = 301;
+    const toks = try a.alloc(u32, n);
+    const hid = try a.alloc(f32, n * w);
+    var prng = std.Random.DefaultPrng.init(93);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, @intCast(c.vocab_size));
+    for (hid) |*v| v.* = prng.random().floatNorm(f32);
+    // three chunks: the second starts and ends inside an index group
+    for ([_]usize{ 0, 130, 203 }, [_]usize{ 130, 203, n }) |from, to| for (&heads, 0..) |*h, i| {
+        mtp_feed.off = i == 0;
+        try h.feedBatch(hid[from * w .. to * w], toks[from..to]);
+        try testing.expectEqual(to, h.state.pos);
+        try testing.expectEqual(i == 1, h.dev.?.feed.cap > 0); // the path each was to take
+    };
+    const close = struct { // |a - b| / |a|
+        fn f(x: []const f32, y: []const f32) f64 {
+            var d2: f64 = 0;
+            var x2: f64 = 0;
+            for (x, y) |u, v| {
+                d2 += @as(f64, u - v) * (u - v);
+                x2 += @as(f64, u) * u;
+            }
+            return @sqrt(d2 / @max(1e-30, x2));
+        }
+    }.f;
+    try testing.expectEqual(heads[0].tails.items.len, heads[1].tails.items.len);
+    try testing.expect(close(heads[0].tails.items, heads[1].tails.items) < 0.03);
+    // a draft on it, then again from inside each chunk (rewind reads the tails)
+    for ([_]usize{ n, 202, 129, 66 }) |at| {
+        for (&heads) |*h| try h.truncate(at);
+        const la = try a.dupe(f32, try heads[0].draftLogits(hid[0..w], 5, at));
+        const lb = try heads[1].draftLogits(hid[0..w], 5, at);
+        std.debug.print("MTP feed, draft at {d}: CPU and GPU logits {d:.4} apart\n", .{ at, close(la, lb) });
+        try testing.expect(close(la, lb) < 0.05);
+        try testing.expectEqual(0, heads[1].dev.?.feed.cap); // given back before the draft
+    }
 }

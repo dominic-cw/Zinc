@@ -100,6 +100,7 @@ pub const Dev = struct {
     cnt: Ptr = 0, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
+    feed: @import("mtp_feed.zig").Bufs = .{}, // an MTP head's: a prompt's fusion
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
     ahead: prefetch.Slot = .{}, // routed experts read ahead into L3 (prefetch.zig)
     xpf: ?*@import("xpf.zig").XPf = null, // prefill's routed experts streamed to the GPU
@@ -376,6 +377,7 @@ pub const Dev = struct {
         if (d.xr) |r| r.deinit(d.gpu);
         // int8 slots are found by buffer address: none may outlive the buffers freed here
         d.gpu.dropSlots();
+        @import("mtp_feed.zig").drop(d);
         d.pf.free(d);
         d.freeChunk();
         if (d.scr != 0) d.gpu.freeDev(d.scr);
