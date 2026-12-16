@@ -43,6 +43,10 @@ pub var tc80_calls: usize = 0;
 pub var bf80_calls: usize = 0; // bf16 weights on the tensor cores (mm_bf16_tc80)
 /// ZINC_BF16_TC=0: bf16 GEMMs on mm_bf16 (F32 activations, CUDA cores), not the tensor cores.
 pub var bf_tc_off = false;
+/// ZINC_VK_F16_GEMM=0 (Vulkan): prefill's GEMMs stay on the int8 cooperative matrices (and bf16
+/// weights on mm_bf16), mm_q8q8's floats bit for bit; else the f16 ones (gemmf.comp), f32 sums.
+pub var tcf_off = false;
+pub var tcf_calls: usize = 0;
 /// Direct q4g x q8 SM80 TC GEMM: opt-in ZINC_MM_Q4TC=1 (default off: the unpack+TC GEMM
 /// path stays the default so default numerics are unchanged). ZINC_MM_Q4TC=0 also disables.
 var q4tc_off = true;
@@ -152,6 +156,7 @@ pub const Gpu = struct {
     k_gemm_tc64: ?hal.Func = null, // mm_q8q8_tc64 (Vulkan 64x64 small-row tile)
     k_q4_tc: ?[2]hal.Func = null, // Vulkan direct q4 coop: mm_q4q8_tc, mm_q4q8_tc64
     k_q6_tc: ?[2]hal.Func = null, // Vulkan direct q6 coop: mm_q6q8_tc, mm_q6q8_tc64
+    k_tcf: ?[4]hal.Func = null, // Vulkan: mm_q8q8_tcf, mm_q4q8_tcf, mm_bf16_tcf, k_f16_rows (null: none here)
     coop: bool = false, // Vulkan: int8 cooperative matrices (mm_q8q8_tc)
     k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80/tc120, mm_q8q8_tc80s/tc120s
     k_gemm80_smem: [2]u32 = .{ 0, 0 },
@@ -244,6 +249,7 @@ pub const Gpu = struct {
         }
         tc_off = libc.getenv("ZINC_NO_TC") != null;
         bf_tc_off = if (libc.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        tcf_off = if (libc.getenv("ZINC_VK_F16_GEMM")) |v| std.mem.eql(u8, std.mem.span(v), "0") else @import("builtin").is_test; // (tests compare floats: theirs say so)
         q4tc_off = if (libc.getenv("ZINC_MM_Q4TC")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
         q6tc_off = if (libc.getenv("ZINC_MM_Q6TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         hcpf_off = if (libc.getenv("ZINC_HC_PF")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
@@ -1896,6 +1902,12 @@ pub const Gpu = struct {
                 return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_q6_80_smem[idx], &pg);
             }
         }
+        // Vulkan, f16 cooperative matrices: q4g64 as it is, no unpack
+        if (w.q4 and self.act8 and !gemm_off and n >= 64 and tc_blocks >= 16) if (self.tcf(cols_n)) |k| {
+            const keep = self.takeKeep(x, cols_n, n);
+            try self.quantRows(x, cols_n, n, keep);
+            return self.launchTcf(k[1], w.dev, rows_n, cols_n, n, y);
+        };
         // Vulkan direct q4g/q6g x q8 cooperative-matrix GEMM: unpacks in fetch(), skips unpack scratch
         if (hal.vulkan() and self.coop and self.act8 and cols_n % 64 == 0 and n >= 64 and tc_blocks >= 16 and !tc_off and !gemm_off and ((w.q4 and !q4tc_off) or (w.q6 and !q6tc_off))) {
             const fns = if (w.q4) blk: {
@@ -2016,6 +2028,19 @@ pub const Gpu = struct {
             var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
             return self.launch(k[@as(usize, 1) + @intFromBool(bm == 64)], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, 0, &pg);
         }
+        // the same on Vulkan's f16 cooperative matrices
+        if (self.bf_tc and !w.q8 and enc == .bf16 and n >= 64 and !bf_tc_off) if (self.tcf(m.cols)) |k| {
+            const same = keep and self.bq_of[3] == 1;
+            try self.ensureBq(2 * n * m.cols);
+            if (!same) {
+                var pq = self.bq;
+                var ps = self.bs;
+                var pr = [_]?*anyopaque{ &px, &pq, &ps, &cols };
+                try self.launch(k[3], .{ nn, 1, 1 }, .{ 256, 1, 1 }, 0, &pr);
+            }
+            self.bq_of = .{ x, m.cols, n, 1 };
+            return self.launchTcf(k[2], w.dev, m.rows, m.cols, n, y);
+        };
         // (fewer rows from 64 tokens: int8 as decode's matvecs, not float activations)
         if (w.q8 and !w.fact and w.gl == 6 and self.act8 and m.cols % 64 == 0 and (dec_rows >= 256 or n >= 64) and blocks >= 16 and !gemm_off) {
             // the tokens to int8 too, then the tiled GEMM (weights read once per 32 tokens)
@@ -2034,6 +2059,7 @@ pub const Gpu = struct {
                     const idx: usize = @intFromBool(bm == 64);
                     return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_gemm80_smem[idx], &pg);
                 }
+                if (m.rows >= 128) if (self.tcf(m.cols)) |k| return self.launchTcf(k[0], w.dev, m.rows, m.cols, n, y);
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
                 if (hal.vulkan()) {
                     const g128 = (rows + 63) / 64 * ((nn + 127) / 128);
@@ -2050,6 +2076,35 @@ pub const Gpu = struct {
         }
         const np: usize = if (w.q8 and w.gl != 6) 7 else 6;
         try self.launch(self.funcs(w, enc)[2], .{ (rows + 7) / 8, (nn + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, params[0..np]);
+    }
+
+    /// The f16 cooperative-matrix GEMMs for `cols` columns, or null: not Vulkan, no f16
+    /// matrices on the device, or turned off.
+    fn tcf(self: *Gpu, cols: usize) ?[4]hal.Func {
+        if (!hal.vulkan() or tcf_off or tc_off or cols % 64 != 0) return null;
+        if (self.k_tcf == null) {
+            var k: [4]hal.Func = @splat(null);
+            inline for (.{ "mm_q8q8_tcf", "mm_q4q8_tcf", "mm_bf16_tcf", "k_f16_rows" }, &k) |name, *f| f.* = self.func(name) catch {
+                tcf_off = true;
+                return null;
+            };
+            self.k_tcf = k;
+        }
+        return self.k_tcf;
+    }
+
+    /// One of them over bq and bs.
+    fn launchTcf(self: *Gpu, f: hal.Func, w: hal.DevPtr, rows_n: usize, cols_n: usize, n: usize, y: hal.DevPtr) !void {
+        tcf_calls += 1;
+        var pw = w;
+        var pq = self.bq;
+        var ps = self.bs;
+        var py = y;
+        var rows: u32 = @intCast(rows_n);
+        var cols: u32 = @intCast(cols_n);
+        var nn: u32 = @intCast(n);
+        var pg = [_]?*anyopaque{ &pw, &pq, &ps, &py, &rows, &cols, &nn };
+        return self.launch(f, .{ (rows + 127) / 128, (nn + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, &pg);
     }
 
     /// x ([n][cols]) to int8 per 64 in bq and bs; keep: they hold it already (mmDevEach).
@@ -2999,6 +3054,12 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
             "mm_q8q8"
         else if (std.mem.startsWith(u8, name, "k_xpf_gu4_res"))
             "k_xpf_gu_res"
+        else if (std.mem.eql(u8, name, "k_xpf_dn_res_tcf"))
+            "k_xpf_dn_res"
+        else if (std.mem.eql(u8, name, "mm_bf16_tcf"))
+            "mm_bf16_tc80"
+        else if (std.mem.eql(u8, name, "mm_q8q8_tcf") or std.mem.eql(u8, name, "mm_q4q8_tcf"))
+            "mm_q8q8"
         else
             name;
         const want = ptxParams(ptx, twin_name) orelse ptxParams(ptx80, twin_name) orelse
