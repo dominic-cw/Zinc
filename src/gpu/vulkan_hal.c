@@ -75,6 +75,7 @@ static VkDevice dev;
 static VkQueue queue, xfer_queue;
 static uint32_t qfam, xfer_fam, ts_bits, xfer_ts_bits;
 static VkPhysicalDeviceProperties2 props;
+static int driver_id; /* VkDriverId: 1 is AMD's proprietary driver (Windows) */
 static VkPhysicalDeviceMemoryProperties2 memp;
 static uint32_t sg_min, sg_max, sg_size, sg_stages;
 static bool has_dot, has_sgctl, has_budget, has_coop, has_coop_f16, has_hostmem, has_bf16, sg32;
@@ -364,6 +365,7 @@ bool zinc_vk_init(int ordinal) {
         VkPhysicalDeviceDriverProperties dp = { ST_DRIVER_PROPERTIES, &sp, 0, {0}, {0}, {0} };
         props.pNext = &dp;
         vkGetPhysicalDeviceProperties2(pd, &props);
+        driver_id = dp.driverID;
         props.pNext = NULL;
         snprintf(driver, sizeof driver, "%s %s", dp.driverName, dp.driverInfo);
         sg_size = sp.subgroupSize, sg_min = sc.minSubgroupSize ? sc.minSubgroupSize : sg_size, sg_max = sc.maxSubgroupSize ? sc.maxSubgroupSize : sg_size;
