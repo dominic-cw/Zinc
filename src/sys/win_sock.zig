@@ -182,11 +182,12 @@ pub fn poll(fds: [*]pollfd, n: usize, timeout: c_int) c_int {
         const p = &fds[i];
         var rev = q.revents;
         // WSAPoll says POLLHUP on the peer's FIN, half-close included; POSIX keeps that a
-        // readable EOF (read returns 0) and HUP for a dead connection, so do the same.
-        // Convert only when POLLIN was asked, so a HUP-only watch still sees the HUP.
-        if (rev & POLL.HUP != 0 and rev & POLL.ERR == 0 and p.events & POLL.IN != 0) {
+        // readable EOF (read returns 0) and HUP for a dead connection, so do the same. With no
+        // POLLIN asked nothing is ready: http.checkConnection watches a connection with events
+        // 0 once its request is read, and a client that half-closed there has not left.
+        if (rev & POLL.HUP != 0 and rev & POLL.ERR == 0) {
             rev &= ~@as(i16, POLL.HUP);
-            rev |= POLL.IN;
+            if (p.events & POLL.IN != 0) rev |= POLL.IN;
         }
         p.revents = rev;
         if (rev != 0) ready += 1;
@@ -217,4 +218,23 @@ pub fn socketpair(af: c_int, ty: c_int, proto: c_int, out: *[2]c_int) c_int {
     }
     out.* = .{ c0, c1 };
     return 0;
+}
+
+test "poll: a peer's half-close is a readable EOF, and no event where none was asked" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest; // (the shim is Windows')
+    const t = std.testing;
+    const libc = @import("pc.zig").c;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(0, socketpair(AF.INET, SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| {
+        _ = libc.close(fd);
+    };
+    try t.expectEqual(0, libc.shutdown(pair[0], 1)); // SHUT_WR: pair[0] can still read
+    var in = [_]pollfd{.{ .fd = pair[1], .events = POLL.IN, .revents = 0 }};
+    try t.expectEqual(1, poll(&in, 1, 2000));
+    try t.expectEqual(POLL.IN, in[0].revents);
+    // http.checkConnection's watch on a request being answered
+    var none = [_]pollfd{.{ .fd = pair[1], .events = 0, .revents = 0 }};
+    try t.expectEqual(0, poll(&none, 1, 0));
+    try t.expectEqual(0, none[0].revents);
 }
