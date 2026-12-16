@@ -1158,8 +1158,7 @@ pub const Scheduler = struct {
                 ss.history.appendSlice(s.gpa, t.prompt[t.start..t.fed]) catch ss.forget();
             }
             const pd = @import("../engine/prefill_dev.zig");
-            pd.dropKept(&ss.st); // as finish's retire: the slot's next owner must not inherit these
-            pd.dropSel(&ss.st);
+            pd.dropCut(&ss.st); // as finish's retire: the slot's next owner must not inherit these
             pd.releaseLong(&ss.st);
             if (t.rd) |r| r.deinit(s.gpa);
             t.rd = null;
@@ -1378,8 +1377,7 @@ pub const Scheduler = struct {
         if (t.slot_released) return s.retireReleased(t); // parked: the slot is not ours to touch
         s.ended +%= 1;
         const pd = @import("../engine/prefill_dev.zig");
-        pd.dropKept(&s.sessionOf(t.slot).st); // a prompt cut short
-        pd.dropSel(&s.sessionOf(t.slot).st);
+        pd.dropCut(&s.sessionOf(t.slot).st); // a prompt cut short
         pd.releaseLong(&s.sessionOf(t.slot).st);
         t.counts.deinit(s.gpa);
         if (t.guard) |*g| g.deinit(s.gpa);

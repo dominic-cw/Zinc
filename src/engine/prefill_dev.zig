@@ -310,6 +310,38 @@ pub const Input = struct { streams: Ptr, iq: []f32 };
 
 /// Feed `tokens` into st through the GPU-resident trunk (same result as prefill.run). The
 /// chunk's streams come down anyway (for the last row): a sink reads them, no extra copy.
+/// While a sink reads a chunk: the prompt's tokens after it (a run nested in the sink, the
+/// MTP head's, keeps for them what this one does: State.pf_ahead).
+pub var sink_ahead: usize = 0;
+
+/// The host arrays of a chunk, kept while more of the prompt follows: their pages are
+/// faulted in once a prompt, not once a slice.
+pub const KeptChunk = struct {
+    arena: std.heap.ArenaAllocator,
+    ch: prefill.Chunk,
+    cap: usize,
+    m: *const Model,
+};
+
+fn keptChunk(d: *Dev, m: *const Model, n: usize) !*prefill.Chunk {
+    if (d.pf_chunk) |k| if (k.m == m and k.cap >= n) return &k.ch;
+    dropChunk(d);
+    const k = try d.gpa.create(KeptChunk);
+    errdefer d.gpa.destroy(k);
+    k.* = .{ .arena = .init(d.gpa), .ch = undefined, .cap = n, .m = m };
+    errdefer k.arena.deinit();
+    k.ch = try prefill.Chunk.init(k.arena.allocator(), m, n);
+    d.pf_chunk = k;
+    return &k.ch;
+}
+
+pub fn dropChunk(d: *Dev) void {
+    const k = d.pf_chunk orelse return;
+    k.arena.deinit();
+    d.gpa.destroy(k);
+    d.pf_chunk = null;
+}
+
 pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize, sink: ?prefill.Sink) !void {
     return runFrom(m, st, d, tokens, per_in, sink, null);
 }
@@ -414,11 +446,14 @@ pub fn runFrom(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in
     }
     var arena = std.heap.ArenaAllocator.init(st.allocator);
     defer arena.deinit();
-    var ch = try prefill.Chunk.init(arena.allocator(), m, @min(tokens.len, per));
+    const ch = try keptChunk(d, m, @min(tokens.len, per));
+    defer if (st.pf_ahead == 0) dropChunk(d);
+    errdefer dropChunk(d);
     ch.mb.prefill = true; // xtier: a real prefill chunk, off the decode decay clock
     // raised chunks' buffers go back to decode afterwards (int8 slots may point into them),
     // the GEMMs' F16 copy and the GDN scratch too (~50 KB a token: ~200 MB at 4096)
-    defer if (per > per_in and b.cap > per_in) {
+    // (kept while more of the prompt follows: the next slice would allocate them again)
+    defer if (per > per_in and b.cap > per_in and st.pf_ahead == 0) {
         gpu.dropSlots();
         b.free(d);
         gpu.dropBq();
@@ -523,7 +558,7 @@ pub fn runFrom(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in
                     pending_inj = null;
                     pp.mark(.hyper);
                 }
-                try plePart(c, st, d, b, p, &ls.ple.?, li, &ch, chunk);
+                try plePart(c, st, d, b, p, &ls.ple.?, li, ch, chunk);
                 pp.mark(.ple);
             }
             try preAdd(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true, pending_inj);
@@ -604,16 +639,16 @@ pub fn runFrom(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in
             try gpu.mmDev(mo.sh_down, n, b.sg, b.shy);
             pp.mark(.moe_mm);
             if (on_gpu and xp.?.hasRes(li)) {
-                try routedOnGpuRes(c, st, xp.?, &ch, b, li, n);
+                try routedOnGpuRes(c, st, xp.?, ch, b, li, n);
             } else if (on_gpu and want_stream and xp.?.ring != 0 and xp.?.has(li)) {
-                try routedOnGpu(c, st, mo, xp.?, &ch, b, li, n);
+                try routedOnGpu(c, st, mo, xp.?, ch, b, li, n);
             } else if (n <= 255 and @import("pf_xcache.zig").usable(d, c, st, mo, li) and xrx.ok(d, arena.allocator(), H, @min(255, tokens.len, per))) {
                 // short chunk: the VRAM cache's hits beside the CPU's misses (B4), same bits
                 try gpu.get(ch.xs[0 .. n * H], b.x);
                 try gpu.get(ch.mb.logits[0 .. n * E], b.logits);
                 if (!st.bf16_experts) if (mo.bp) |bp| if (st.pool) |pl| @import("pf_xcache.zig").warm(&xw, pl.io, d.xc.?, li, bp, ch.mb.logits[0 .. n * E], n, c.top_k); // not what VRAM serves
                 const tm = @import("gpu.zig").Gpu.now();
-                _ = try @import("pf_xcache.zig").run(d, c, st, mo, li, n, &ch, b, &xrx.rx.?);
+                _ = try @import("pf_xcache.zig").run(d, c, st, mo, li, n, ch, b, &xrx.rx.?);
                 st.prof.moe += @import("gpu.zig").Gpu.now() - tm;
                 pp.mark(.xcpu);
             } else {
@@ -642,6 +677,8 @@ pub fn runFrom(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in
             try gpu.get(ch.streams[0 .. n * H4], b.streams);
             pp.mark(.out);
             pp.fold();
+            sink_ahead = ahead + (tokens.len - done - n);
+            defer sink_ahead = 0;
             s.put(chunk, ch.streams[0 .. n * H4]);
             @memcpy(own, row(ch.streams, n - 1, H4));
         } else {
@@ -959,6 +996,23 @@ pub fn dropKept(st: *const State) void {
     if (x.owner != @as(*const anyopaque, st)) return;
     x.deinit();
     d.pfa = null;
+}
+
+/// All a prompt keeps between its slices, st's prompt cut short: the device K/V, the keys
+/// and the raised chunk's buffers.
+pub fn dropCut(st: *const State) void {
+    const d = st.trunk orelse return;
+    const owner: *const anyopaque = st;
+    const kept = (if (d.pfa) |x| x.owner == owner else false) or (if (d.pfs) |x| x.owner == owner else false);
+    dropKept(st);
+    dropSel(st);
+    if (!kept) return;
+    dropChunk(d);
+    if (d.pf.cap == 0) return;
+    d.gpu.dropSlots(); // (int8 slots may point into them)
+    d.pf.free(d);
+    d.gpu.dropBq();
+    d.dropScratch();
 }
 
 /// Prefill's inner timers at a point, for ZINC_TTFT_PROF's breakdown.
