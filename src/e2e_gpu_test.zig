@@ -15,6 +15,7 @@ fn env(a: std.mem.Allocator, root: []const u8, hang: ?[]const u8) !std.process.E
     var m = std.process.Environ.Map.init(a);
     try m.put("HOME", home);
     try m.put("PATH", "/usr/bin:/bin");
+    if (@import("builtin").os.tag == .windows) try m.put("SystemRoot", std.mem.span(std.c.getenv("SystemRoot") orelse "C:\\Windows")); // (no Winsock without it)
     try m.put("CUDA_VISIBLE_DEVICES", "");
     try m.put("VK_DRIVER_FILES", "/nonexistent");
     try m.put("VK_ICD_FILENAMES", "/nonexistent");
@@ -39,6 +40,7 @@ fn has(s: []const u8, w: []const u8) bool {
 }
 
 test "zn doctor with a GPU driver that never answers: GPU FAIL, the rest reported, it returns" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // (the probes are children only there: doctor_gpu.zig)
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

@@ -48,8 +48,12 @@ test "a symlink run_code left in the workspace does not lead out" {
     var w = try std.Io.Dir.cwd().openDir(testing.io, try s.workspace(a, "c1"), .{});
     defer w.close(testing.io);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "secret", .data = "key" });
-    try w.symLink(testing.io, "../../secret", "out", .{});
-    try w.symLink(testing.io, "../..", "up", .{});
+    w.symLink(testing.io, "../../secret", "out", .{}) catch |e| {
+        // Windows without Developer Mode: a plain user may not make links (nor may run_code)
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        return e;
+    };
+    try w.symLink(testing.io, "../..", "up", .{ .is_directory = true });
     try testing.expectError(error.AccessDenied, s.readWorkspace(a, "c1", "out", 100));
     try testing.expectError(error.AccessDenied, s.writeWorkspace(a, "c1", "out", "x"));
     try testing.expectError(error.AccessDenied, s.writeWorkspace(a, "c1", "up/made/f", "x"));

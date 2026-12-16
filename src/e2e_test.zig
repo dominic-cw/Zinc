@@ -39,6 +39,13 @@ fn freePort() !u16 {
     return std.mem.bigToNative(u16, addr.port);
 }
 
+/// The rest of a bare environment: PATH, and on Windows SystemRoot, without which Winsock
+/// finds no provider and zn serve cannot start.
+fn putPath(m: *std.process.Environ.Map) !void {
+    try m.put("PATH", "/usr/bin:/bin");
+    if (@import("builtin").os.tag == .windows) try m.put("SystemRoot", std.mem.span(std.c.getenv("SystemRoot") orelse "C:\\Windows"));
+}
+
 const Server = struct {
     child: std.process.Child,
     port: u16,
@@ -71,7 +78,7 @@ fn startRam(io: std.Io, a: std.mem.Allocator, root: []const u8, ram_gb: []const 
     const port = try freePort();
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", home);
-    try env.put("PATH", "/usr/bin:/bin");
+    try putPath(&env);
     try zinc.child.mark(&env);
     const ps = try std.fmt.allocPrint(a, "{d}", .{port});
     const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
@@ -102,7 +109,7 @@ fn startCtx(io: std.Io, a: std.mem.Allocator, root: []const u8, ctx: ?[]const u8
     const port = try freePort();
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", home);
-    try env.put("PATH", "/usr/bin:/bin");
+    try putPath(&env);
     try zinc.child.mark(&env); // it dies with the test runner
     const ps = try std.fmt.allocPrint(a, "{d}", .{port});
     const log = try std.Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}/serve.log", .{root}), .{});
@@ -207,7 +214,7 @@ test "zn eval against the tiny model, end to end" {
     try std.Io.Dir.cwd().createDirPath(io, home);
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", home);
-    try env.put("PATH", "/usr/bin:/bin");
+    try putPath(&env);
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const data = try std.fmt.allocPrint(a, "{s}/evals", .{cwd_buf[0..try std.Io.Dir.cwd().realPath(io, &cwd_buf)]});
     const argv = [_][]const u8{ zn_exe, "eval", "--dry", "--local", dir, "--serve", "--gpu off --threads 1 --ctx 16384 --sessions 1", "--data", data, "--compare" };
@@ -258,7 +265,7 @@ test "zn eval --local: a killed eval takes its server with it" {
     try std.Io.Dir.cwd().createDirPath(io, home);
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", home);
-    try env.put("PATH", "/usr/bin:/bin");
+    try putPath(&env);
     var eval = try std.process.spawn(io, .{
         .argv = &.{ zn_exe, "eval", "--dry", "--local", dir, "--serve", "--gpu off --threads 1 --ctx 4096 --sessions 1" },
         .environ_map = &env,
@@ -420,7 +427,7 @@ test "a bad experts file stops serve with a printed reason, not a silent exit 4"
     const bad = try std.fmt.allocPrint(a, "{s}/garbage.q4x", .{root});
     var env = std.process.Environ.Map.init(a);
     try env.put("HOME", try std.fmt.allocPrint(a, "{s}/home", .{root}));
-    try env.put("PATH", "/usr/bin:/bin");
+    try putPath(&env);
     const ps = try std.fmt.allocPrint(a, "{d}", .{try freePort()});
     const r = try std.process.run(a, io, .{ .argv = &.{ zn_exe, "serve", "--model", dir, "--port", ps, "--gpu", "off", "--threads", "1", "--ctx", "4096", "--experts", bad }, .environ_map = &env, .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } } });
     const said = try std.mem.concat(a, u8, &.{ r.stdout, r.stderr });
@@ -533,7 +540,7 @@ test "serve soak (short): 100 turns over two growing histories leak no fds, thre
     defer a.free(root);
     var s = try startCtx(io, a, root, "4096");
     defer s.child.kill(io);
-    const pid: i32 = @intCast(s.child.id.?);
+    const pid: i32 = if (@import("builtin").os.tag == .windows) 0 else @intCast(s.child.id.?); // (Windows: a handle, and no /proc to read)
     const conv_dir = try std.fmt.allocPrint(a, "{s}/.zinc/cache/conv", .{s.home});
     defer a.free(conv_dir);
     // Two histories, each a JSON messages array body, growing by a tool-result
