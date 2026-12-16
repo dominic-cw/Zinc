@@ -249,7 +249,7 @@ pub const Gpu = struct {
         }
         tc_off = libc.getenv("ZINC_NO_TC") != null;
         bf_tc_off = if (libc.getenv("ZINC_BF16_TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-        tcf_off = if (libc.getenv("ZINC_VK_F16_GEMM")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        tcf_off = if (libc.getenv("ZINC_VK_F16_GEMM")) |v| std.mem.eql(u8, std.mem.span(v), "0") else @import("builtin").is_test; // (tests compare floats: theirs say so)
         q4tc_off = if (libc.getenv("ZINC_MM_Q4TC")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
         q6tc_off = if (libc.getenv("ZINC_MM_Q6TC")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         hcpf_off = if (libc.getenv("ZINC_HC_PF")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;

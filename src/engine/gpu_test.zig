@@ -3010,3 +3010,50 @@ test "a refused scratch grow is logged once and keeps the old scratch working" {
     mat.matvec(m, x, got);
     for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4 * @max(1.0, @abs(w)));
 }
+
+test "Vulkan's f16 GEMMs in a whole prefill: the CPU's logits within their rounding" {
+    if (!hal.vulkan()) return error.SkipZigTest;
+    const mz = @import("model.zig");
+    const pd = @import("prefill_dev.zig");
+    const gpa = testing.allocator;
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    const was = gpu_zig.tcf_off;
+    defer gpu_zig.tcf_off = was;
+    gpu_zig.tcf_off = false;
+    var ckpt = mz.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(mz.testdata.model);
+    var model = try mz.Model.init(gpa, &ckpt, mz.testdata.config);
+    defer model.deinit();
+    _ = try mz.offload.upload(gpu, &model, .{ .reserve = 0 });
+    const dev = try mz.devstep.Dev.init(gpa, gpu, &model);
+    defer dev.deinit();
+    dev.xpf_off = true;
+    pd.pin = 1024;
+    defer pd.pin = null;
+    var toks: [2260]u32 = undefined;
+    var prng = std.Random.DefaultPrng.init(21);
+    for (&toks) |*x| x.* = prng.random().uintLessThan(u32, @intCast(model.cfg.vocab_size));
+    const calls0 = gpu_zig.tcf_calls;
+    // the worst logit of each length; their median, as the tiny model's near ties (a group,
+    // an expert) turn on one weight's last bit
+    var worst: [9]f32 = @splat(0);
+    for (&worst, 0..) |*w, i| {
+        const n = 868 + 174 * i;
+        var cpu = try mz.State.init(gpa, &model);
+        defer cpu.deinit();
+        var g = try mz.State.init(gpa, &model);
+        defer g.deinit();
+        g.gpu = gpu;
+        g.trunk = dev;
+        g.prefill_chunk = 1024;
+        const want = (try model.prefill(&cpu, toks[0..n], true, null)).?;
+        const got = (try model.prefill(&g, toks[0..n], true, null)).?;
+        for (want, got) |x, y| w.* = @max(w.*, @abs(x - y));
+    }
+    if (!gpu_zig.tcf_off) try testing.expect(gpu_zig.tcf_calls > calls0); // (off: the device has none)
+    std.mem.sort(f32, &worst, {}, std.sort.asc(f32));
+    std.debug.print("f16 prefill: worst logit off by {e:.1} (median of {d} lengths), {e:.1} at most\n", .{ worst[4], worst.len, worst[8] });
+    try testing.expect(worst[4] < 8e-3);
+}
