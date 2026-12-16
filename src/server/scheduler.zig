@@ -42,6 +42,9 @@ pub const Options = struct {
 
 pub const ParkHook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) void };
 
+/// Drops the mapped weights from the working set (Windows; null elsewhere); tests replace it.
+pub var trim_views: ?*const fn () void = if (builtin.os.tag == .windows) @import("../sys/win_mem.zig").trimViews else null;
+
 pub const Scheduler = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -413,9 +416,17 @@ pub const Scheduler = struct {
     /// Windows: drop the read-only file views (weights already in VRAM, the PLE table) from
     /// the working set, so free RAM counts them; false elsewhere (nothing to take back).
     fn trimMapped() bool {
-        if (@import("builtin").os.tag != .windows) return false;
-        @import("../sys/win_mem.zig").trimViews();
+        const f = trim_views orelse return false;
+        f();
         return true; // main's trimViews voids the count: re-check room after trimming
+    }
+
+    /// Trim when ss cannot grow to `want` tokens in the RAM free now: a check that passes
+    /// with less cuts the reply (finish "length") or switches its codec, refusing nothing,
+    /// while mapped weights hold the room.
+    fn trimFor(s: *Scheduler, ss: *const Session, want: usize) void {
+        if (trim_views == null) return;
+        if (engine.kv_room.reach(s.model, &ss.st, want, .keep) < want) _ = trimMapped();
     }
 
     /// A request on `slot` refused for RAM: free what idle work holds before refusing it —
@@ -640,6 +651,7 @@ pub const Scheduler = struct {
             t.preempt = &s.preempt;
             if (r.kept and r.start > 0 and r.start == ss.st.pos) ss.share(t.prompt, .marked); // the end of the history: the way back
         } else {
+            s.trimFor(ss, @min(ss.max_context, t.prompt.len +| t.max_tokens));
             grant = ss.room(t.prompt.len, t.max_tokens) catch |e| blk: {
                 if (e != error.ContextTooLargeForMemory) return e;
                 // first what the OS can take back without losing anything: mapped weights
@@ -867,6 +879,7 @@ pub const Scheduler = struct {
     /// fallback when nothing else can progress (lane e-pause-2).
     fn recheck(s: *Scheduler, t: *Ticket) void {
         s.makeRoomFor(t);
+        s.trimFor(s.sessionOf(t.slot), t.prompt.len +| t.mem_alone);
         const n = kv_share.next(s, t, s.windowEnd(t));
         if (n == .reach and rShrinks(s, t, n)) return s.pauseFor(t);
         if (n == .held and kv_share.othersActive(s, t.slot)) return s.pauseFor(t); // any peer may free room; cut only alone

@@ -138,7 +138,8 @@ fn overlapsLocked(a: usize, b: usize) bool {
 
 /// Drop unlocked read-only file views from the working set (never touches private KV or locked ranges).
 pub fn trimViews() void {
-    var addr: usize = 0;
+    // not from 0: VirtualQuery gives the first region's base as null, which would end the walk
+    var addr: usize = page;
     var q: MBI = undefined;
     while (k.VirtualQuery(@ptrFromInt(addr), &q, @sizeOf(MBI)) != 0) {
         if (q.RegionSize == 0) break;
@@ -150,6 +151,40 @@ pub fn trimViews() void {
         if (end <= addr) break;
         addr = end;
     }
+}
+
+fn resident(p: [*]const u8) bool {
+    const X = extern struct { va: usize, attr: usize };
+    const f = struct {
+        extern "kernel32" fn K32QueryWorkingSetEx(proc: *anyopaque, pv: *X, cb: u32) callconv(.winapi) c_int;
+    };
+    var x: X = .{ .va = @intFromPtr(p), .attr = 0 };
+    return f.K32QueryWorkingSetEx(k.GetCurrentProcess(), &x, @sizeOf(X)) != 0 and x.attr & 1 != 0;
+}
+
+test "win_mem: trimViews drops a read-only file view from the working set, never private memory" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const len = 1 << 20;
+    const bytes = try std.testing.allocator.alloc(u8, len);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes, 7);
+    try tmp.dir.writeFile(io, .{ .sub_path = "view", .data = bytes });
+    const f = try tmp.dir.openFile(io, "view", .{});
+    defer f.close(io);
+    const v = view(f.handle, len, 0, false, false) orelse return error.NoView;
+    defer unmap(v);
+    var sum: usize = 0;
+    var i: usize = 0;
+    while (i < len) : (i += 4096) sum += @as(*const volatile u8, &v[i]).*;
+    try std.testing.expectEqual(@as(usize, 7 * (len / 4096)), sum);
+    try std.testing.expect(resident(v.ptr) and resident(v.ptr + len - 4096));
+    trimViews();
+    try std.testing.expect(!resident(v.ptr) and !resident(v.ptr + len - 4096));
+    try std.testing.expectEqual(@as(u8, 7), bytes[0]);
+    try std.testing.expectEqual(@as(u8, 7), v[0]); // read back from the file
 }
 
 var low: ?*anyopaque = null;

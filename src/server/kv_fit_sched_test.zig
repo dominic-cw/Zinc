@@ -8,7 +8,8 @@ const http = @import("http.zig");
 const engine = @import("../engine/model.zig");
 const bpe = @import("../tok/bpe.zig");
 const Slots = @import("slots.zig").Slots;
-const Scheduler = @import("scheduler.zig").Scheduler;
+const scheduler = @import("scheduler.zig");
+const Scheduler = scheduler.Scheduler;
 const kv_room = engine.kv_room;
 const rb = engine.ram_budget;
 
@@ -118,6 +119,9 @@ test "kv fit: free RAM that drops while a reply decodes cuts it there (finish le
     const per = kv_room.tokenBytes(&model, .bf16) + kv_room.groupBytes(&model) / model.cfg.idx_group;
     tight = 8 * per; // past the first re-check, 8 more tokens of KV fit
     kv_room.avail = dropping;
+    const trim = scheduler.trim_views;
+    defer scheduler.trim_views = trim;
+    scheduler.trim_views = null; // no mapped weights to take back
 
     var slots = try Slots.init(alloc, &model, .{}, 1, std.math.maxInt(usize));
     defer slots.deinit();
@@ -135,6 +139,72 @@ test "kv fit: free RAM that drops while a reply decodes cuts it there (finish le
     const n = try std.fmt.parseInt(usize, it.next().?, 10);
     try testing.expect(n >= 4 and n < 4 + 8 + 2); // cut where the KV stops fitting, not at 131
     try testing.expect(std.mem.indexOf(u8, got.items, "\"finish_reason\":\"length\"") != null);
+}
+
+/// A machine whose free RAM the mapped weights hold until they are trimmed: tight from the
+/// `mapped_after`th read on, ample again once trimmed.
+var mapped_after: usize = 0;
+var trims: usize = 0;
+fn mappedAvail() ?u64 {
+    reads += 1;
+    return if (reads <= mapped_after or trims > 0) std.math.maxInt(u64) - 1 else kv_room.margin + tight;
+}
+fn countTrim() void {
+    trims += 1;
+}
+
+test "kv fit: mapped weights are trimmed before a reply is cut for RAM, at admission and as it decodes" {
+    var previous: libc.Sigaction = undefined;
+    _ = libc.sigaction(.PIPE, &.{ .handler = .{ .handler = libc.SIG.IGN }, .mask = std.mem.zeroes(libc.sigset_t), .flags = 0 }, &previous);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
+    const alloc = testing.allocator;
+    var tok = try tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    const saved = .{ kv_room.avail, kv_room.reply_horizon, rb.current, scheduler.trim_views };
+    defer kv_room.avail, kv_room.reply_horizon, rb.current, scheduler.trim_views = saved;
+    rb.current = null;
+    kv_room.reply_horizon = 32;
+    scheduler.trim_views = countTrim;
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"abcdefghijklmnopqrstuvwxy\"}]}";
+    const p = try http.promptIds(alloc, &tok, .openai, body, .{});
+    defer p.deinit(alloc);
+    const per = kv_room.tokenBytes(&model, .bf16) + kv_room.groupBytes(&model) / model.cfg.idx_group;
+    var whole: usize = 0; // the reply with ample RAM
+    // ample throughout; 0: tight from the admission on; 3: its reads (trimFor, check, grant) ample, a re-check's not
+    for ([_]usize{ std.math.maxInt(usize), 0, 3 }) |after| {
+        mapped_after = after;
+        // 8 reply tokens fit untrimmed (at a re-check the prompt is in RAM already): not refused, but cut
+        tight = (if (after == 0) p.ids.len + 8 else 8) * per;
+        reads = 0;
+        trims = 0;
+        kv_room.avail = mappedAvail;
+        var slots = try Slots.init(alloc, &model, .{}, 1, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(alloc, testing.io, &slots, .{ .chunk = 64 });
+        defer s.destroy();
+        try s.start();
+        const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 40, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(alloc);
+        try ask(cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ body, &got);
+        try testing.expectStringStartsWith(got.items, "HTTP/1.1 200");
+        const at = std.mem.indexOf(u8, got.items, "\"completion_tokens\":") orelse return error.NoUsage;
+        var it = std.mem.tokenizeAny(u8, got.items[at + "\"completion_tokens\":".len ..], ",}");
+        const n = try std.fmt.parseInt(usize, it.next().?, 10);
+        if (after == std.math.maxInt(usize)) {
+            try testing.expectEqual(@as(usize, 0), trims);
+            try testing.expect(n > 8 + 1); // longer than the untrimmed room
+            whole = n;
+        } else {
+            try testing.expect(trims >= 1);
+            try testing.expectEqual(whole, n);
+        }
+    }
 }
 
 var reclaim_base_live: u64 = 0;
