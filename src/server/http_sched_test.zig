@@ -171,8 +171,6 @@ test "stats: generating under the scheduler while a ticket is admitted" {
     defer slots.deinit();
     const s = try Scheduler.create(alloc, testing.io, &slots, .{ .chunk = 64 });
     defer s.destroy();
-    try s.start();
-    s.hold.store(true, .release); // the loop idles until released below
     const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 64, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
     try testing.expect(!try statsGenerating(cfg));
     // one client holds the scheduler: admit its ticket, then ask /zinc/stats
@@ -181,7 +179,7 @@ test "stats: generating under the scheduler while a ticket is admitted" {
     const th = try std.Thread.spawn(.{}, Peer.run, .{ &held, cfg });
     var joined = false;
     defer if (!joined) {
-        s.hold.store(false, .release);
+        if (s.thread == null) s.start() catch {}; // its reply needs the ticks
         th.join();
     };
     const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
@@ -189,19 +187,15 @@ test "stats: generating under the scheduler while a ticket is admitted" {
         if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
         std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
     }
-    s.hold.store(false, .release); // ticks now: admit and work, until the reply ends
-    while (@atomicLoad(u64, &s.steps, .acquire) == 0) {
+    // this thread ticks until the first step: a 40-token reply on the tiny model can end
+    // before a free-running scheduler is caught inside it (a 100 us sleep is up to 15 ms on
+    // Windows)
+    while (s.steps == 0) {
         if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
-        std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+        _ = s.tick();
     }
-    // pin it mid-reply: a 40-token reply on the tiny model can end before a free-running
-    // read. hold stops new ticks; pause waits out the one in progress (/zinc/stats takes
-    // neither lock)
-    s.hold.store(true, .release);
-    s.pause();
     const during = statsGenerating(cfg);
-    s.unpause();
-    s.hold.store(false, .release);
+    try s.start();
     try testing.expect(try during);
     th.join(); // the request runs to its end on the scheduler thread
     joined = true;
