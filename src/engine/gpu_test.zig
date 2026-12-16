@@ -705,7 +705,7 @@ test "the register-resident GDN recurrence (dk 128) matches the general kernel" 
         var nvu: u32 = nv;
         var nn: u32 = n;
         var params = [_]?*anyopaque{ &ps, &pq, &cdu, &kd, &pz, &pa, &pb, &pe, &pd, &pw, &po, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn };
-        try gpu.launch(try gpu.func(name), .{ nv, 1, 1 }, .{ 128, 1, 1 }, if (which == 0) 2 * dk * 4 else 0, &params);
+        try gpu.launch(try gpu.func(name), .{ nv, 1, 1 }, .{ if (which == 1 and hal.vulkan()) 512 else 128, 1, 1 }, if (which == 0) 2 * dk * 4 else 0, &params);
         outs[which] = try a.alloc(f32, n * nv * dv);
         states[which] = try a.alloc(f32, nv * dk * dv);
         try gpu.get(outs[which], po);
@@ -822,7 +822,7 @@ const GdnIn = struct {
                 try gpu.launch(f[1], .{ nvg, ncg, 1 }, .{ 256, 1, 1 }, 0, &p_prep);
                 try gpu.launch(f[2], .{ nvg, 4, 1 }, .{ 256, 1, 1 }, if (st_120) 41472 else 0, &p_state);
                 try gpu.launch(f[3], .{ nvg, ncg, 1 }, .{ 256, 1, 1 }, 0, &p_out);
-            } else try gpu.launch(f[0], .{ nvg, 1, 1 }, .{ 128, 1, 1 }, 0, &p_seq);
+            } else try gpu.launch(f[0], .{ nvg, 1, 1 }, .{ if (hal.vulkan()) 512 else 128, 1, 1 }, 0, &p_seq);
         }
         try gpu.get(o[0..1], po);
         const ms = if (reps == 0) 0 else @as(f64, @floatFromInt(Gpu.now() - t0)) / 1e6 / @as(f64, @floatFromInt(reps));

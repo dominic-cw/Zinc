@@ -61,7 +61,7 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
     try d.gpu.launch(kt[0], Dev.grid(cd), .{ 256, 1, 1 }, 0, &p1);
     // the q/k norms as gdnRun's: an inline copy rounds differently than k_l2norm_n
     // on some targets (sm_61 clang) and a commit must match the pass to the bit
-    if (!inRegs(c) or hal.metal or !hal.vulkan()) {
+    {
         var dku: u32 = @intCast(dk);
         var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
         var one: f32 = 1.0;
@@ -90,7 +90,7 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
     var nvu: u32 = @intCast(nv);
     if (inRegs(c)) {
         var ph = [_]?*anyopaque{ &s, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dvu, &rep, &eps, &gsl, &nvu, &nn, &tw };
-        return d.gpu.launch(kt[2], .{ @intCast(nv), 1, 1 }, .{ 128, 1, 1 }, 0, &ph);
+        return d.gpu.launch(kt[2], .{ @intCast(nv), 1, 1 }, .{ if (hal.vulkan()) 512 else 128, 1, 1 }, 0, &ph); // (Vulkan: head1n's 512)
     }
     var w = scratch;
     var ph = [_]?*anyopaque{ &s, &w, &qkvp, &cdu, &kd, &zz, &aa, &bb, &aexp, &dtb, &nw, &oo, &dku, &dvu, &rep, &eps, &gsl, &nvu, &nn, &tw };

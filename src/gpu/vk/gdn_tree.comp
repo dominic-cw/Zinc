@@ -92,38 +92,56 @@ void main() {
 }
 #endif
 
-// k_gdn_head_n128 over a round: the column in registers, reloaded at each branch's start
+// k_gdn_head_n128 over a round (512 threads a head, its arithmetic): the rows in registers,
+// reloaded from the base state at each branch's start; the base is only read
 #ifdef K_k_gdn_head_t128
-shared float sq[128], sk[128];
+shared float sq[128], sk[128], red[4][128], nrm[4];
 void main() {
-    uint h = BID.x, j = TID.x, dv = p.dv, nv = p.nv;
-    F32 S = F32(p.S_all + uint64_t(h) * 128 * dv * 4);
-    float c[128];
+    uint tt = TID.x, ln = tt & 31, w = tt >> 5, cg = w & 3, rg = w >> 2;
+    uint h = BID.x, j = cg * 32 + ln, dv = p.dv, nv = p.nv;
+    F32 S = F32(p.S_all + (uint64_t(h) * 128 * dv + rg * 32 * dv + j) * 4);
+    float c[32];
     for (uint t = 0; t < p.n; t++) {
         F32 row = F32(p.qkv + uint64_t(t) * p.cd * 4);
         if (treeStart(t, p.tree) == t)
-            for (int i = 0; i < 128; i++) c[i] = j < dv ? S.v[i * dv + j] : 0.f;
-        float qv = row.v[(h / p.rep) * 128 + j];
-        float kv = row.v[p.key_dim + (h / p.rep) * 128 + j];
-        precise float inv_q = 0.08838834764831845f * inversesqrt(blockSum(qv * qv) + 1e-6f);
-        precise float inv_k = inversesqrt(blockSum(kv * kv) + 1e-6f);
-        sq[j] = qv * inv_q;
-        sk[j] = kv * inv_k;
+            for (int r = 0; r < 32; r++) c[r] = j < dv ? S.v[r * dv] : 0.f;
+        barrier();
+        if (tt < 128) {
+            sq[tt] = row.v[(h / p.rep) * 128 + tt];
+            sk[tt] = row.v[p.key_dim + (h / p.rep) * 128 + tt];
+        }
         barrier();
         float ax = F32(p.a).v[t * nv + h] + F32(p.dt_bias).v[h];
         float decay = exp(-F32(p.a_exp).v[h] * softplus(ax)), beta = sigm(F32(p.b).v[t * nv + h]);
-        float delta = 0.f;
-        for (int i = 0; i < 128; i++) {
-            c[i] *= decay;
-            delta += c[i] * sk[i];
+        float pp = 0.f;
+        for (int r = 0; r < 32; r++) {
+            c[r] *= decay;
+            pp += c[r] * sk[rg * 32 + r];
         }
-        delta = ((j < dv ? row.v[2 * p.key_dim + h * dv + j] : 0.f) - delta) * beta;
+        red[rg][j] = pp;
+        barrier();
+        float vj = j < dv ? row.v[2 * p.key_dim + h * dv + j] : 0.f;
+        float delta = (vj - (red[0][j] + red[1][j] + red[2][j] + red[3][j])) * beta;
+        barrier();
         float o = 0.f;
-        for (int i = 0; i < 128; i++) {
-            c[i] += sk[i] * delta;
-            o += c[i] * sq[i];
+        for (int r = 0; r < 32; r++) {
+            c[r] += sk[rg * 32 + r] * delta;
+            o += c[r] * sq[rg * 32 + r];
         }
-        treeOut(o, j, t, h, p.eps);
+        red[rg][j] = o;
+        barrier();
+        if (rg == 0) {
+            o = red[0][j] + red[1][j] + red[2][j] + red[3][j];
+            float s2 = warpSum(j < dv ? o * o : 0.f);
+            if (ln == 0) nrm[cg] = s2;
+        }
+        barrier();
+        if (rg == 0 && j < dv) {
+            float inv = inversesqrt((nrm[0] + nrm[1] + nrm[2] + nrm[3]) / float(dv) + p.eps);
+            float zz = F32(p.z).v[t * nv * dv + h * dv + j];
+            float gate = p.gate_silu != 0 ? siluf(zz) : sigm(zz);
+            F32(p.o_all).v[t * nv * dv + h * dv + j] = F32(p.normw).v[j] * (o * inv) * gate;
+        }
     }
 }
 #endif
