@@ -1335,6 +1335,9 @@ test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts"
     defer gpu.deinit();
     gpu.act8 = true;
     defer gpu_zig.tc_off = false;
+    const tcf_was = gpu_zig.tcf_off;
+    defer gpu_zig.tcf_off = tcf_was;
+    gpu_zig.tcf_off = true; // (Vulkan's f16 GEMMs round their operands: the next test)
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1372,6 +1375,62 @@ test "the tensor-core GEMM gives mm_q8q8's floats, ragged rows and token counts"
     try testing.expect(!gpu.failed);
 }
 
+test "Vulkan's f16 GEMMs: int8 and q4 weights within f16 rounding of mm_q8q8, any token scale" {
+    const gpu = try gpuOrSkip();
+    defer gpu.deinit();
+    if (!hal.vulkan() or !gpu.coop) return error.SkipZigTest;
+    gpu.act8 = true;
+    const was = gpu_zig.tcf_off;
+    defer gpu_zig.tcf_off = was;
+    gpu_zig.tcf_off = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xf16);
+    const rnd = prng.random();
+    const calls0 = gpu_zig.tcf_calls;
+    for ([_]bool{ false, true }) |q4| for ([_][2]usize{ .{ 256, 64 }, .{ 1030, 512 }, .{ 300, 2048 }, .{ 130, 8192 } }) |rc| {
+        const rows = rc[0];
+        const cols = rc[1];
+        const raw = try a.alloc(u16, rows * cols);
+        for (raw) |*v| v.* = safetensors.f32ToBf16(rnd.floatNorm(f32) * 0.02);
+        const m: Mat = .{ .enc = .bf16, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(raw) };
+        if (q4) try gpu.uploadQ4(m) else try gpu.uploadQ8(m);
+        for ([_]usize{ 128, 200, 513 }) |n| {
+            const x = try a.alloc(f32, n * cols);
+            // tokens from 1e-8 to 1e8, far past f16's range at both ends, and all-zero ones
+            for (x, 0..) |*v, i| v.* = if (i / cols % 19 == 18) 0 else rnd.floatNorm(f32) * std.math.pow(f32, 10, @floatFromInt(@as(i32, @intCast(i / cols % 17)) - 8));
+            const dx = try gpu.allocF32(n * cols);
+            defer gpu.freeDev(dx);
+            const dy = try gpu.allocF32(n * rows);
+            defer gpu.freeDev(dy);
+            try gpu.put(dx, x);
+            var got: [2][]f32 = undefined;
+            for (&got, [_]bool{ false, true }) |*g, off| { // f16 matrices, then the int8 ones
+                gpu_zig.tcf_off = off;
+                const c0 = gpu_zig.tcf_calls;
+                try gpu.mmDev(m, n, dx, dy);
+                // (under 16 blocks of 64 rows x 32 tokens, int8 activations as decode's)
+                const blocks = (rows + 63) / 64 * ((n + 31) / 32);
+                try testing.expectEqual(!off and blocks >= 16, gpu_zig.tcf_calls > c0);
+                g.* = try a.alloc(f32, n * rows);
+                try gpu.get(g.*, dy);
+            }
+            for (0..n) |t| {
+                var e2: f64 = 0; // a token's error against its outputs, by their own size
+                var n2: f64 = 0;
+                for (got[0][t * rows ..][0..rows], got[1][t * rows ..][0..rows]) |g, w| {
+                    e2 += @as(f64, g - w) * (g - w);
+                    n2 += @as(f64, w) * w;
+                }
+                try testing.expect(@sqrt(e2) <= 1.5e-3 * @sqrt(n2));
+            }
+        }
+    };
+    try testing.expect(gpu_zig.tcf_calls > calls0);
+    try testing.expect(!gpu.failed);
+}
+
 test "bf16 GEMM on the tensor cores: within 2e-3 of |w x| (2-norm) of exact, ragged shapes" {
     const gpu = try gpuOrSkip();
     defer gpu.deinit();
@@ -1381,6 +1440,7 @@ test "bf16 GEMM on the tensor cores: within 2e-3 of |w x| (2-norm) of exact, rag
     defer arena.deinit();
     const a = arena.allocator();
     const calls0 = gpu_zig.bf80_calls;
+    const tcf0 = gpu_zig.tcf_calls;
     var prng = std.Random.DefaultPrng.init(0xbf16);
     const rnd = prng.random();
     for ([_][2]usize{ .{ 32, 64 }, .{ 300, 2048 }, .{ 1030, 512 } }) |rc| {
@@ -1433,6 +1493,7 @@ test "bf16 GEMM on the tensor cores: within 2e-3 of |w x| (2-norm) of exact, rag
         }
     }
     try testing.expect(gpu_zig.bf80_calls > calls0 or gpu.mod80 == null);
+    if (hal.vulkan() and gpu.coop and !gpu_zig.tcf_off) try testing.expect(gpu_zig.tcf_calls > tcf0);
     try testing.expect(!gpu.failed);
 }
 

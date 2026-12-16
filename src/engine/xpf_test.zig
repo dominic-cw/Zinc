@@ -805,8 +805,11 @@ test "experts streamed through a matrix's lent VRAM give the same floats; restor
 
 test "resident VRAM experts match streamed prefill experts bit for bit" {
     const gpa = testing.allocator;
+    const tcf_was = @import("gpu.zig").tcf_off;
+    defer @import("gpu.zig").tcf_off = tcf_was;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();
+    @import("gpu.zig").tcf_off = true; // (f16 cooperative matrices round their operands: the next test)
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -876,9 +879,12 @@ test "resident Q4 gate_up experts run on Vulkan's GPU prefill, as the CPU within
     defer gpu.freeDev(yd);
     const tc_was = @import("gpu.zig").tc_off;
     defer @import("gpu.zig").tc_off = tc_was;
+    const tcf_was = @import("gpu.zig").tcf_off;
+    defer @import("gpu.zig").tcf_off = tcf_was;
     var first: [2][]f32 = undefined;
-    for ([_]bool{ true, tc_was }) |tc_off| { // the dp4a kernel, then the cooperative-matrix one
+    for ([_]bool{ true, tc_was, tc_was }, [_]bool{ true, true, false }) |tc_off, tcf_off| { // the dp4a kernels, int8 cooperative matrices, f16 ones
         @import("gpu.zig").tc_off = tc_off;
+        @import("gpu.zig").tcf_off = tcf_off;
         const x = (try xpf.XPf.initRes(gpa, gpu, testing.io, &r.layers, E, H, I, K, N, .{ .piece = 3 }, res, true)).?;
         defer x.deinit();
         try testing.expect(x.hasRes(0) and x.hasRes(1) and !x.hasRes(2) and !x.has(2) and x.n_res == 2);
@@ -890,7 +896,7 @@ test "resident Q4 gate_up experts run on Vulkan's GPU prefill, as the CPU within
             try x.finish(n, yd, false);
             const got = try a.alloc(f32, n * H);
             try gpu.get(got, yd);
-            try testing.expect(relErr(try cpuRef(a, r.layers[li].?, c, n, null), got) < 0.03); // (int8 a 64 here, a 128 on the CPU)
+            try testing.expect(relErr(try cpuRef(a, r.layers[li].?, c, n, null), got) < 6e-3);
         };
         const c = try fixedChunk(a);
         for (0..2) |li| {
@@ -899,7 +905,8 @@ test "resident Q4 gate_up experts run on Vulkan's GPU prefill, as the CPU within
             try x.finish(N, yd, false);
             const got = try a.alloc(f32, N * H);
             try gpu.get(got, yd);
-            if (tc_off) first[li] = got else try testing.expectEqualSlices(f32, first[li], got); // same floats
+            if (tc_off) first[li] = got else if (tcf_off) try testing.expectEqualSlices(f32, first[li], got) // same floats
+            else try testing.expect(relErr(first[li], got) < 6e-3); // (f16 operands, and the int8 gate x up codes they move)
         }
     }
 }

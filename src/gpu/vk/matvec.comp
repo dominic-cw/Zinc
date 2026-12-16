@@ -206,6 +206,36 @@ void main() {
 }
 #endif
 
+// x [n][cols] to f16 times 2^(15-e), e the exponent of the row's largest |x|; xs[t] = 2^(e-15).
+// A workgroup a row; cols a multiple of 4.
+#ifdef K_k_f16_rows
+PC { ptr x, xh, xs; uint cols; } p;
+shared float red[8];
+void main() {
+    uint q = p.cols / 4u, tid = TID.x;
+    uint64_t r = p.x + uint64_t(BID.x) * p.cols * 4ul, o = p.xh + uint64_t(BID.x) * p.cols * 2ul;
+    float m = 0.f;
+    for (uint j = tid; j < q; j += BDIM.x) {
+        vec4 v = abs(F32x4(r + j * 16u).v[0]);
+        m = max(m, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    m = warpMax(m);
+    if ((tid & 31u) == 0u) red[tid >> 5] = m;
+    barrier();
+    m = red[0];
+    for (uint i = 1u; i < BDIM.x / 32u; i++) m = max(m, red[i]);
+    int e = 0;
+    if (m > 0.f && m <= 3.4e38f) frexp(m, e);
+    e = max(e, -100);
+    float up = ldexp(1.f, 15 - e);
+    if (tid == 0u) F32(p.xs).v[BID.x] = ldexp(1.f, e - 15);
+    for (uint j = tid; j < q; j += BDIM.x) {
+        vec4 v = F32x4(r + j * 16u).v[0] * up;
+        U32x2(o + j * 8u).v[0] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    }
+}
+#endif
+
 // int8 weights x int8 activations
 #if defined(K_mv_warp_q8q8) || defined(K_mv_block_q8q8)
 PC { ptr w, xq, xs, y; uint rows, cols; } p;
