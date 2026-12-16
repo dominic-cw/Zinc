@@ -460,7 +460,7 @@ test "gen limit: a reply decoding on the scheduler is cut mid-way, and its strea
         }
     }.ok);
     var t: ?*lane.Ticket = null;
-    for (0..10_000) |_| { // a few tokens out, then the clock past the cap
+    for (0..10_000) |_| { // a few tokens out
         sched.pause();
         _ = sched.tick();
         if (sched.active.items.len > 0) t = sched.active.items[0];
@@ -468,23 +468,21 @@ test "gen limit: a reply decoding on the scheduler is cut mid-way, and its strea
         sched.unpause();
         if (made >= 5) break;
     } else return error.Timeout;
-    _ = clock.fetchAdd(5000, .monotonic);
     // The ticket is cut only when a tick runs lane.run's limit check, which the
-    // connection thread polls between tokens: tick until it is cancelled.
+    // connection thread polls between tokens: tick until the reply is done. (Not
+    // until t.cancel: the ticket is on that thread's stack, gone once it is cut.) The clock
+    // passes the cap at each: the cap counts from when that thread takes the first token,
+    // which may be only now.
     {
         const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
-        while (!cancelled(t.?)) {
+        while (!call.done.load(.acquire)) {
             if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
+            _ = clock.fetchAdd(5000, .monotonic);
             sched.pause();
             _ = sched.tick();
             sched.unpause();
             std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
         }
-    }
-    while (!call.done.load(.acquire)) {
-        sched.pause();
-        _ = sched.tick();
-        sched.unpause();
     }
     th.join();
     joined = true;
