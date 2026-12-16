@@ -12,7 +12,7 @@ void main() {
     uint row = T == 32 ? GIDX / 32 : BID.x, t = TID.x % T, t0 = BID.y * SK, cols = p.cols;
     if (T == 32 && row >= p.rows) return;
     uint nt = min(SK, p.n - t0);
-    float acc[SK];
+    precise float acc[SK];
     for (uint i = 0; i < SK; i++) acc[i] = 0.f;
 #if defined(QQ) || defined(Q4Q8) || defined(Q6Q8)
 #if defined(Q4Q8)

@@ -124,7 +124,7 @@ void main() {
     rb = (uint64_t(p.cols) + p.cols / 32u + 15ul) & ~uint64_t(15);
 #endif
     uint lane = tid & 31u, sg = tid >> 5, wr = (sg & 1u) * 32u, wt = (sg >> 1) * 32u, cb = sg * 512u;
-    float a0[16], a1[16];
+    precise float a0[16], a1[16];
     [[unroll]] for (int j = 0; j < 16; j++) a0[j] = 0.f, a1[j] = 0.f;
     fetch(0u);
     for (uint g = 0u; g < ng; g++) {

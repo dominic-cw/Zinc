@@ -29,7 +29,7 @@ void main() {
     uint tid = TID.x, r0 = BID.x * 64, t0 = BID.y * 32, rows = p.rows, cols = p.cols, n = p.n;
     uint64_t rb = (uint64_t(cols) + cols / 32 + 15) & ~uint64_t(15);
     uint ng = cols / 64, tr = tid & 31, tt = tid >> 5;
-    float acc[2][4];
+    precise float acc[2][4];
     for (int r = 0; r < 2; r++)
         for (int k = 0; k < 4; k++) acc[r][k] = 0.f;
     for (uint g = 0; g < ng; g++) {
@@ -277,7 +277,7 @@ void main() {
     bool has2 = it.z > 32u;
     uint sg = tid >> 5, lane = tid & 31u, ro = 16u * (sg & 3u), to = 16u * (sg >> 2), cb = sg * 256u;
     uint r_loc = lane & 15u, t_half = (lane >> 4) * 8u;
-    float acc0[8], acc1[8];
+    precise float acc0[8], acc1[8];
     for (int q = 0; q < 8; q++) {
         acc0[q] = 0.f;
         acc1[q] = 0.f;
@@ -401,7 +401,7 @@ void main() {
 #endif
     barrier();
     uint tr = tid & 31u, tt = tid >> 5;
-    float acc[2][4];
+    precise float acc[2][4];
     for (int r = 0; r < 2; r++)
         for (int q = 0; q < 4; q++) acc[r][q] = 0.f;
     for (uint g = 0u; g < ng; g++) {
