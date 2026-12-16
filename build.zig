@@ -394,7 +394,7 @@ pub fn build(b: *std.Build) void {
             if (dot) c.addArg("-DDOT=1");
             c.addArgs(k.defs);
             c.addFileArg(b.path(b.fmt("src/gpu/vk/{s}.comp", .{k.src})));
-            for ([_][]const u8{ "common", "exact", "topk", "skinny", "quant" }) |h| c.addFileInput(b.path(b.fmt("src/gpu/vk/{s}.glsl", .{h})));
+            for ([_][]const u8{ "common", "exact", "topk", "skinny", "quant", "packed", "f16codes" }) |h| c.addFileInput(b.path(b.fmt("src/gpu/vk/{s}.glsl", .{h})));
             c.addArgs(&.{ "-o", b.fmt("src/gpu/vk/spv/{s}{s}.spv", .{ k.name, if (dot) ".dot" else "" }) });
             spirv.dependOn(&c.step);
         }

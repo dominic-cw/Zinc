@@ -258,7 +258,8 @@ pub const XPf = struct {
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
     k_res: [2]hal.Func = .{ null, null }, // k_xpf_gu_res[_tc], k_xpf_dn_res[_tc]
-    k_res_gu4: hal.Func = null, // k_xpf_gu4_res[_tc] (Vulkan)
+    k_res_gu4: hal.Func = null, // k_xpf_gu4_res[_tc, _tcf] (Vulkan)
+    res_rows: [2]u32 = .{ 64, 64 }, // rows a workgroup of k_res_gu4, k_res[1] (the _tcf kernels: 128)
     tc120_pair: ?[2]hal.Func = null, // k_xpf_gu/dn_tc120 when tn=64 (both pairs or neither)
     res_tc120_pair: ?[2]hal.Func = null,
     k_sum_120: ?hal.Func = null, // k_xpf_sum_120 (256-bit streaming sum)
@@ -367,6 +368,18 @@ pub const XPf = struct {
                 x.k_res[1] = try gpu.func("k_xpf_dn_res");
             }
             if (hal.vulkan()) x.k_res_gu4 = try gpu.func(if (use_tc) "k_xpf_gu4_res_tc" else "k_xpf_gu4_res");
+            if (hal.vulkan() and use_tc and !@import("gpu.zig").tcf_off) f16: { // f16 cooperative matrices, where the device has them
+                const gu = gpu.func("k_xpf_gu4_res_tcf") catch break :f16;
+                const dn = gpu.func("k_xpf_dn_res_tcf") catch break :f16;
+                if (2 * I % 128 == 0) {
+                    x.k_res_gu4 = gu;
+                    x.res_rows[0] = 128;
+                }
+                if (H % 128 == 0) {
+                    x.k_res[1] = dn;
+                    x.res_rows[1] = 128;
+                }
+            }
         }
         if (n == 0) {
             x.min_r = 0;
@@ -1224,7 +1237,7 @@ pub const XPf = struct {
             var cols: u32 = @intCast(H);
             var stride: u64 = x.res_stride;
             var p1 = [_]?*anyopaque{ &w, &sc, &wk, &pq, &ps, &ord, &kk, &out, &rows, &cols, &stride };
-            try gpu.launch(if (x.res_gu4[li]) x.k_res_gu4 else x.k_res[0], .{ rows / 64, nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p1);
+            try gpu.launch(if (x.res_gu4[li]) x.k_res_gu4 else x.k_res[0], .{ rows / (if (x.res_gu4[li]) x.res_rows[0] else 64), nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p1);
             var g = x.gu;
             var all = x.all;
             var a = x.aq;
@@ -1246,7 +1259,7 @@ pub const XPf = struct {
             var rows2: u32 = @intCast(H);
             var cols2: u32 = @intCast(I);
             var p3 = [_]?*anyopaque{ &wd, &sd2, &wk, &aq, &asd, &yk, &rows2, &cols2, &stride };
-            try gpu.launch(x.k_res[1], .{ rows2 / 64, nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p3);
+            try gpu.launch(x.k_res[1], .{ rows2 / x.res_rows[1], nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p3);
         }
         x.pend = null;
         pp.mark(.xker);
