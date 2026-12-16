@@ -486,9 +486,11 @@ pub const Model = struct {
         // exact retry would apply the correction a second time
         var x = st.x[0..H];
         if (self.qch) |*q| {
-            @memcpy(st.y[0..H], st.x[0..H]);
-            q.applyOne(st.y[0..H]);
-            x = st.y[0..H];
+            if (qch_mod.enabled()) {
+                @memcpy(st.y[0..H], st.x[0..H]);
+                q.applyOne(st.y[0..H]);
+                x = st.y[0..H];
+            }
         }
         if (output) |o| {
             if (st.gpu != null) {

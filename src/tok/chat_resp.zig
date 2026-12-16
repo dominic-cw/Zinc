@@ -126,7 +126,7 @@ pub fn fromResponses(a: std.mem.Allocator, root: Obj, out: *std.ArrayList(Msg)) 
             }
             // other items (web search calls, images, ...) carry nothing the model can use
         },
-        .null => {},
+        .null => return Error.InvalidRequest, // no input at all: nothing to answer
         else => return Error.InvalidRequest,
     }
 }

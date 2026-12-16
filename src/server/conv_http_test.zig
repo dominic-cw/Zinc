@@ -229,6 +229,13 @@ test "conversations over HTTP: a client that leaves does not stop the turn; reat
     var seen: std.atomic.Value(u8) = .init(0);
     var got: std.atomic.Value(usize) = .init(0);
     const second = try std.Thread.spawn(.{}, Second.run, .{ &f, cfg, id, &again, &was_streaming, &seen, &got });
+    var sjoined = false;
+    var tjoined = false;
+    defer if (!tjoined) {
+        sched.hold.store(false, .release);
+        second.join();
+        turn.join();
+    };
     try waitFor(&seen, 1, 60_000);
     var made: usize = 0;
     var had = false;
@@ -244,7 +251,9 @@ test "conversations over HTTP: a client that leaves does not stop the turn; reat
     }
     sched.hold.store(false, .release);
     second.join();
+    sjoined = true;
     turn.join();
+    tjoined = true;
     try std.testing.expect(was_streaming);
     try std.testing.expect(std.mem.indexOf(u8, again.items, "\"type\":\"start\"") != null);
     try std.testing.expect(std.mem.endsWith(u8, again.items, "data: [DONE]\n\n"));

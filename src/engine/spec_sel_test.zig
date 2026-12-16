@@ -7,6 +7,12 @@ const testdata = @import("testdata.zig");
 const Session = @import("session.zig").Session;
 const spec_sel = @import("spec_sel.zig");
 const sampler = @import("../tok/sampler.zig");
+const prefill_dev = @import("prefill_dev.zig");
+const pc = @import("../sys/pc.zig");
+const env_set = pc.setenv;
+const env_unset = struct {
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+}.unsetenv;
 
 /// Drafts a known continuation: right, off by one after two, or random.
 const Drafter = struct {
@@ -69,6 +75,107 @@ test "drafts chosen by expert cost, or at random, leave greedy output unchanged"
             // the rows' routing was learned: the prompt's last token has a guess
             try testing.expect(sel.table.get(prompt[prompt.len - 1]) != null or sel.table.get(want[0]) != null);
             if (mode == .right) try testing.expect(s.spec_stats.accepted > 0);
+        }
+    }
+}
+
+test "fixed-depth rounds: expert pricing opt-in trims, EVICT=0 leaves them whole" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(want);
+    var prng = std.Random.DefaultPrng.init(99);
+    defer spec_sel.chaos = null;
+    const saved = std.c.getenv("ZINC_SPEC_EVICT");
+    defer {
+        if (saved) |v| _ = env_set("ZINC_SPEC_EVICT", v, 1) else _ = env_unset("ZINC_SPEC_EVICT");
+    }
+    for ([_]bool{ true, false }) |on| {
+        if (on) _ = env_unset("ZINC_SPEC_EVICT") else _ = env_set("ZINC_SPEC_EVICT", "0", 1);
+        spec_sel.chaos = prng.random(); // price drafts at random: counts must follow
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        var d: Drafter = .{ .cont = want, .plen = prompt.len, .vocab = @intCast(model.cfg.vocab_size), .mode = .partial };
+        // adapt=false: Depth.pick never governs; the opt-in Sel must still engage
+        s.speculative = .{ .drafter = .{ .ctx = &d, .propose = Drafter.propose }, .max_draft = 4, .adapt = false };
+        const got = try s.generate(gpa, &prompt, 40, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, want, got); // exact vs plain, whatever was trimmed
+        try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+        if (on) {
+            const sel = s.sel_fixed.?;
+            try testing.expect(sel.rounds > 0 and sel.trimmed > 0);
+            try testing.expect(s.spec_stats.sel_trimmed > 0);
+            try testing.expect(s.spec_sel == null); // the adaptive Sel stayed unused
+        } else {
+            try testing.expect(s.sel_fixed == null);
+            try testing.expectEqual(@as(u64, 0), s.spec_stats.sel_trimmed);
+        }
+    }
+}
+
+const Mix = @import("spec_mix.zig").Mix;
+const MixFake = struct {
+    tok: u32,
+    fn drafter(f: *MixFake) @import("spec.zig").Drafter {
+        return .{ .ctx = f, .propose = propose };
+    }
+    fn propose(ctx: *anyopaque, _: []const u32, out: []u32) usize {
+        const f: *MixFake = @ptrCast(@alignCast(ctx));
+        @memset(out, f.tok);
+        return out.len;
+    }
+};
+
+test "mix rounds: expert pricing opt-in trims, EVICT=0 leaves them whole; output exact" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    var plain = try Session.init(gpa, &model, null);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 40, null, .{});
+    defer gpa.free(want);
+    var prng = std.Random.DefaultPrng.init(7);
+    defer spec_sel.chaos = null;
+    const saved = std.c.getenv("ZINC_SPEC_EVICT");
+    defer {
+        if (saved) |v| _ = env_set("ZINC_SPEC_EVICT", v, 1) else _ = env_unset("ZINC_SPEC_EVICT");
+    }
+    for ([_]bool{ true, false }) |on| {
+        if (on) _ = env_unset("ZINC_SPEC_EVICT") else _ = env_set("ZINC_SPEC_EVICT", "0", 1);
+        spec_sel.chaos = prng.random();
+        var x: MixFake = .{ .tok = 1 };
+        var y: MixFake = .{ .tok = 2 };
+        var mix: Mix = .{};
+        mix.add(.mtp, x.drafter());
+        mix.add(.dflash, y.drafter());
+        mix.fixed = .{ .a = .{ .src = 0, .k = 3 }, .b = .{ .src = 1, .k = 3 } };
+        var s = try Session.init(gpa, &model, null);
+        defer s.deinit();
+        // mix sessions run adapt=true (gen.zig); pricing must still engage when opted in
+        s.speculative = .{ .drafter = mix.primary(), .alt = mix.second(), .mix = &mix, .max_draft = 3, .adapt = true };
+        const got = try s.generate(gpa, &prompt, 40, null, .{});
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u32, want, got);
+        try testing.expectEqualSlices(u32, plain.history.items, s.history.items);
+        if (on) {
+            try testing.expect(s.sel_fixed != null and s.sel_fixed.?.rounds > 0);
+            try testing.expect(s.spec_stats.sel_trimmed > 0);
+            try testing.expect(mix.trimmed > 0);
+        } else {
+            try testing.expect(s.sel_fixed == null);
+            try testing.expectEqual(@as(u64, 0), s.spec_stats.sel_trimmed);
         }
     }
 }
@@ -163,4 +270,17 @@ test "token recycling: greedy output unchanged; acceptance against lookup alone 
     }.r;
     std.debug.print("tiny, tokens a round: lookup {d:.2}, lookup + recycling {d:.2} ({d} recycled proposals)\n", .{ f(tok[0], rounds[0]), f(tok[1], rounds[1]), recycled });
     try testing.expect(recycled > 0);
+}
+
+test "ZINC_INJ_RMS4 is opt-in: only =1 enables k_inject_rms_q4 (preAdd's gates agree)" {
+    const saved = std.c.getenv("ZINC_INJ_RMS4");
+    defer {
+        if (saved) |v| _ = env_set("ZINC_INJ_RMS4", v, 1) else _ = env_unset("ZINC_INJ_RMS4");
+    }
+    _ = env_unset("ZINC_INJ_RMS4");
+    try testing.expect(!prefill_dev.injRms4Enabled()); // unset: opt-in, off (differs from loop path)
+    _ = env_set("ZINC_INJ_RMS4", "0", 1);
+    try testing.expect(!prefill_dev.injRms4Enabled());
+    _ = env_set("ZINC_INJ_RMS4", "1", 1);
+    try testing.expect(prefill_dev.injRms4Enabled());
 }

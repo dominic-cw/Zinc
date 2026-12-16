@@ -405,9 +405,10 @@ void main() {
 #endif
 
 // indexer score of each closed group; nothing under budget. A workgroup takes 64 groups, a
-// thread one (group, head). Keys are read straight from memory, not staged: the staged 64(D+1)
-// floats overrun the 32 KB of shared memory AMD's Vulkan drivers allow (Qwen4: ~45 KB).
-// Shared: ih(D+64) floats. Sums run in the same order as before. F8: FP8 keys of D+4 bytes.
+// thread one (group, head). Keys are read straight from memory rather than staged (the staged
+// 64(D+1) floats overrun the 32 KB that AMD Vulkan drivers allow). Shared: ih(D+64) floats.
+// Sums run in the same order as the staged CUDA kernel. F8: FP8 keys of D+4 bytes.
+// Based on dominiccw's Strix Halo fork (705afde0, Apache-2.0).
 #if defined(K_k_attn_score) || defined(K_k_attn_score8) || defined(K_k_attn_score_n)
 shared float sh[SMEM];
 void adScore(uint64_t groups, uint64_t iq, uint64_t meta, uint64_t scores, uint ih, uint D, uint gsz, uint kb, float inv_sqrt_d, bool f8) {
@@ -421,19 +422,24 @@ void adScore(uint64_t groups, uint64_t iq, uint64_t meta, uint64_t scores, uint 
     if (gl < rows) {
         precise float d = 0.f;
         if (f8) {
-            uint64_t r = groups + uint64_t(g0 + gl) * uint64_t(D + 4u);
-            float sc = get32(r + D);
-            // four codes a 32-bit load (rows are D + 4 bytes, D % 4 == 0), summed in order
-            for (uint wi = 0; wi < (D >> 2); wi++) {
-                uint packed = U32(r).v[wi];
-                for (uint b = 0; b < 4u; b++) {
-                    precise float v = ad_e4m3f((packed >> (8u * b)) & 0xffu) * sc;
-                    d = d + sh[h * D + (wi << 2) + b] * v;
-                }
+            // keys read straight from memory (packed u32 loads, as main's staged path);
+            // host enables f8 only when D % 4 == 0
+            uint64_t r = groups + uint64_t(g0 + gl) * (D + 4);
+            float sc8 = get32(r + D);
+            for (uint i = 0; i < D; i += 4) {
+                uint packed = U32(r).v[i >> 2];
+                precise float v0 = ad_e4m3f(packed & 0xffu) * sc8;
+                precise float v1 = ad_e4m3f((packed >> 8u) & 0xffu) * sc8;
+                precise float v2 = ad_e4m3f((packed >> 16u) & 0xffu) * sc8;
+                precise float v3 = ad_e4m3f((packed >> 24u) & 0xffu) * sc8;
+                d = d + sh[h * D + i] * v0;
+                d = d + sh[h * D + i + 1u] * v1;
+                d = d + sh[h * D + i + 2u] * v2;
+                d = d + sh[h * D + i + 3u] * v3;
             }
         } else {
-            F32 kr = F32(groups + uint64_t(g0 + gl) * D * 4ul);
-            for (uint i = 0; i < D; i++) d = d + sh[h * D + i] * kr.v[i];
+            uint r = (g0 + gl) * D;
+            for (uint i = 0; i < D; i++) d = d + sh[h * D + i] * F32(groups).v[r + i];
         }
         sh[sd + h * 64 + gl] = max(d, 0.f);
     }
@@ -561,8 +567,9 @@ void main() {
 
 // workgroup (token t, KV head g), warp w = query head g * rep + w; a lane holds hd / 32 dims.
 // Tiles of 32 visible K rows go through shared memory once for the workgroup's heads (V rows are
-// read from memory: K and V tiles together overrun the 32 KB AMD's Vulkan drivers allow);
+// read from memory: K and V tiles together overrun the 32 KB that AMD Vulkan drivers allow);
 // a warp's 32 partial dots are reduce-scattered so lane j ends with key j's score.
+// Based on dominiccw's Strix Halo fork (705afde0, Apache-2.0).
 #ifdef K_k_pf_attend
 PC { ptr q, gate, K, V, sel, out_; uint p0, nh, nkv, hd, gsz, kb; float scale; uint toff; } p;
 shared uvec4 sk[32 * 33];

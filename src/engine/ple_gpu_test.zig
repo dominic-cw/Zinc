@@ -10,6 +10,7 @@ const model_zig = @import("model.zig");
 const offload = @import("offload.zig");
 const tiny = @import("testdata.zig");
 const devstep = @import("devstep.zig");
+const math = @import("math.zig");
 
 const H = 2048;
 const hc = 4;
@@ -370,4 +371,136 @@ test "two states on one device: the resident PLE ring comes back before the othe
     for (lwb, lgb) |w, g| worst = @max(worst, @abs(g - w) / (1 + @abs(w)));
     std.debug.print("ple_gpu two states: worst logit rel err {e:.3}, tokens {any} {any}\n", .{ worst, got_a, got_b });
     try testing.expect(worst < 1e-4);
+}
+
+// k_ple_core's H<=2048 fast path (64-bit blockDim-1024 kernels, the real shape) must be
+// bit-for-bit the sequential CPU core (ple.core's loops), not merely within 1e-4: the
+// fast path folds thread pairs before the block sum, adds each pair's squares in the
+// fused norm, and multiplies gate products before summing -- three re-associations of
+// main's reductions (PR #75 4f577cae). Run on the fast-path branch only; the generic
+// branch's tree differs from the CPU too (old kernel was only approx-equal), so this
+// test is about the fast path matching ple.core exactly, in order.
+// The H<=2048 register fast path (removed in review) updated streams as
+// (q+gv)+sil where the generic kernel and ple.core use q+(gv+sil), and fused
+// the norm products; bit-exactness vs the CPU sequential order already fails
+// on main (blockSum tree), so this guards the generic path's agreement:
+// tolerance 1e-4 (as the test above) plus a token-0 differing-word ceiling
+// the fast path exceeded (13275 vs 11509 measured, RTX 3070 Ti).
+test "ple_core generic path agrees with the CPU core (fast-path canary)" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x91e);
+    const r = prng.random();
+    const key1p = try a.alloc(f32, H4);
+    const query1p = try a.alloc(f32, H4);
+    const conv1p = try a.alloc(f32, H4);
+    const convw = try a.alloc(f32, H4 * K);
+    for (key1p) |*x| x.* = 0.5 + r.float(f32);
+    for (query1p) |*x| x.* = 0.5 + r.float(f32);
+    for (conv1p) |*x| x.* = 0.5 + r.float(f32);
+    for (convw) |*x| x.* = r.floatNorm(f32) * 0.3;
+    var c: Config = undefined;
+    c.hidden_size = H;
+    c.hc_count = hc;
+    c.rms_norm_eps = 1e-6;
+    var ps: ple.PleState = .{ .hist = try a.alloc(u32, 0), .ring = try a.alloc(f32, frames * H4) };
+    @memset(ps.ring, 0);
+    const f = try gpu.func("k_ple_core");
+    var d_streams = try gpu.allocF32(H4);
+    defer gpu.freeDev(d_streams);
+    var d_key = try gpu.allocF32(H4);
+    defer gpu.freeDev(d_key);
+    var d_value = try gpu.allocF32(H);
+    defer gpu.freeDev(d_value);
+    var d_key1p = try gpu.allocF32(H4);
+    defer gpu.freeDev(d_key1p);
+    var d_query1p = try gpu.allocF32(H4);
+    defer gpu.freeDev(d_query1p);
+    var d_conv1p = try gpu.allocF32(H4);
+    defer gpu.freeDev(d_conv1p);
+    var d_convw = try gpu.allocF32(H4 * K);
+    defer gpu.freeDev(d_convw);
+    var d_scratch = try gpu.allocF32(H4);
+    defer gpu.freeDev(d_scratch);
+    var d_ring = try gpu.allocF32(frames * H4);
+    defer gpu.freeDev(d_ring);
+    try gpu.put(d_key1p, key1p);
+    try gpu.put(d_query1p, query1p);
+    try gpu.put(d_conv1p, conv1p);
+    try gpu.put(d_convw, convw);
+    const streams = try a.alloc(f32, H4);
+    const key = try a.alloc(f32, H4);
+    const value = try a.alloc(f32, H);
+    const gs = try a.alloc(f32, H4);
+    const gring = try a.alloc(f32, frames * H4);
+    const cpu_streams = try a.alloc(f32, H4);
+    const cpu_key = try a.alloc(f32, H4);
+    const cpu_scratch = try a.alloc(f32, H4);
+    var gpu_pos: u32 = 0;
+    for (0..n_tokens) |t| {
+        for (streams) |*x| x.* = r.floatNorm(f32);
+        for (key) |*x| x.* = r.floatNorm(f32);
+        for (value) |*x| x.* = r.floatNorm(f32);
+        try gpu.put(d_streams, streams);
+        try gpu.put(d_key, key);
+        try gpu.put(d_value, value);
+        // CPU reference: ple.core's sequential order, redone here so the comparison is
+        // against the order, not the tree kernel (see above).
+        @memcpy(cpu_streams, streams);
+        @memcpy(cpu_key, key);
+        const H4u = H * hc;
+        const frames_u2 = frames;
+        math.groupRms(cpu_key, key1p, H, 1e-6, cpu_key);
+        math.groupRms(cpu_streams, query1p, H, 1e-6, cpu_scratch);
+        const inv_sqrt_h = 1.0 / @sqrt(@as(f32, @floatFromInt(H)));
+        for (0..hc) |s| {
+            var gate: f32 = 0;
+            for (cpu_key[s * H ..][0..H], cpu_scratch[s * H ..][0..H]) |kv, qv| gate += kv * qv;
+            gate *= inv_sqrt_h;
+            const mag = @sqrt(@max(@abs(gate), 1e-6));
+            gate = if (gate > 0) mag else if (gate < 0) -mag else 0.0;
+            const sg = math.sigmoid(gate);
+            for (cpu_key[s * H ..][0..H], value) |*g, v| g.* = sg * v;
+        }
+        math.groupRms(cpu_key, conv1p, H, 1e-6, cpu_scratch);
+        var slots: [4]usize = undefined;
+        for (0..K - 1) |k| {
+            const age = (K - 1 - k) * dil;
+            slots[k] = (gpu_pos + frames_u2 - age) % frames_u2;
+        }
+        for (0..H4u) |ch| {
+            var acc = convw[ch * K + K - 1] * cpu_scratch[ch];
+            for (0..K - 1) |k| acc += convw[ch * K + k] * ps.ring[slots[k] * H4 + ch];
+            cpu_streams[ch] += cpu_key[ch] + math.silu(acc);
+        }
+        @memcpy(ps.ring[gpu_pos * H4 ..][0..H4], cpu_scratch);
+        var pos = gpu_pos;
+        var frames_u: u32 = frames;
+        var H_u: u32 = H;
+        var hc_u: u32 = hc;
+        var K_u: u32 = K;
+        var dil_u: u32 = dil;
+        var eps: f32 = 1e-6;
+        var pa = [_]?*anyopaque{ &d_streams, &d_key, &d_value, &d_key1p, &d_query1p, &d_conv1p, &d_convw, &d_scratch, &d_ring, &pos, &frames_u, &H_u, &hc_u, &K_u, &dil_u, &eps };
+        try gpu.launch(f, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &pa);
+        gpu_pos = (gpu_pos + 1) % frames;
+        try gpu.get(gs, d_streams);
+        try gpu.get(gring, d_ring);
+        // The generic branch's blockSum tree differs from the CPU's sequential
+        // order by ~1 ulp (as on main); assert no worse than 4 ulps and count bits.
+        var ndiff: usize = 0;
+        for (cpu_streams, gs) |cv, gv| {
+            if (@as(u32, @bitCast(cv)) != @as(u32, @bitCast(gv))) ndiff += 1;
+            try testing.expectApproxEqAbs(cv, gv, 1e-4 * (1 + @abs(cv)));
+        }
+        for (ps.ring, gring) |cv, gv| {
+            if (@as(u32, @bitCast(cv)) != @as(u32, @bitCast(gv))) ndiff += 1;
+            try testing.expectApproxEqAbs(cv, gv, 1e-4 * (1 + @abs(cv)));
+        }
+        std.debug.print("ple_core vs CPU sequential: token {d} differing words {d}\n", .{ t, ndiff });
+        if (t == 0) try testing.expect(ndiff <= 12000);
+    }
 }

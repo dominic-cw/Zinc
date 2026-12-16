@@ -20,13 +20,22 @@ fn fakeNow() u64 {
     return clock.fetchAdd(step, .monotonic);
 }
 
-/// Spin until `ok(ctx)`, at most 30 s (a loaded machine).
+/// Spin until `ok(ctx)`: a loaded machine gets 10 minutes of wall time (a fixed
+/// iteration count could expire before the woken thread is even scheduled).
 fn until(ctx: anytype, comptime ok: fn (@TypeOf(ctx)) bool) !void {
-    for (0..300_000) |_| {
+    const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
+    while (@import("../sys/os.zig").monoNs() < deadline) {
         if (ok(ctx)) return;
         std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
     }
     return error.Timeout;
+}
+
+/// Join `th` with `sched` released, so a failed wait cannot strand the thread on
+/// freed state (defer order: this runs before the defers above it).
+fn stopAndJoin(sched: *Scheduler, th: std.Thread) void {
+    sched.hold.store(false, .release);
+    th.join();
 }
 
 /// A scheduler this test plays by hand: it keeps the ticket and moves it.
@@ -35,6 +44,7 @@ const Fake = struct {
     beat: std.atomic.Value(u64) = .init(0),
     queue: lane.Queue = undefined,
     got: usize = 0,
+    joined: bool = false, // stop() joined the run thread (join-once)
     produced: usize = 0,
     session: engine.Session = undefined,
 
@@ -53,12 +63,20 @@ const Fake = struct {
         f.session = engine.Session.front(testing.allocator, undefined, .{ .ctx = &f.queue, .f = lane.run }, 4096);
         f.session.limit = lim;
         const th = try std.Thread.spawn(.{}, run, .{f});
+        errdefer f.stop(th); // a failed wait must not strand the thread on this stack frame
         try until(f, struct {
             fn ok(x: *Fake) bool {
                 return x.t.load(.acquire) != null;
             }
         }.ok);
         return .{ th, f.t.load(.acquire).? };
+    }
+    /// End f's reply and join its thread (every exit of a Fake test goes through here).
+    fn stop(f: *Fake, th: std.Thread) void {
+        if (f.joined) return;
+        f.joined = true;
+        if (f.t.load(.acquire)) |tk| end(tk);
+        th.join();
     }
 };
 
@@ -113,6 +131,7 @@ test "gen limit: a prompt that prefills slowly, chunk by chunk, is not idle" {
     defer gl.now = saved;
     var f: Fake = .{};
     const th, const t = try f.start(.{ .idle_ns = 100 });
+    defer f.stop(th);
     for (0..6) |_| { // 540 ns in all, never 100 without a chunk
         _ = clock.fetchAdd(90, .monotonic);
         try polled(t);
@@ -121,8 +140,7 @@ test "gen limit: a prompt that prefills slowly, chunk by chunk, is not idle" {
     try give(t, &.{ 7, 8 });
     try polled(t);
     try testing.expect(!cancelled(t));
-    end(t);
-    th.join();
+    f.stop(th);
     try testing.expectEqual(@as(usize, 2), f.produced);
     try testing.expect(!f.session.truncated and f.session.limit.cut == null);
 }
@@ -132,6 +150,7 @@ test "gen limit: another request's progress (the beat) is not idle" {
     defer gl.now = saved;
     var f: Fake = .{};
     const th, const t = try f.start(.{ .idle_ns = 100 });
+    defer f.stop(th);
     for (0..6) |_| {
         _ = clock.fetchAdd(90, .monotonic);
         try polled(t);
@@ -139,8 +158,7 @@ test "gen limit: another request's progress (the beat) is not idle" {
         try polled(t);
     }
     try testing.expect(!cancelled(t));
-    end(t);
-    th.join();
+    f.stop(th);
     try testing.expect(!f.session.truncated and f.session.limit.cut == null);
 }
 
@@ -153,6 +171,7 @@ test "gen limit: a paused request's keep-alives are not idle progress, the peer'
     defer gl.now = saved;
     var f: Fake = .{};
     const th, const t = try f.start(.{ .idle_ns = 100 });
+    defer f.stop(th);
     try give(t, &.{ 7, 8 }); // output started; now it pauses
     try polled(t);
     for (0..6) |_| { // long past idle from its last token: pings beside a progressing peer
@@ -171,8 +190,7 @@ test "gen limit: a paused request's keep-alives are not idle progress, the peer'
     _ = f.beat.fetchAdd(1, .monotonic);
     try polled(t);
     try testing.expect(cancelled(t));
-    end(t);
-    th.join();
+    f.stop(th);
     try testing.expect(held_alive);
     try testing.expectEqual(@as(usize, 2), f.produced);
     try testing.expect(f.session.truncated and f.session.limit.cut == .idle);
@@ -186,6 +204,7 @@ test "gen limit: a paused reply's own keep-alives alone are not progress (no pee
     defer gl.now = saved;
     var f: Fake = .{};
     const th, const t = try f.start(.{ .idle_ns = 100 });
+    defer f.stop(th);
     try give(t, &.{ 7, 8 }); // output started; now it pauses
     try polled(t);
     for (0..6) |_| { // long past idle from its last token, pings only, no beat
@@ -195,8 +214,7 @@ test "gen limit: a paused reply's own keep-alives alone are not progress (no pee
         try polled(t);
     }
     const was_cut = cancelled(t); // pings alone held nothing alive
-    end(t);
-    th.join();
+    f.stop(th);
     try testing.expect(was_cut);
     try testing.expectEqual(@as(usize, 2), f.produced);
     try testing.expect(f.session.truncated and f.session.limit.cut == .idle);
@@ -207,12 +225,12 @@ test "gen limit: no progress past the idle cap ends the reply as at max_tokens" 
     defer gl.now = saved;
     var f: Fake = .{};
     const th, const t = try f.start(.{ .idle_ns = 100 });
+    defer f.stop(th);
     try give(t, &.{7});
     try polled(t);
     _ = clock.fetchAdd(150, .monotonic);
     try until(t, cancelled);
-    end(t);
-    th.join();
+    f.stop(th);
     try testing.expectEqual(@as(usize, 1), f.produced);
     try testing.expect(f.session.truncated and f.session.limit.cut == .idle);
 }
@@ -222,6 +240,7 @@ test "gen limit: steady progress past the wall cap ends the reply" {
     defer gl.now = saved;
     var f: Fake = .{};
     const th, const t = try f.start(.{ .max_ns = 300 });
+    defer f.stop(th);
     var steps: usize = 0;
     while (!cancelled(t)) : (steps += 1) {
         try testing.expect(steps < 10);
@@ -230,8 +249,7 @@ test "gen limit: steady progress past the wall cap ends the reply" {
         try polled(t);
     }
     try testing.expect(steps >= 3); // not before 300 ns after the first token
-    end(t);
-    th.join();
+    f.stop(th);
     try testing.expect(f.session.truncated and f.session.limit.cut == .wall);
 }
 
@@ -240,6 +258,7 @@ test "gen limit: a long prefill past the wall cap is not cut (the wall counts fr
     defer gl.now = saved;
     var f: Fake = .{};
     const th, const t = try f.start(.{ .max_ns = 300, .idle_ns = 200 });
+    defer f.stop(th);
     for (0..8) |_| { // 8 prefill chunks, 90 ns apart: 720 ns, past the wall, never idle
         _ = clock.fetchAdd(90, .monotonic);
         try ping(t);
@@ -249,8 +268,7 @@ test "gen limit: a long prefill past the wall cap is not cut (the wall counts fr
     try give(t, &.{1});
     try polled(t);
     try testing.expect(!cancelled(t));
-    end(t);
-    th.join();
+    f.stop(th);
     try testing.expect(f.session.limit.cut == null);
 }
 
@@ -309,6 +327,8 @@ test "gen limit: every route, batched: a stalled model ends the reply cleanly, f
         sched.hold.store(true, .release);
         var call: Call = .{ .cfg = cfg, .req = try post(a, c.target, c.body) };
         const th = try std.Thread.spawn(.{}, Call.run, .{&call});
+        var joined = false;
+        defer if (!joined) stopAndJoin(sched, th);
         try until(sched, struct {
             fn ok(s: *Scheduler) bool {
                 return s.waiting() == 1;
@@ -324,6 +344,7 @@ test "gen limit: every route, batched: a stalled model ends the reply cleanly, f
         }.ok);
         sched.hold.store(false, .release);
         th.join();
+        joined = true;
         defer gpa.free(call.out);
         try testing.expectStringStartsWith(call.out, "HTTP/1.1 200");
         for (c.want) |w| testing.expect(has(call.out, w)) catch |e| {
@@ -431,6 +452,8 @@ test "gen limit: a reply decoding on the scheduler is cut mid-way, and its strea
     defer a.deinit();
     var call: Call = .{ .cfg = cfg, .req = try post(a.allocator(), "/v1/chat/completions", "{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":200,\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}]}") };
     const th = try std.Thread.spawn(.{}, Call.run, .{&call});
+    var joined = false;
+    defer if (!joined) stopAndJoin(sched, th);
     try until(sched, struct {
         fn ok(x: *Scheduler) bool {
             return x.waiting() == 1;
@@ -446,13 +469,25 @@ test "gen limit: a reply decoding on the scheduler is cut mid-way, and its strea
         if (made >= 5) break;
     } else return error.Timeout;
     _ = clock.fetchAdd(5000, .monotonic);
-    try until(t.?, cancelled);
+    // The ticket is cut only when a tick runs lane.run's limit check, which the
+    // connection thread polls between tokens: tick until it is cancelled.
+    {
+        const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
+        while (!cancelled(t.?)) {
+            if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
+            sched.pause();
+            _ = sched.tick();
+            sched.unpause();
+            std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+    }
     while (!call.done.load(.acquire)) {
         sched.pause();
         _ = sched.tick();
         sched.unpause();
     }
     th.join();
+    joined = true;
     defer alloc.free(call.out);
     try testing.expect(has(call.out, "\"finish_reason\":\"length\"") and has(call.out, "data: [DONE]"));
     const at = std.mem.indexOf(u8, call.out, "\"completion_tokens\":") orelse return error.NoUsage;

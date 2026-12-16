@@ -480,6 +480,8 @@ pub const Stats = struct {
     tree_rounds: u64 = 0,
     alt_wins: u64 = 0,
     head_trips: u64 = 0,
+    /// Rounds where spec_sel (fixed-depth/mix opt-in) verified fewer drafts than proposed.
+    sel_trimmed: u64 = 0,
 
     pub fn tokensPerRound(self: Stats) f64 {
         if (self.rounds == 0) return 0;

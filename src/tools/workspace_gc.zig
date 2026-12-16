@@ -149,6 +149,8 @@ test "sweep: old and over-cap stateless workspaces go, referenced and others sta
     }
     const keep = try sweep(std.testing.allocator, io, data, refs, nowS(io), max_age_s, 1 << 20);
     try std.testing.expectEqual(@as(usize, 0), keep.removed);
+    // Windows: sandbox_files sees no files (no openat; the sandbox is off), so no sizes for the cap
+    if (@import("builtin").os.tag == .windows) return;
     // written to in the last day: the cap leaves them, even 20 bytes over a 10-byte cap
     const fresh = try sweep(std.testing.allocator, io, data, refs, nowS(io), max_age_s, 10);
     try std.testing.expectEqual(@as(usize, 0), fresh.removed);

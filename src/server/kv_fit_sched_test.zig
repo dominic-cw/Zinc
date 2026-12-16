@@ -198,3 +198,51 @@ test "kv fit: a request refused for RAM reclaims an idle conversation and succee
     try testing.expect(s.reclaimed >= 1);
     try testing.expect(slots.evictions >= 1);
 }
+
+test "kv fit: a request the RAM share cannot hold is refused without evicting an idle conversation" {
+    var previous: libc.Sigaction = undefined;
+    _ = libc.sigaction(.PIPE, &.{ .handler = .{ .handler = libc.SIG.IGN }, .mask = std.mem.zeroes(libc.sigset_t), .flags = 0 }, &previous);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
+    const alloc = testing.allocator;
+    var tok = try tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    const pages = @import("../kv/pages.zig");
+    const saved = .{ kv_room.avail, kv_room.reply_horizon, kv_room.nvfp4_after, rb.current, pages.default_shift };
+    defer kv_room.avail, kv_room.reply_horizon, kv_room.nvfp4_after, rb.current, pages.default_shift = saved;
+    pages.default_shift = 2;
+    rb.current = null;
+    kv_room.reply_horizon = 32;
+    kv_room.nvfp4_after = std.math.maxInt(usize);
+    kv_room.avail = ample;
+    var slots = try Slots.init(alloc, &model, .{}, 2, std.math.maxInt(usize));
+    defer slots.deinit();
+    const s = try Scheduler.create(alloc, testing.io, &slots, .{ .chunk = 64 });
+    defer s.destroy();
+    try s.start();
+    const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 16, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+    const body1 = "{\"messages\":[{\"role\":\"user\",\"content\":\"abcdefghijklmnopqrstuvwxy\"}]}";
+    var got1: std.ArrayList(u8) = .empty;
+    defer got1.deinit(alloc);
+    try ask(cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ body1, &got1);
+    try testing.expectStringStartsWith(got1.items, "HTTP/1.1 200");
+    try testing.expect(slots.evictions == 0);
+    // the --ram share itself cannot hold this request beside a minimal reply:
+    // freeing other slots cannot raise the share (charge is 0 in this path),
+    // so reclaim must not evict the idle conversation and then refuse anyway
+    const body2 = "{\"messages\":[{\"role\":\"user\",\"content\":\"zyxwvutsrqponmlkjihgfedcb\"}]}";
+    const p2 = try http.promptIds(alloc, &tok, .openai, body2, .{});
+    defer p2.deinit(alloc);
+    const per = kv_room.tokenBytes(&model, .bf16) + kv_room.groupBytes(&model) / model.cfg.idx_group;
+    const floor = @min(@as(usize, 16), kv_room.replyFloor());
+    rb.current = .{ .total = 0, .fixed = 0, .experts = 0, .experts_file = 0, .hot_per_layer = 0, .ple = 0, .kv = (p2.ids.len + floor - 1) * per, .sessions = 0 };
+    var got2: std.ArrayList(u8) = .empty;
+    defer got2.deinit(alloc);
+    try ask(cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n" ++ body2, &got2);
+    try testing.expectStringStartsWith(got2.items, "HTTP/1.1 400");
+    try testing.expectEqual(@as(usize, 0), slots.evictions); // the idle conversation survived
+}

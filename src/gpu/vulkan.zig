@@ -410,6 +410,30 @@ test "ZINC_VK_PROF=2 splits mm shapes by rows x cols, not cols x n" {
     try std.testing.expect(any);
 }
 
+test "Vulkan chained device copies on the DMA queue keep order" {
+    const B = Backend;
+    if (!@import("../testkit.zig").gpuAllowed() or !B.init(0)) return error.SkipZigTest;
+    if (std.c.getenv("ZINC_VK_NO_XFERQ") != null) return error.SkipZigTest;
+    const N = 64;
+    const a = try nz(B.alloc(N));
+    defer B.free(a);
+    const b = try nz(B.alloc(N));
+    defer B.free(b);
+    const c = try nz(B.alloc(N));
+    defer B.free(c);
+    const s = B.createStream();
+    defer B.destroyStream(s);
+    var want: [N]u8 = undefined;
+    for (&want, 0..) |*v, i| v.* = @intCast(i + 1);
+    try B.upload(a, &want, s);
+    try B.copy(b, a, N, s); // b = a (first transfer in burst)
+    try B.copy(c, b, N, s); // c = b: reads what the previous copy wrote, at a different address
+    try B.syncStream(s);
+    var got: [N]u8 = undefined;
+    try B.download(&got, c, s);
+    try std.testing.expectEqualSlices(u8, &want, &got);
+}
+
 fn nz(p: DevPtr) !DevPtr {
     return if (p == 0) error.GpuOom else p;
 }

@@ -17,6 +17,42 @@ fn ample() ?u64 {
     return std.math.maxInt(u64) - 1;
 }
 
+/// Tick `s` until its first active ticket produced `want` (10 min wall bound; a
+/// fixed tick count expires on a loaded box before the connection thread files).
+fn tickProduced(s: *Scheduler, want: usize) !void {
+    const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
+    while (true) {
+        s.pause();
+        _ = s.tick();
+        const made = if (s.active.items.len > 0) s.active.items[0].produced else 0;
+        s.unpause();
+        if (made >= want) return;
+        if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+/// Tick `s` until both calls are done (10 min wall bound).
+fn tickBothDone(s: *Scheduler, a: *Call, b: *Call) !void {
+    const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
+    while (!(a.done.load(.acquire) and b.done.load(.acquire))) {
+        if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
+        s.pause();
+        _ = s.tick();
+        s.unpause();
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+/// Wait until `s.waiting()==want` (10 min wall bound), then report.
+fn waitWaiting(s: *Scheduler, want: usize) !void {
+    const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
+    while (s.waiting() != want) {
+        if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
+        std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+}
+
 fn chat(comptime content: []const u8, comptime max: []const u8) []const u8 {
     return "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"max_tokens\":" ++ max ++ ",\"messages\":[{\"role\":\"user\",\"content\":\"" ++ content ++ "\"}]}";
 }
@@ -217,24 +253,27 @@ test "kv budget (review-b11 F3): under a plan a newcomer that fits alone waits f
     var a: Call = .{ .cfg = cfg, .req = hdr ++ ba };
     var b: Call = .{ .cfg = cfg, .req = hdr ++ bb };
     const ta = try std.Thread.spawn(.{}, Call.run, .{&a});
-    while (s.waiting() != 1) std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+    var ja = false;
+    defer if (!ja) {
+        s.hold.store(false, .release);
+        ta.join();
+    };
+    try waitWaiting(s, 1);
     // A decodes a few tokens alone, then B arrives
-    for (0..100_000) |_| {
-        s.pause();
-        _ = s.tick();
-        const made = if (s.active.items.len > 0) s.active.items[0].produced else 0;
-        s.unpause();
-        if (made >= 3) break;
-    } else return error.Timeout;
+    try tickProduced(s, 3);
     const tb = try std.Thread.spawn(.{}, Call.run, .{&b});
-    while (s.waiting() != 1) std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
-    while (!(a.done.load(.acquire) and b.done.load(.acquire))) {
-        s.pause();
-        _ = s.tick();
-        s.unpause();
-    }
+    var jb = false;
+    defer if (!jb) {
+        s.hold.store(false, .release);
+        tb.join();
+    };
+    try waitWaiting(s, 1);
+    try tickBothDone(s, &a, &b);
+    s.hold.store(false, .release);
     ta.join();
+    ja = true;
     tb.join();
+    jb = true;
     defer testing.allocator.free(a.out);
     defer testing.allocator.free(b.out);
     errdefer std.debug.print("review-b11 repro: A {d} tokens, B {d} tokens (B fits alone with {d} to spare)\n", .{ a.tokens() catch 0, b.tokens() catch 0, pa.ids.len - 4 - 40 });
@@ -275,26 +314,28 @@ test "keepalive flag on: a request queued for memory past the wait bound still g
     var a: Call = .{ .cfg = cfg, .req = hdr ++ body };
     var b: Call = .{ .cfg = cfg, .req = hdr ++ body };
     const ta = try Thread.spawn(.{}, Call.run, .{&a});
-    while (s.waiting() != 1) std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+    var ja = false;
+    defer if (!ja) {
+        s.hold.store(false, .release);
+        ta.join();
+    };
+    try waitWaiting(s, 1);
     // A alone: tick until it is admitted and producing
-    for (0..100_000) |_| {
-        s.pause();
-        _ = s.tick();
-        const made = if (s.active.items.len > 0) s.active.items[0].produced else 0;
-        s.unpause();
-        if (made >= 3) break;
-    } else return error.Timeout;
+    try tickProduced(s, 3);
     const tb = try Thread.spawn(.{}, Call.run, .{&b});
-    while (s.waiting() != 1) std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
+    var jb = false;
+    defer if (!jb) {
+        s.hold.store(false, .release);
+        tb.join();
+    };
+    try waitWaiting(s, 1);
     // B waits for memory beside A; its 10 ms bound passes while A is held mid-reply
-    while (!(a.done.load(.acquire) and b.done.load(.acquire))) {
-        s.pause();
-        _ = s.tick();
-        s.unpause();
-        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
-    }
+    try tickBothDone(s, &a, &b);
+    s.hold.store(false, .release);
     ta.join();
+    ja = true;
     tb.join();
+    jb = true;
     defer testing.allocator.free(a.out);
     defer testing.allocator.free(b.out);
     try testing.expectStringStartsWith(b.out, "HTTP/1.1 503");

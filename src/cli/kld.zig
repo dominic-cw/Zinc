@@ -39,7 +39,8 @@ const usage =
     \\  for a 0.005 delta; 0 = every row in the reference). Env candidates share one
     \\  experts file (--experts, or the package's) and differ only in the named switch.
     \\  --env-a is also accepted as --kv-a (ZINC_KV); the switches honoured between
-    \\  candidates are ZINC_KV and ZINC_PLE_CODEC (bf16|q8|q8g128|q4, on BF16 rows).
+    \\  candidates are ZINC_KV, ZINC_PLE_CODEC (bf16|q8|q8g128|q4, on BF16 rows)
+    \\  and ZINC_QCH (0|1: the correction head beside the experts, off|on).
     \\  Any other NAME is refused -- it is read at load, so it would score one model twice.
     \\  --experts-a/b also take `none`: the BF16 experts (raw checkpoint only).
     \\  --bf16-layer L,... (paired only): those layers' routed experts run BF16 in
@@ -619,8 +620,8 @@ fn runWithResult(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, a
         const s = spec orelse continue;
         const eq = std.mem.indexOfScalar(u8, s, '=') orelse return bad(out);
         const name = s[0..eq];
-        if (!std.mem.eql(u8, name, "ZINC_KV") and !std.mem.eql(u8, name, "ZINC_PLE_CODEC")) {
-            try out.print("zn kld: --env-a/--env-b '{s}' is read at load, not between candidates (it would score one model twice); honoured: ZINC_KV, ZINC_PLE_CODEC. For the trunk tier use two --gpu runs with ZINC_GPU_WEIGHTS=bf16|q8 (docs/04 attribution)\n", .{name});
+        if (!std.mem.eql(u8, name, "ZINC_KV") and !std.mem.eql(u8, name, "ZINC_PLE_CODEC") and !std.mem.eql(u8, name, "ZINC_QCH")) {
+            try out.print("zn kld: --env-a/--env-b '{s}' is read at load, not between candidates (it would score one model twice); honoured: ZINC_KV, ZINC_PLE_CODEC, ZINC_QCH. For the trunk tier use two --gpu runs with ZINC_GPU_WEIGHTS=bf16|q8 (docs/04 attribution)\n", .{name});
             return bad(out);
         }
         if (std.mem.eql(u8, name, "ZINC_PLE_CODEC")) {

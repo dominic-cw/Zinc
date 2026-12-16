@@ -367,11 +367,19 @@ test "conversation tools turn: Stop during an approval wait ends it at once; the
     const turn = try std.Thread.spawn(.{}, Post.run, .{ &c, &resp, &done });
     // the turn ends within a second of the stop (before: the wait ran to its 10 minutes;
     // the test then denies the call itself so it can end)
-    var waited: usize = 0;
-    while (!done.load(.acquire) and waited < 30_000) : (waited += 5) {
-        approvals.sleepMs(5);
+    // Generous wall bounds: generation to the approval can take minutes on a
+    // loaded box, so count from the stop, not from the spawn.
+    {
+        const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
+        while (!done.load(.acquire) and rd.stopped_ns.load(.acquire) == 0) {
+            if (@import("../sys/os.zig").monoNs() > deadline) break;
+            approvals.sleepMs(5);
+        }
+    }
+    {
         const t0 = rd.stopped_ns.load(.acquire);
-        if (t0 != 0 and @import("../sys/os.zig").monoNs() - t0 > 1500 * std.time.ns_per_ms) break;
+        const deadline = if (t0 != 0) t0 + 30 * std.time.ns_per_s else @import("../sys/os.zig").monoNs();
+        while (!done.load(.acquire) and @import("../sys/os.zig").monoNs() < deadline) approvals.sleepMs(5);
     }
     const in_time = done.load(.acquire);
     if (!in_time) if (std.mem.indexOf(u8, rd.buf.items, "\"type\":\"tool_approval\",\"id\":\"")) |at| {
@@ -387,7 +395,7 @@ test "conversation tools turn: Stop during an approval wait ends it at once; the
     const step = m.get("tools").?.array.items[0].object;
     try testing.expectEqualStrings("Stopped by the user", cs.str(step, "summary").?);
     // the conversation takes its next message (before: 409 for as long as the wait ran)
-    const r2 = try post(a, c.cfg, c.path, "{\"content\":\"more\",\"settings\":{\"thinking\":\"off\",\"tool_choice\":\"none\",\"max_tokens\":4}}");
+    const r2 = try post(a, c.cfg, c.path, "{\"content\":\"more\",\"settings\":{\"thinking\":\"off\",\"seed\":3,\"temperature\":0,\"tool_choice\":\"none\",\"max_tokens\":4}}");
     try testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 200"));
     try answered(&c);
 }

@@ -188,7 +188,9 @@ pub fn summary(r: hist.Record, path: []const u8, out: *std.Io.Writer) !void {
     try out.print("machine: {s}, {s} ({d} threads), GPU {s}, governor {s}\n", .{ r.host, r.cpu, r.cpus, if (r.gpu.len > 0) r.gpu else "none", r.governor });
     try out.print("start: RAM {d:.1} of {d:.1} GiB available, swap used {d:.1} GiB, load {d:.1}", .{ g(r.ram_avail), g(r.ram_total), g(r.swap_used), r.load_start });
     if (r.vram_free) |v| try out.print(", VRAM free {d:.2} GiB", .{g(v)});
+    if (r.vram_total) |t| if (r.vram_free != null) try out.print(" of {d:.2} GiB total ({d:.2} GiB held by other processes)", .{ g(t), g(r.vram_other) });
     try out.print("\nexperts: {s} {s}\nplan: {s}\n", .{ r.experts, r.experts_path, r.plan });
+    if (r.vram_total != null) try out.print("placement achieved: trunk {d:.2} GiB fits={} mirror {d}K tokens, MTP {d:.2} GiB, expert cache {d:.2} GiB (at total: trunk {d:.2} GiB fits={} mirror {d}K, MTP {d:.2} GiB)\n", .{ g(r.placed_trunk_bytes), r.placed_trunk_fits, r.placed_mirror_cap / 1024, g(r.placed_mtp_bytes), g(r.placed_experts_bytes), g(r.full_trunk_bytes), r.full_trunk_fits, r.full_mirror_cap / 1024, g(r.full_mtp_bytes) });
     for (r.env) |e| try out.print("env: {s}\n", .{e});
     try out.print("suite: {d}-token short prompt, {d}-token long prompt, {d} tokens decoded, {d} repeats, {d} threads\n", .{ r.short_tokens, r.long_tokens, r.decode_tokens, r.repeats, r.threads });
     try stat(out, "decode short", r.decode_short);

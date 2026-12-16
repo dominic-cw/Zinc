@@ -47,7 +47,7 @@ pub var bf_tc_off = false;
 /// path stays the default so default numerics are unchanged). ZINC_MM_Q4TC=0 also disables.
 var q4tc_off = true;
 /// ZINC_MM_Q6TC=0: disable direct q6g x q8 TC GEMM (A/B).
-var q6tc_off = false;
+pub var q6tc_off = false;
 /// Fused prefill hyper-up mix TC kernel: opt-in ZINC_HC_PF=1 (default off, same reason:
 /// its reduction order differs from mmDev+k_mix_qn, so default prefill logits stay put).
 var hcpf_off = true;
@@ -216,6 +216,7 @@ pub const Gpu = struct {
     k_q6_80_off: bool = false,
     k_hcpf: ?hal.Func = null, // mm_hc_up_mix_tc80 (fused prefill hyper-up+mix)
     k_hcpf_off: bool = false,
+    dropping_graphs: bool = false, // re-entry guard for dropGraphs (a free inside it)
 
     /// A resident matrix. Int8 ones have narrower rows on the device than on the host, so a
     /// row view maps by row index.
@@ -288,6 +289,13 @@ pub const Gpu = struct {
         self.spec.max_rw = if (libc.getenv("ZINC_MVS_RW")) |v| std.fmt.parseInt(u16, std.mem.span(v), 10) catch 2 else 2;
         self.ktInit();
         self.loadTune();
+        if (hal.vulkan()) {
+            if (!graph_hook_done) {
+                graph_hook_done = true;
+                hal.Backend.onGraphInvalidate(&dropLiveGraphs);
+            }
+            liveAdd(self);
+        }
         return self;
     }
 
@@ -918,6 +926,7 @@ pub const Gpu = struct {
     }
 
     pub fn deinit(self: *Gpu) void {
+        if (hal.vulkan()) liveRemove(self); // (frees below must not re-enter dropping this Gpu)
         self.ktSave();
         if (self.kt_loaded) {
             if (self.kt_file.entries.len > 0) self.gpa.free(self.kt_file.entries);
@@ -1489,8 +1498,57 @@ pub const Gpu = struct {
         return d;
     }
 
-    pub fn freeDev(_: *Gpu, d: hal.DevPtr) void {
+    pub fn freeDev(self: *Gpu, d: hal.DevPtr) void {
+        self.dropGraphs();
         B.free(d);
+    }
+
+    /// Forget every recorded graph: a buffer free may recycle its address for a different
+    /// allocation, and a replay would write the old buffer's address. Next step re-records.
+    /// Vulkan only: CUDA graphs are addressed by kernels, not baked buffer addresses alone,
+    /// and main's CUDA path must not change.
+    pub fn dropGraphs(self: *Gpu) void {
+        if (!hal.vulkan() or self.dropping_graphs) return;
+        self.dropping_graphs = true;
+        defer self.dropping_graphs = false;
+        self.segAbort();
+        for (self.segs.items) |sg| B.graphDestroy(sg.exec);
+        self.segs.clearRetainingCapacity();
+    }
+
+    // Every live Vulkan Gpu (fixed table, mutex-guarded): a free on any thread drops
+    // every graph that baked the freed address. Registered at the end of a successful
+    // init, so a failed init leaves no dangling entry (and needs none: it has no graphs).
+    var graph_hook_done = false;
+    var live_mu: std.atomic.Mutex = .unlocked;
+    var live_items: [8]?*Gpu = @splat(null);
+    fn liveLock() void {
+        while (!live_mu.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn liveAdd(g: *Gpu) void {
+        liveLock();
+        defer live_mu.unlock();
+        for (&live_items) |*it| if (it.* == null) {
+            it.* = g;
+            return;
+        };
+    }
+    fn liveRemove(g: *Gpu) void {
+        liveLock();
+        defer live_mu.unlock();
+        for (&live_items) |*it| if (it.* == g) {
+            it.* = null;
+            return;
+        };
+    }
+    fn dropLiveGraphs() void {
+        var snapshot: [8]?*Gpu = undefined;
+        {
+            liveLock();
+            defer live_mu.unlock();
+            snapshot = live_items;
+        }
+        for (&snapshot) |*it| if (it.*) |g| g.dropGraphs();
     }
 
     /// Host -> VRAM, ordered on the stream.
@@ -2939,6 +2997,8 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
             "mmb_q8q8"
         else if (std.mem.eql(u8, name, "mm_q4q8_tc") or std.mem.eql(u8, name, "mm_q4q8_tc64") or std.mem.eql(u8, name, "mm_q6q8_tc") or std.mem.eql(u8, name, "mm_q6q8_tc64"))
             "mm_q8q8"
+        else if (std.mem.startsWith(u8, name, "k_xpf_gu4_res"))
+            "k_xpf_gu_res"
         else
             name;
         const want = ptxParams(ptx, twin_name) orelse ptxParams(ptx80, twin_name) orelse

@@ -747,12 +747,12 @@ extern "C" __global__ void __launch_bounds__(128) k_gdn_head_n128(float *S_all, 
 }
 
 // State-only GDN commit for dk = 128, dv <= 128 (verify_dev.keep): 2 blocks of 64 threads per
-// head, inline K L2-norm matching k_l2norm_n bit for bit, skips q/o/z/normw/o_all.
+// head over the k_l2norm_n-normalized k, skips q/o/z/normw/o_all.
 extern "C" __global__ void __launch_bounds__(64) k_gdn_keep_n128(float *S_all, const float *qkv, unsigned cd, unsigned key_dim,
                                                                  const float *a, const float *b, const float *a_exp,
                                                                  const float *dt_bias, unsigned dv, unsigned rep,
                                                                  unsigned nv, unsigned n) {
-    __shared__ float sk[128], sw[4];
+    __shared__ float sk[128];
     unsigned h = blockIdx.x >> 1, half = blockIdx.x & 1u, tid = threadIdx.x;
     unsigned j = half * 64u + tid;
     float *S = S_all + (size_t)h * 128 * dv;
@@ -762,20 +762,9 @@ extern "C" __global__ void __launch_bounds__(64) k_gdn_keep_n128(float *S_all, c
     unsigned ko = key_dim + (h / rep) * 128u;
     for (unsigned t = 0; t < n; t++) {
         const float *row = qkv + (size_t)t * cd;
-        float k0 = row[ko + tid], k1 = row[ko + 64u + tid];
-        float s0 = warpSum(k0 * k0), s1 = warpSum(k1 * k1);
-        if ((tid & 31u) == 0u) {
-            sw[tid >> 5] = s0;
-            sw[2u + (tid >> 5)] = s1;
-        }
         __syncthreads();
-        float s = tid < 4u ? sw[tid] : 0.f;
-        if (tid < 32u) s = warpSum(s);
-        if (tid == 0u) sw[0] = s;
-        __syncthreads();
-        float inv_k = rsqrtf(sw[0] + 1e-6f);
-        sk[tid] = k0 * inv_k;
-        sk[64u + tid] = k1 * inv_k;
+        sk[tid] = row[ko + tid];
+        sk[64u + tid] = row[ko + 64u + tid];
         __syncthreads();
         float ax = a[(size_t)t * nv + h] + dt_bias[h];
         float sp = ax > 20.f ? ax : log1pf(__expf(ax));
@@ -1478,11 +1467,11 @@ __device__ __forceinline__ void normQ(const float *g, const float *ww, float *ou
 
 // k_group_rms then k_quant_x in one launch: 1024 threads a group.
 extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x, const float *w, float *out, signed char *xq, float *xs,
-                                                                 unsigned group, float eps, unsigned wmod) {
+                                                                 unsigned group, float eps, unsigned wmod, unsigned fast) {
     size_t o = (size_t)blockIdx.x * group;
     const float *g = x + o;
     const float *ww = w + (size_t)(blockIdx.x % wmod) * group;
-    if (group == 2048) {
+    if (fast != 0 && group == 2048) {
         unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
         float v0 = g[i0], v1 = g[i1];
@@ -1507,11 +1496,11 @@ extern "C" __global__ void __launch_bounds__(1024) k_group_rms_q(const float *x,
 // each, w per stream): the end of one block and the next one's norm in one launch.
 extern "C" __global__ void __launch_bounds__(1024) k_add_rms_q(float *streams, const float *y, const float *shy, const float *scale,
                                                                const float *raw, const float *w, float *out, signed char *xq,
-                                                               float *xs, unsigned group, float eps, unsigned hc) {
+                                                               float *xs, unsigned group, float eps, unsigned hc, unsigned fast) {
     size_t o = (size_t)blockIdx.x * group;
     float *g = streams + o;
     float f = 2.f * sigm(raw[blockIdx.x] / hc), sg = shy ? sigm(scale[0]) : 0.f;
-    if (group == 2048) {
+    if (fast != 0 && group == 2048) {
         unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
         float v0 = g[i0] + f * (shy ? y[i0] + sg * shy[i0] : y[i0]);
@@ -1545,14 +1534,14 @@ extern "C" __global__ void __launch_bounds__(1024) k_add_rms_q(float *streams, c
 // grid = (hc * n, 1, 1), block = (1024, 1, 1); inj holds activated 2*sigmoid(raw/hc).
 extern "C" __global__ void __launch_bounds__(1024) k_inject_rms_q(float *streams, const float *y, const float *shy, const float *scale,
                                                                   const float *inj, const float *w, float *out, signed char *xq,
-                                                                  float *xs, unsigned group, float eps, unsigned hc) {
+                                                                  float *xs, unsigned group, float eps, unsigned hc, unsigned fast) {
     unsigned b = blockIdx.x, t = b / hc, s = b % hc;
     size_t o = (size_t)b * group;
     float *g = streams + o;
     const float *yt = y + (size_t)t * group;
     const float *shyt = shy ? shy + (size_t)t * group : nullptr;
     float f = inj[b], sg = shyt ? sigm(scale[t]) : 0.f;
-    if (group == 2048) {
+    if (fast != 0 && group == 2048) {
         unsigned wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         unsigned i0 = wp * 64 + lane, i1 = i0 + 32;
         float v0 = g[i0] + f * (shyt ? yt[i0] + sg * shyt[i0] : yt[i0]);
@@ -3586,11 +3575,15 @@ __device__ void ad_prep_n_impl(float *proj, float *q, void *K, void *V, void *gr
     unsigned D, unsigned gsz, float eps, unsigned rb, unsigned n, unsigned pw, unsigned mw, unsigned sw) {
     unsigned b = blockIdx.x, t = blockIdx.y;
     if (b < nh + nkv + ih) {
+        // Non-tail blocks: ad_prep's tail branch (b >= nh+nkv+ih) is not taken, so
+        // the shared tail/groups are untouched here -- safe to fan out over tokens.
         ad_prep<NV4, F8, I8>(proj + (size_t)t * pw, q + (size_t)t * nh * hd, K, V, groups, tail, stage + (size_t)t * sw,
             metas + (size_t)t * mw, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
         return;
     }
-    if (t != 0) return; // sequential tail accumulation across the segment's n tokens
+    // Tail block: token t == 0 runs the whole chain sequentially (the tail sum is
+    // order-dependent); other tokens' tail blocks must not touch the shared tail.
+    if (t != 0) return;
     for (unsigned tt = 0; tt < n; tt++) {
         ad_prep<NV4, F8, I8>(proj + (size_t)tt * pw, q + (size_t)tt * nh * hd, K, V, groups, tail,
             stage + (size_t)tt * sw, metas + (size_t)tt * mw, norms, nh, nkv, hd, rot, ih, D, gsz, eps, rb);
@@ -4624,53 +4617,6 @@ __device__ __forceinline__ void ple_core_impl(float *streams, float *key, const 
     const unsigned s = blockIdx.x;
     const unsigned base = s * H;
     const unsigned H4 = H * hc;
-    if (H <= 2048 && blockDim.x == 1024) {
-        const unsigned i0 = threadIdx.x, i1 = threadIdx.x + 1024;
-        const float k0 = i0 < H ? key[base + i0] : 0.f;
-        const float k1 = i1 < H ? key[base + i1] : 0.f;
-        const float q0 = i0 < H ? streams[base + i0] : 0.f;
-        const float q1 = i1 < H ? streams[base + i1] : 0.f;
-        const float inv_k = 1.0f / sqrtf(blockSum(k0 * k0 + k1 * k1) / (float)H + eps);
-        const float inv_q = 1.0f / sqrtf(blockSum(q0 * q0 + q1 * q1) / (float)H + eps);
-        const float kn0 = i0 < H ? k0 * inv_k * key1p[base + i0] : 0.f;
-        const float kn1 = i1 < H ? k1 * inv_k * key1p[base + i1] : 0.f;
-        const float qn0 = i0 < H ? q0 * inv_q * query1p[base + i0] : 0.f;
-        const float qn1 = i1 < H ? q1 * inv_q * query1p[base + i1] : 0.f;
-        float gate = blockSum(kn0 * qn0 + kn1 * qn1) * (1.0f / sqrtf((float)H));
-        const float mag = sqrtf(fmaxf(fabsf(gate), 1e-6f));
-        gate = gate > 0.f ? mag : (gate < 0.f ? -mag : 0.f);
-        const float sg = 1.0f / (1.0f + expf(-gate));
-        const float gv0 = i0 < H ? sg * value[i0] : 0.f;
-        const float gv1 = i1 < H ? sg * value[i1] : 0.f;
-        const float inv_c = 1.0f / sqrtf(blockSum(gv0 * gv0 + gv1 * gv1) / (float)H + eps);
-        if (i0 < H) {
-            const unsigned ch = base + i0;
-            const float c0 = gv0 * inv_c * conv1p[ch];
-            float acc = convw[ch * K + K - 1] * c0;
-            for (unsigned k = 0; k + 1 < K; k++) {
-                const unsigned age = (K - 1 - k) * dil;
-                const unsigned slot = (pos + frames - age) % frames;
-                acc += convw[ch * K + k] * ring[(size_t)slot * H4 + ch];
-            }
-            const float sil = acc * (1.0f / (1.0f + expf(-acc)));
-            streams[ch] = q0 + gv0 + sil;
-            ring[(size_t)pos * H4 + ch] = c0;
-        }
-        if (i1 < H) {
-            const unsigned ch = base + i1;
-            const float c1 = gv1 * inv_c * conv1p[ch];
-            float acc = convw[ch * K + K - 1] * c1;
-            for (unsigned k = 0; k + 1 < K; k++) {
-                const unsigned age = (K - 1 - k) * dil;
-                const unsigned slot = (pos + frames - age) % frames;
-                acc += convw[ch * K + k] * ring[(size_t)slot * H4 + ch];
-            }
-            const float sil = acc * (1.0f / (1.0f + expf(-acc)));
-            streams[ch] = q1 + gv1 + sil;
-            ring[(size_t)pos * H4 + ch] = c1;
-        }
-        return;
-    }
     float ss = 0.f;
     for (unsigned i = threadIdx.x; i < H; i += blockDim.x) ss += key[base + i] * key[base + i];
     float inv = 1.0f / sqrtf(blockSum(ss) / (float)H + eps);

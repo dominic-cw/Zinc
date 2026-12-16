@@ -10,7 +10,8 @@ const hal = @import("../gpu/hal.zig");
 const Model = @import("model.zig").Model;
 const State = @import("state.zig").State;
 const Hyper = @import("hyper.zig").Hyper;
-const Dev = @import("devstep.zig").Dev;
+const devstep = @import("devstep.zig");
+const Dev = devstep.Dev;
 const prefill = @import("prefill.zig");
 const hyper = @import("hyper.zig");
 const attn = @import("attn.zig");
@@ -157,7 +158,7 @@ pub fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usiz
         var xs = q.xs;
         if (pending) |pj| {
             if (!hal.metal) {
-                if (H == 2048 and hc == 4 and !inj_rms4_off) {
+                if (H == 2048 and hc == 4 and injRms4Enabled()) {
                     const aligned32 = streams % 32 == 0 and pj.y % 32 == 0 and (pj.shy == 0 or pj.shy % 32 == 0) and nrm % 32 == 0 and normed % 32 == 0 and xq % 8 == 0;
                     if (aligned32 and gpu.mod120 != null and !d.k_inj_rms_q4_120_off) {
                         if (d.k_inj_rms_q4_120 == null) {
@@ -198,14 +199,16 @@ pub fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usiz
                     var pshy = pj.shy;
                     var psc = pj.scale;
                     var pinj = b.inj;
-                    var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
+                    var fast: u32 = @intFromBool(devstep.rms2048);
+                    var p1 = [_]?*anyopaque{ &streams, &py, &pshy, &psc, &pinj, &nrm, &normed, &xq, &xs, &H, &eps, &hc, &fast };
                     try gpu.launch(kf, .{ hc * nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
                     return preAfterNorm(d, b, c, h, n, with_inject);
                 }
             }
             try finishPending(d, b, c, n, pj);
         }
-        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
+        var fast: u32 = @intFromBool(devstep.rms2048);
+        var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &H, &eps, &hc, &fast };
         try gpu.launch(d.k.rms_q, .{ hc * nn, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
     } else {
         if (pending) |pj| try finishPending(d, b, c, n, pj);
@@ -300,9 +303,20 @@ pub fn inject(d: *Dev, b: *Bufs, c: anytype, n: usize) !void {
     try d.gpu.launch(d.k.inject, grid(H * hc * nn), .{ 256, 1, 1 }, 0, &p);
 }
 
+/// A caller's own first-layer input for a one-layer decoder (mtp_feed.zig): `streams` in VRAM
+/// ([tokens][hc H] f32) in place of the tokens' embeddings; `iq` gets the layer's index rows
+/// ([tokens][(idx_heads + 1) idx_head_dim]) as the trunk multiplied them, before any prep.
+pub const Input = struct { streams: Ptr, iq: []f32 };
+
 /// Feed `tokens` into st through the GPU-resident trunk (same result as prefill.run). The
 /// chunk's streams come down anyway (for the last row): a sink reads them, no extra copy.
 pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize, sink: ?prefill.Sink) !void {
+    return runFrom(m, st, d, tokens, per_in, sink, null);
+}
+
+/// run, from `input`'s streams if set. May run inside another model's run (its sink).
+pub fn runFrom(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: usize, sink: ?prefill.Sink, input: ?Input) !void {
+    std.debug.assert(input == null or m.layers.len == 1);
     const rt = @import("route_trace.zig");
     const was = rt.prefill;
     rt.prefill = true;
@@ -315,7 +329,6 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const t_setup = ttft.now();
     split_off = if (libc.getenv("ZINC_PF_SPLIT")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     route_off = if (libc.getenv("ZINC_PF_ROUTE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
-    inj_rms4_off = if (libc.getenv("ZINC_INJ_RMS4")) |v| !std.mem.eql(u8, std.mem.span(v), "1") else true;
     embed_gpu_off = if (libc.getenv("ZINC_PF_EMBED_GPU")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     const prof0 = Prof.take(st, gpu);
     defer Prof.take(st, gpu).since(prof0);
@@ -323,8 +336,9 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
     const graphs = gpu.graphs_on;
     gpu.graphs_on = false; // chunk sizes vary
     defer gpu.graphs_on = graphs;
+    const bf_tc = gpu.bf_tc; // (set already inside another run)
     gpu.bf_tc = true; // a bf16 trunk's GEMMs on the tensor cores
-    defer gpu.bf_tc = false;
+    defer gpu.bf_tc = bf_tc;
     // decode's attention mirror is rebuilt from the host after every prefill (push marks it
     // stale): a long prompt takes its VRAM meanwhile (~300 MB at 11K tokens)
     if (tokens.len >= 1024) if (d.ad) |a| a.dropMirror();
@@ -487,7 +501,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
         const chunk = tokens[done..@min(tokens.len, done + per)];
         const n = chunk.len;
         const p0 = st.pos;
-        try embedToGpu(d, st, m.embed, chunk, p0, ch.streams, b.x, b.streams, H, c.hc_count);
+        if (input) |in| try gpu.copy(b.streams, in.streams + done * H4 * 4, n * H4) else try embedToGpu(d, st, m.embed, chunk, p0, ch.streams, b.x, b.streams, H, c.hc_count);
         if (st.taps) |tp| try tp.ensureDev(gpu, n, c.hc_count);
         pp.mark(.embed);
         const gpu_prep = pfa != null and pfs != null and attn.batched(n) and !st.kv_f32 and st.kv_codec != .int8 and pfa.?.canGpuPrep() and pfs.?.canGpuPrep(c.rotary_dim);
@@ -531,6 +545,7 @@ pub fn run(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in: us
                 .indexed_attention => {
                     const a = &layer.attn.?;
                     try gpu.mmDevEach(&.{ a.q, a.k, a.v, a.idx }, n, b.x, &.{ b.pq, b.pk, b.pv, b.pi });
+                    if (input) |in| try gpu.get(in.iq[done * idn ..][0 .. n * idn], b.pi);
                     pp.mark(.attn_mm);
                     const on_dev = pfa != null and pfa.?.has(li) and attn.batched(n);
                     const gsel = pfs != null and attn.batched(n);
@@ -889,9 +904,14 @@ pub var lend_min: usize = 1024;
 var split_off = false;
 /// ZINC_PF_ROUTE=0: streamed experts' routing on the CPU from the logits (A/B).
 var route_off = false;
-/// 4-stream fused inject-RMS: opt-in ZINC_INJ_RMS4=1 (default off: its RMS reduction and
-/// per-128 quant groups differ from k_inject_rms_q's, so default numerics stay put).
-var inj_rms4_off = true;
+/// ZINC_INJ_RMS4=1 opt-in: k_inject_rms_q4 (and its sm_120 twin) sum in a different
+/// order than the loop path, so both stay off until the env asks for them. preAdd reads
+/// injRms4Enabled() directly: round/batch calls never set inj_rms4_off, and its stale
+/// false default let them run the fast kernels whatever the env said.
+pub fn injRms4Enabled() bool {
+    const v = libc.getenv("ZINC_INJ_RMS4") orelse return false;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
 /// ZINC_PF_EMBED_GPU=0: disable compact GPU embed expand (A/B).
 var embed_gpu_off = false;
 
@@ -1111,7 +1131,7 @@ fn resCount(m: *const Model, d: *const Dev) usize {
     const c = &m.cfg;
     var n: usize = 0;
     for (m.layers, 0..) |*l, li| {
-        if (xc_.resident(li) and xpf.layerEligible(l.moe.bp, c.num_experts, c.hidden_size, c.moe_inter)) n += 1;
+        if (xc_.resident(li) and xpf.resEligible(l.moe.bp, c.num_experts, c.hidden_size, c.moe_inter)) n += 1;
     }
     return n;
 }

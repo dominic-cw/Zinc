@@ -39,6 +39,7 @@ pub const Verify = struct {
     ch: prefill.Chunk = undefined, // host rows: x, experts, PLE, the CPU attention core
     hproj: []f32 = &.{}, // [cap][pw] the projections, for the CPU core
     owned: std.ArrayList(Ptr) = .empty,
+    pinned: [3]hal.HostRing = .{ .{}, .{}, .{} }, // ch.streams, ch.xs, ch.mb.logits: pinned (handoff when a slot is free)
     prof: round_dev.Prof = .{},
     rx: round_x.Scratch = undefined, // the routed experts' device rows
     p0: usize = 0,
@@ -88,6 +89,27 @@ pub const Verify = struct {
         v.proj = try v.alloc(d, cap * pw);
         v.hproj = try a.alloc(f32, cap * pw);
         v.ch = try prefill.Chunk.init(a, m, cap);
+        // the buffers the round downloads into (streams, router x + logits) page-locked:
+        // a get then waits on a flag (or skips the pre-sync) instead of two stream syncs
+        // through pageable staging, every layer of every round. Values are the same bits.
+        const H4 = c.hidden_size * c.hc_count;
+        const pin = struct {
+            fn f(aa: std.mem.Allocator, ring: *hal.HostRing, n: usize) ![]f32 {
+                if (hal.Backend.allocHostRing(n * 4)) |r| {
+                    ring.* = r;
+                    const p: [*]f32 = @ptrCast(@alignCast(r.host_ptr.?));
+                    return p[0..n];
+                } else |_| return aa.alloc(f32, n); // the arena's, freed with it
+            }
+        }.f;
+        v.ch.streams = try pin(a, &v.pinned[0], cap * H4);
+        v.ch.xs = try pin(a, &v.pinned[1], cap * c.hidden_size);
+        v.ch.mb.logits = try pin(a, &v.pinned[2], cap * c.num_experts);
+        // xs and logits map (their gets fit handoff.max_n at any round size); streams
+        // stays unmapped: n*H4 passes max_n for n >= 2 at real widths, so a slot there
+        // would never engage, and slots are scarce (copy path still skips the pre-sync)
+        d.gpu.hand.map(v.pinned[1]);
+        d.gpu.hand.map(v.pinned[2]);
         v.rx = try round_x.Scratch.make(v, d, a, c.hidden_size, cap);
         return v;
     }
@@ -100,6 +122,10 @@ pub const Verify = struct {
     }
 
     pub fn deinit(v: *Verify, d: *Dev) void {
+        for (&v.pinned) |*r| {
+            d.gpu.hand.unmap(r.*);
+            if (r.host_ptr != null) hal.Backend.freeHostRing(r);
+        }
         for (v.owned.items) |p| d.gpu.freeDev(p);
         v.owned.deinit(d.gpa);
         v.arena.deinit();

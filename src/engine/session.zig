@@ -86,8 +86,10 @@ pub const Session = struct {
     lookup: ?spec.Lookup = null,
     spec_stats: spec.Stats = .{},
     spec_depth: spec.Depth = .{}, // the conversation's (Options.adapt)
-    spec_sel: ?*spec_sel.Sel = null, // drafts chosen by expert cost (with adapt)
+    spec_sel: ?*spec_sel.Sel = null, // drafts chosen by expert cost (with adapt, or opt-in)
     spec_sel_tried: bool = false,
+    sel_fixed: ?*spec_sel.Sel = null, // expert pricing where Depth does not govern depth
+    sel_fixed_tried: bool = false,
     /// CLI-only timing, enabled after the initial sample.
     decode_profile: ?*model_zig.DecodeProfile = null,
     prefix_reuses: u64 = 0,
@@ -178,6 +180,7 @@ pub const Session = struct {
         self.snap_tokens.deinit(self.gpa);
         if (self.lookup) |*lookup| lookup.deinit();
         if (self.spec_sel) |s| s.destroy();
+        if (self.sel_fixed) |s| s.destroy();
         self.history.deinit(self.gpa);
         self.img_hashes.deinit(self.gpa);
         self.st.routes = null;
@@ -1054,17 +1057,32 @@ pub const Session = struct {
                 k = alt.len;
                 alt = &.{};
             }
-            // drafts priced by the experts they add (spec_pick): fewer, or the second alone
+            // drafts priced by the experts they add (spec_pick): fewer, or the second alone.
+            // Adaptive rounds already ran it; fixed-depth and mix rounds opt in through
+            // ZINC_SPEC_EVICT (on by default, =0 off) on a second Sel that also learns
+            // routing for Depth's calibration (its rows end below).
             var drafted = proposed; // the first drafter's drafts verified (its score's count)
-            const sel = if (options.adapt and options.mix == null and forced.len == 0 and self.constraint == null) self.specSel() else null; // a mix plans its own rounds
+            const sel = if (forced.len == 0 and self.constraint == null) blk: {
+                if (options.adapt and options.mix == null) break :blk self.specSel();
+                if (spec_sel.Sel.onSetup()) break :blk self.selFixed(); // fixed-depth and mix rounds
+                break :blk null;
+            } else null;
             const prev = if (history_len > 0) self.history.items[history_len - 1] else last;
             if (sel) |s| {
+                const was_k = k;
+                const was_kb = alt.len;
                 const a = s.apply(&self.spec_depth, &self.st, prev, last, out, k, alt, own, conf);
+                const cut = a.k < was_k or a.kb < was_kb;
+                if (cut) self.spec_stats.sel_trimmed += 1;
                 k = a.k;
                 alt = alt[0..a.kb];
                 if (a.own < own.len) {
                     own = own[0..a.own];
                     drafted = a.own;
+                }
+                if (options.mix) |mx| {
+                    if (cut) mx.trimmed += 1;
+                    mx.syncPlan(a.k, a.kb, a.swapped);
                 }
                 s.begin(&self.st, prev, last, out[0..k], alt, a.guess);
             }
@@ -1167,6 +1185,13 @@ pub const Session = struct {
         if (!self.spec_sel_tried) self.spec_sel = spec_sel.Sel.create(self.gpa, self.model);
         self.spec_sel_tried = true;
         return self.spec_sel;
+    }
+
+    /// Expert pricing for fixed-depth and mix rounds, where Depth.pick does not govern.
+    pub fn selFixed(self: *Session) ?*spec_sel.Sel {
+        if (!self.sel_fixed_tried) self.sel_fixed = spec_sel.Sel.create(self.gpa, self.model);
+        self.sel_fixed_tried = true;
+        return self.sel_fixed;
     }
 
     /// How many of drafts lead `emitted` (the round's tokens after its root).

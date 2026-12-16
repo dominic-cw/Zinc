@@ -243,10 +243,12 @@ pub fn experts(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []c
 /// qch-train sets it: the experts' own outputs, without a correction head.
 pub var qch_off = false;
 
-/// The correction head `<experts>.qch` (engine/qch.zig), when present and ZINC_QCH is not 0.
+/// The correction head `<experts>.qch` (engine/qch.zig) beside the experts, when present.
+/// Loaded whenever present (except qch-train's qch_off): ZINC_QCH is read per forward
+/// (qch.zig enabled()), so kld paired mode can flip it between candidates.
 fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const u8, xbytes: []const u8, out: *std.Io.Writer) !void {
     m.qch = null;
-    if (qch_off or !engine.qch_mod.enabled()) return;
+    if (qch_off) return;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const qp = std.fmt.bufPrint(&buf, "{s}.qch", .{path}) catch return;
     std.Io.Dir.cwd().access(io, qp, .{}) catch return;
@@ -258,7 +260,7 @@ fn useQch(io: std.Io, ckpt: *engine.Checkpoint, m: *engine.Model, path: []const 
         try out.print("zn: '{s}' is not a correction head for these experts ({s}); remove it or set ZINC_QCH=0\n", .{ qp, @errorName(e) });
         return e;
     };
-    try out.print("zn: correction head from {s}: rank {d}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "" });
+    try out.print("zn: correction head from {s}: rank {d}{s}{s}\n", .{ qp, m.qch.?.r, if (m.qch.?.act) ", SiLU" else "", if (engine.qch_mod.enabled()) "" else " (ZINC_QCH=0: off)" });
 }
 
 /// Where the last attached experts live: none, locked, cgroup (a floor), ram (copied) or

@@ -33,6 +33,7 @@ pub fn runCond(c: Ctx, lm_head: Mat, map: []const ?u32, n: usize, k: usize, xf: 
 fn go(c: Ctx, lm_head: Mat, map: ?[]const ?u32, cond: bool, n: usize, k: usize, xf: []const f32, ids: []const u32, lq: []const f32, scale: f32, dxf: ?[]f32) !Stats {
     const H = lm_head.cols;
     const V = lm_head.rows;
+    if (k > 256) return error.KTooLarge; // Job's fixed buffers; qch-train caps --k at 256
     const nb = @min(n, 64);
     const z = try c.gpa.alloc(f32, nb * V);
     defer c.gpa.free(z);
@@ -122,6 +123,18 @@ const Job = struct {
         for (z) |*v| v.* *= j.scale;
     }
 };
+
+test "loss rejects k above its stack buffers" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const c: Ctx = .{ .gpa = std.testing.allocator, .a = ar.allocator(), .pool = null };
+    var w: [16]f32 = @splat(0.1);
+    const lm = gemm.fm(2, 8, &w);
+    var xf: [8]f32 = @splat(0);
+    var ids: [300]u32 = @splat(0);
+    var lq: [300]f32 = @splat(-1);
+    try std.testing.expectError(error.KTooLarge, run(c, lm, 1, 300, &xf, &ids, &lq, 1, null));
+}
 
 test "loss over a draft vocabulary: dxf matches finite differences, outside targets join the tail" {
     const gpa = std.testing.allocator;

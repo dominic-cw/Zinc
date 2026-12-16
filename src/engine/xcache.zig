@@ -41,6 +41,30 @@ pub fn rowsBatched() bool {
 /// ZINC_XCACHE_WEIGHTED=1 (lfu counts router weight, not uses), ZINC_XCACHE_STRATA=N (Strata's
 /// batched swaps, N fills a round), ZINC_XCACHE_REBAL=N (per-layer quotas every N tokens).
 /// lru2 is the old cache exactly: 2 fills a token unless ZINC_XCACHE_FILLS says otherwise.
+/// A chain of launches to run beside a multi-row experts call (Vulkan overlap): step i goes
+/// in right after its launch i, without a barrier, so it may run alongside it. Step i may
+/// read only what steps < i wrote, and nothing the routed launch i touches. The caller
+/// runs what is left (finish) after the routed experts.
+pub const Side = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, i: usize) anyerror!void,
+    n: usize,
+    done: usize = 0,
+
+    fn after(sd: *Side, gpu: *Gpu) !void {
+        if (sd.done >= sd.n) return;
+        gpu.noBarrier();
+        try sd.f(sd.ctx, sd.done);
+        sd.done += 1;
+    }
+
+    /// The steps not yet run, in order (each after a barrier).
+    pub fn finish(sd: *Side) !void {
+        while (sd.done < sd.n) : (sd.done += 1) try sd.f(sd.ctx, sd.done);
+    }
+};
+pub var side: ?*Side = null; // set around one multi-row experts call by its caller
+
 pub fn envOpts() xslots.Opts {
     var o: xslots.Opts = .{};
     if (libc.getenv("ZINC_XCACHE_POLICY")) |v| o.policy = std.meta.stringToEnum(xslots.Policy, std.mem.span(v)) orelse o.policy;
@@ -775,6 +799,7 @@ pub const XCache = struct {
             var pg = b_grp;
             var p0 = [_]?*anyopaque{ &pt, &nu, &ts, &pg };
             try x.gpu.launch(x.kb[0].?, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &p0);
+            if (side) |sc| try sc.after(x.gpu);
         }
         const max_g: u32 = @intCast(n * max_hits);
         var pool = pool_;
@@ -795,6 +820,7 @@ pub const XCache = struct {
         var f1: u32 = x.kinds[0].bits();
         var p1 = [_]?*anyopaque{ &pool, &pg, &sb, &moff, &soff, &pxq, &pxs, &xr1, &xh1, &gu, &ors1, &nrow, &cols, &zp, &L1, &f1 };
         try x.gpu.launch(x.kb[1].?, .{ blocks(2 * I), max_g, 1 }, .{ 256, 1, 1 }, 0, &p1);
+        if (side) |sc| try sc.after(x.gpu);
         if (dn_rot_seed) |s| {
             var pt = table;
             var ts: u32 = @intCast(tstride);
@@ -805,6 +831,7 @@ pub const XCache = struct {
             var su: u32 = s;
             var p2 = [_]?*anyopaque{ &gu, &pt, &ts, &mhu, &aq, &as, &Iu, &su };
             try x.gpu.launch(x.kb[5].?, .{ max_hits, @intCast(n), 1 }, .{ @intCast(@min(1024, I / 2)), 1, 1 }, 0, &p2);
+            if (side) |sc| try sc.after(x.gpu);
         } else {
             var pt = table;
             var ts: u32 = @intCast(tstride);
@@ -814,6 +841,7 @@ pub const XCache = struct {
             var Iu: u32 = @intCast(I);
             var p2 = [_]?*anyopaque{ &gu, &pt, &ts, &mhu, &aq, &as, &Iu };
             try x.gpu.launch(x.kb[2].?, .{ @intCast((I / 64 + 7) / 8), max_hits, @intCast(n) }, .{ 256, 1, 1 }, 0, &p2);
+            if (side) |sc| try sc.after(x.gpu);
         }
         var moff2: u64 = x.off[2];
         var soff2: u64 = x.off[3];
@@ -830,6 +858,7 @@ pub const XCache = struct {
         var f2: u32 = x.kinds[1].bits();
         var p3 = [_]?*anyopaque{ &pool, &pg, &sb, &moff2, &soff2, &aq, &as, &xr2, &xh2, &pyk, &ors2, &rows2, &cols2, &zp2, &L2, &f2 };
         try x.gpu.launch(x.kb[1].?, .{ blocks(H), max_g, 1 }, .{ 256, 1, 1 }, 0, &p3);
+        if (side) |sc| try sc.after(x.gpu);
     }
 
     /// Batched resident GPU-routed experts across n <= 16 rows (after routeRows).
@@ -845,6 +874,7 @@ pub const XCache = struct {
         var mhu: u32 = max_hits;
         var p4 = [_]?*anyopaque{ &pyk, &pt, &ts, &pw, &ws, &py, &Hu, &mhu };
         try x.gpu.launch(x.kb[3].?, .{ @intCast((x.hidden + 255) / 256), @intCast(n), 1 }, .{ 256, 1, 1 }, 0, &p4);
+        if (side) |sc| try sc.after(x.gpu);
     }
 
     /// A row's hits (its own table, [count | slots]) unsummed into yk ([max_hits][H]) for

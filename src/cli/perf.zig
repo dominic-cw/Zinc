@@ -158,9 +158,36 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     session.st.trunk = dev;
     if (gpu != null) if (hal.Backend.info()) |*d| {
         r.gpu = try a.dupe(u8, d.nameSlice());
+        r.vram_total = d.vram_total;
+    };
+    if (gpu != null) if (hal.Backend.memInfo()) |mi| {
+        if (r.vram_total == null) r.vram_total = mi.total;
     };
     if (engine.placement.current) |p| {
-        r.vram_free = p.vram;
+        r.vram_free = p.vram; // free VRAM the startup plan saw (the run's start figure)
+        r.placed_trunk_bytes = p.trunk_bytes;
+        r.placed_trunk_fits = p.trunk_fits;
+        r.trunk_off = gpu_opt.pending.missing; // part of the trunk stayed on the CPU at start
+        r.placed_mirror_cap = p.attn_cap;
+        r.placed_mtp_bytes = p.mtp_bytes + p.dflash_bytes;
+        r.placed_experts_bytes = p.xres_bytes + p.xcache_mb * (1 << 20);
+        if (r.vram_total) |tot| if (p.vram) |free| {
+            // others at start: total less free-at-plan, less our kernels (charged after
+            // that reading, at Gpu.init) -- the xadapt poll's outside figure
+            const kern = @import("../mem/mem.zig").kernels.load(.monotonic);
+            r.vram_other = (tot -| kern) -| free;
+            // the same placement rules at the card's total VRAM (the planner's headroom
+            // reserve inside): a shortfall vs the achieved plan came from others
+            var w = engine.placement.want;
+            w.mtp = o.mtp != null;
+            if (p.keep > 0) w.keep = p.keep;
+            w = w.fromEnv();
+            const full = engine.placement.plan(@import("plan.zig").sizesOf(&model, engine.placement.experts_file), tot -| kern, p.ram, w);
+            r.full_trunk_bytes = full.trunk_bytes;
+            r.full_trunk_fits = full.trunk_fits;
+            r.full_mirror_cap = full.attn_cap;
+            r.full_mtp_bytes = full.mtp_bytes + full.dflash_bytes;
+        };
         var pw: std.Io.Writer.Allocating = .init(a);
         try engine.placement.format(p, &pw.writer);
         const t = std.mem.trim(u8, pw.written(), " \n");

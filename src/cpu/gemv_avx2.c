@@ -303,14 +303,98 @@ typedef const int32_t *const *Sums;
 typedef const float *const *Scales;
 typedef float *const *Ys;
 
-/* Batched forms: one gemv a token (each tile read once a token; bit-identical by
- * construction). The AVX-512 builds decode each tile once for the whole batch; a batched
- * BP3 table form (a tile's nibbles once, each token its own tables) is the CPU audit's F3. */
-void zinc_gemm_bp3_avx2(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, Scales scale, Ys y) {
-    for (size_t t = 0; t < nt; t++) quarry_gemv_bp3_avx2(m, aq[t], sum[t], scale[t], y[t]);
+/* Batched BP3/Q4: 4 tokens at a time, each weight tile read and unpacked once for the
+ * four (the AVX2 analogue of gemm_bpx_avx512.c). Integer dots and per-group float
+ * scaling keep lut_gemv's / zinc_gemv_q4_avx2's order, so y is bit-identical to gemv;
+ * tails (<4) and BP3 past the LUT size run the gemv loop. BP2/Q8 stay one gemv a token. */
+#define GEMM_NB 4
+
+static void bp3_gemm4(const QuarryBp3Matrix *m, Aq aq, Sums sum, Scales scale, Ys y) {
+    static _Thread_local _Alignas(64) uint8_t tab[GEMM_NB][LUT_MAX_NG * 1024];
+    const size_t ng = m->n_groups;
+    for (int t = 0; t < GEMM_NB; t++) lut_build(aq[t], ng * 16, tab[t]);
+    const __m256i M = _mm256_loadu_si256((const __m256i *)lut_sh[1]);
+    const __m256i nib = _mm256_set1_epi8(0x0F), W = _mm256_set1_epi32(0x00040201), ones = _mm256_set1_epi16(1);
+    const uint16_t *ze = m->zeros_f16;
+    for (size_t rt = 0; rt < m->n_row_tiles; rt++) {
+        __m256 yv[GEMM_NB][2];
+        for (int t = 0; t < GEMM_NB; t++) yv[t][0] = yv[t][1] = _mm256_setzero_ps();
+        for (size_t g = 0; g < ng; g++) {
+            const uint8_t *tile = m->planes + (rt * ng + g) * 16 * 24;
+            const size_t si = (rt * ng + g) * 8;
+            for (int h = 0; h < 2; h++) {
+                __m256i accL[GEMM_NB], accH[GEMM_NB];
+                for (int t = 0; t < GEMM_NB; t++) accL[t] = accH[t] = _mm256_setzero_si256();
+                for (int s = 0; s < 8; s++) {
+                    const uint8_t *sub = tile + (size_t)(8 * h + s) * 24;
+                    __m256i X = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)sub)),
+                                                        _mm_loadu_si128((const __m128i *)(sub + 8)), 1);
+                    X = _mm256_shuffle_epi8(X, M);
+                    const __m256i lo = _mm256_and_si256(X, nib), hi = _mm256_and_si256(_mm256_srli_epi16(X, 4), nib);
+                    for (int t = 0; t < GEMM_NB; t++) {
+                        const __m128i *T = (const __m128i *)(tab[t] + g * 1024 + (size_t)h * 512);
+                        const __m256i l = _mm256_add_epi8(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(T + 4 * s)), lo),
+                                                          _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(T + 4 * s + 1)), hi));
+                        const __m256i u = _mm256_add_epi8(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(T + 4 * s + 2)), lo),
+                                                          _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(T + 4 * s + 3)), hi));
+                        accL[t] = _mm256_add_epi16(accL[t], _mm256_maddubs_epi16(l, W));
+                        accH[t] = _mm256_add_epi16(accH[t], _mm256_maddubs_epi16(W, u));
+                    }
+                }
+                for (int t = 0; t < GEMM_NB; t++) {
+                    const __m256i dots = _mm256_add_epi32(_mm256_madd_epi16(accL[t], ones), _mm256_slli_epi32(_mm256_madd_epi16(accH[t], ones), 4));
+                    yv[t][h] = apply_half(yv[t][h], dots, m->scales_f16 + si, ze ? ze + si : 0, scale[t][2 * g + h], 3.5f, sum[t][2 * g + h]);
+                }
+            }
+        }
+        for (int t = 0; t < GEMM_NB; t++) store8(_mm256_add_ps(yv[t][0], yv[t][1]), y[t], rt * 8, m->rows);
+    }
 }
+
+void zinc_gemm_bp3_avx2(const QuarryBp3Matrix *m, size_t nt, Aq aq, Sums sum, Scales scale, Ys y) {
+    size_t t = 0;
+    if (m->n_groups <= LUT_MAX_NG)
+        for (; t + GEMM_NB <= nt; t += GEMM_NB) bp3_gemm4(m, aq + t, sum + t, scale + t, y + t);
+    for (; t < nt; t++) quarry_gemv_bp3_avx2(m, aq[t], sum[t], scale[t], y[t]);
+}
+
+static void q4_gemm4(const ZincQ4Matrix *m, Aq aq, Sums sum, Scales scale, Ys y) {
+    const size_t ng = m->n_groups;
+    const __m256i lo16 = _mm256_set1_epi16(0x000F), ones = _mm256_set1_epi16(1);
+    const uint16_t *ze = m->zeros_f16;
+    for (size_t rt = 0; rt < m->n_row_tiles; rt++) {
+        __m256 ylo[GEMM_NB], yhi[GEMM_NB];
+        for (int t = 0; t < GEMM_NB; t++) ylo[t] = yhi[t] = _mm256_setzero_ps();
+        for (size_t g = 0; g < ng; g++) {
+            const uint8_t *tile = m->nibbles + (rt * ng + g) * ZINC_Q4_TILE_BYTES;
+            const size_t si = (rt * ng + g) * 8;
+            __m256i acc[GEMM_NB][2][2];
+            for (int t = 0; t < GEMM_NB; t++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) acc[t][a][b] = _mm256_setzero_si256();
+            for (size_t s = 0; s < 16; s++) {
+                const int ah = (int)(s >> 3);
+                for (int half = 0; half < 2; half++) {
+                    const __m128i raw = _mm_loadu_si128((const __m128i *)(tile + s * 32 + half * 16));
+                    const __m256i w = _mm256_cvtepu8_epi16(raw);
+                    const __m256i c = _mm256_or_si256(_mm256_and_si256(w, lo16), _mm256_slli_epi16(_mm256_srli_epi16(w, 4), 8));
+                    for (int t = 0; t < GEMM_NB; t++) {
+                        const __m256i act = _mm256_set1_epi64x((long long)(*(const int64_t *)(aq[t] + g * 128 + s * 8)));
+                        acc[t][ah][half] = _mm256_add_epi32(acc[t][ah][half], _mm256_madd_epi16(_mm256_maddubs_epi16(c, act), ones));
+                    }
+                }
+            }
+            for (int t = 0; t < GEMM_NB; t++) {
+                ylo[t] = apply_half(ylo[t], q4_combine(acc[t][0][0], acc[t][0][1]), m->scales_f16 + si, ze ? ze + si : 0, scale[t][2 * g], 7.5f, sum[t][2 * g]);
+                yhi[t] = apply_half(yhi[t], q4_combine(acc[t][1][0], acc[t][1][1]), m->scales_f16 + si, ze ? ze + si : 0, scale[t][2 * g + 1], 7.5f, sum[t][2 * g + 1]);
+            }
+        }
+        for (int t = 0; t < GEMM_NB; t++) store8(_mm256_add_ps(ylo[t], yhi[t]), y[t], rt * 8, m->rows);
+    }
+}
+
 void zinc_gemm_q4_avx2(const ZincQ4Matrix *m, size_t nt, Aq aq, Sums sum, Scales scale, Ys y) {
-    for (size_t t = 0; t < nt; t++) zinc_gemv_q4_avx2(m, aq[t], sum[t], scale[t], y[t]);
+    size_t t = 0;
+    for (; t + GEMM_NB <= nt; t += GEMM_NB) q4_gemm4(m, aq + t, sum + t, scale + t, y + t);
+    for (; t < nt; t++) zinc_gemv_q4_avx2(m, aq[t], sum[t], scale[t], y[t]);
 }
 void zinc_gemm_bp2g_avx2(const QuarryBp2Matrix *m, size_t nt, Aq aq, Sums sum, Scales scale, Ys y) {
     for (size_t t = 0; t < nt; t++) zinc_gemv_bp2g_avx2(m, aq[t], sum[t], scale[t], y[t]);

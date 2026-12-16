@@ -400,7 +400,7 @@ pub const BatchDev = struct {
     /// batch_round.run decides; builds it when stale). ZINC_KV_VRAM_ONLY's gate: the
     /// stream that cannot ends alone instead of failing the whole round.
     pub fn vramReady(b: *BatchDev, m: *const Model, st: *const State, len: usize) bool {
-        const s = b.find(st) orelse return true; // not batched: its own step checks
+        const s = b.find(st) orelse return !devstep.gpu_attn; // unattached: solo falls to host; VRAM-only must refuse there too
         const a = b.mirror(m, s) orelse return !devstep.gpu_attn;
         if (!a.stale and a.pos != st.pos) a.sync(st) catch return false;
         return a.readyFor(st, len) and (len == 1 or a.full());

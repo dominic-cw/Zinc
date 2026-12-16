@@ -55,10 +55,12 @@ void main() {
 
 // block attention, hd threads (<= 128) per (block row r, query head h): the context at
 // positions lo..p-1 from the ring (with the window, past p + r - win), then the block's keys
-// 0..r (all B rows if not causal); scores in dynamic shared memory
+// 0..r (all B rows if not causal). Scores are recomputed per pass over a fixed 1024-float
+// tile, so shared memory stays bounded however long the window (dynamic sc[nk] overflowed
+// AMD's 32 KB limit at a 8K window); the score arithmetic and its order are unchanged.
 #ifdef K_k_df_attn
 PC { ptr q, kb, vb, kr, vr, out_; uint heads, kvh, hd, p, lo, slots, win, B, causal; float scale; } p;
-shared float sc[SMEM], qs[128], red[32];
+shared float sc[1024], qs[128], red[32];
 uint64_t keyAt(uint j, uint nc, uint c0, uint g, uint64_t ring, uint64_t blk) {
     uint kvd = p.kvh * p.hd;
     return j < nc ? ring + (uint64_t((c0 + j) % p.slots) * kvd + g * p.hd) * 4 : blk + (uint64_t(j - nc) * kvd + g * p.hd) * 4;
@@ -72,13 +74,17 @@ void main() {
     uint nc = p.p > c0 ? p.p - c0 : 0, nb = p.causal != 0 ? r + 1 : p.B, nk = nc + nb;
     barrier();
     float mx = NEG_INF;
-    for (uint j = t; j < nk; j += BDIM.x) {
-        F32 k = F32(keyAt(j, nc, c0, g, p.kr, p.kb));
-        float s = 0.f;
-        for (uint d = 0; d < hd; d++) s += qs[d] * k.v[d];
-        s *= p.scale;
-        sc[j] = s;
-        mx = max(mx, s);
+    for (uint base = 0; base < nk; base += 1024) {
+        uint cnt = min(1024u, nk - base);
+        for (uint jj = t; jj < cnt; jj += BDIM.x) {
+            uint j = base + jj;
+            F32 k = F32(keyAt(j, nc, c0, g, p.kr, p.kb));
+            float s = 0.f;
+            for (uint d = 0; d < hd; d++) s += qs[d] * k.v[d];
+            sc[jj] = s * p.scale;
+            mx = max(mx, sc[jj]);
+        }
+        barrier();
     }
     mx = warpMax(mx);
     if ((t & 31) == 0) red[t / 32] = mx;
@@ -91,14 +97,26 @@ void main() {
     barrier();
     mx = red[0];
     float sum = 0.f;
-    for (uint j = t; j < nk; j += BDIM.x) {
-        float e = exp(sc[j] - mx);
-        sc[j] = e;
-        sum += e;
-    }
-    sum = blockSum(sum); // (its barriers: every sc[j] written)
     float acc = 0.f;
-    for (uint j = 0; j < nk; j++) acc += sc[j] * F32(keyAt(j, nc, c0, g, p.vr, p.vb)).v[t];
+    for (uint base = 0; base < nk; base += 1024) {
+        uint cnt = min(1024u, nk - base);
+        barrier();
+        for (uint jj = t; jj < cnt; jj += BDIM.x) {
+            uint j = base + jj;
+            F32 k = F32(keyAt(j, nc, c0, g, p.kr, p.kb));
+            float s = 0.f;
+            for (uint d = 0; d < hd; d++) s += qs[d] * k.v[d];
+            sc[jj] = s * p.scale; // staged, so the product rounds before the exp subtraction (no FMA)
+        }
+        barrier();
+        for (uint jj = t; jj < cnt; jj += BDIM.x) sc[jj] = exp(sc[jj] - mx);
+        barrier();
+        // one strided sum over the whole row (as the unstaged kernel), reduced once below:
+        // a per-tile blockSum regroups the adds and changes the last bits for nk > 1024
+        for (uint jj = t; jj < cnt; jj += BDIM.x) sum += sc[jj];
+        for (uint jj = 0; jj < cnt; jj++) acc += sc[jj] * F32(keyAt(base + jj, nc, c0, g, p.vr, p.vb)).v[t];
+    }
+    sum = blockSum(sum);
     F32(p.out_ + at).v[0] = acc / sum;
 }
 #endif

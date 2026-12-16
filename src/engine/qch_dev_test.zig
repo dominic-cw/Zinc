@@ -10,6 +10,9 @@ const verify_dev = @import("verify_dev.zig");
 const kld = @import("kld.zig");
 const dt = @import("determinism_test.zig");
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79 };
 const toks = [_]u32{ 17, 250, 99, 4, 61 };
 
@@ -87,4 +90,97 @@ test "qch on the GPU: device steps and verify rounds move the logits as host ste
         std.debug.print("qch on the GPU, a round vs steps, head {s}: mean KL {e:.2}\n", .{ if (k == 0) "off" else "on", kl / toks.len });
         try testing.expect(kl / toks.len < 1e-6);
     }
+}
+
+test "qch wider than the 8192 scratch still parses and applies" {
+    const gpa = testing.allocator;
+    const H = 8192;
+    const r = 256;
+    const a = try gpa.alloc(f32, r * H);
+    defer gpa.free(a);
+    const b = try gpa.alloc(f32, H * r);
+    defer gpa.free(b);
+    @memset(a, 0.001);
+    @memset(b, 0.002);
+    const bytes = try model.qch_mod.encode(gpa, H, r, false, 1, a, b);
+    defer gpa.free(bytes);
+    const q = try model.qch_mod.parse(bytes, H, 1);
+    const x = try gpa.alloc(f32, 2 * H);
+    defer gpa.free(x);
+    for (x) |*v| v.* = 1;
+    q.applyRows(2, x);
+    try testing.expect(x[0] > 1);
+}
+
+test "review: wide Qch applyRows is exact per-row under concurrency" {
+    const gpa = testing.allocator;
+    const H = 8192;
+    const r = 256;
+    const a = try gpa.alloc(f32, r * H);
+    defer gpa.free(a);
+    const b = try gpa.alloc(f32, H * r);
+    defer gpa.free(b);
+    var prng = std.Random.DefaultPrng.init(5);
+    for (a) |*v| v.* = (prng.random().float(f32) - 0.5) * 0.01;
+    for (b) |*v| v.* = (prng.random().float(f32) - 0.5) * 0.01;
+    const bytes = try model.qch_mod.encode(gpa, H, r, false, 1, a, b);
+    defer gpa.free(bytes);
+    const q = try model.qch_mod.parse(bytes, H, 1);
+    const n = 8;
+    const x0 = try gpa.alloc(f32, n * H);
+    defer gpa.free(x0);
+    for (x0, 0..) |*v, i| v.* = @floatFromInt(i % 7 + 1);
+    const want = try gpa.dupe(f32, x0);
+    defer gpa.free(want);
+    q.applyRows(n, want);
+    const got = try gpa.dupe(f32, x0);
+    defer gpa.free(got);
+    const Ctx = struct {
+        q: model.qch_mod.Qch,
+        x: []f32,
+        n: usize,
+        H: usize,
+        th: []std.Thread,
+        fn work(c: *@This(), t: usize) void {
+            const m = c.n / c.th.len;
+            c.q.applyRows(m, c.x[t * m * c.H ..][0 .. m * c.H]);
+        }
+    };
+    var c: Ctx = .{ .q = q, .x = got, .n = n, .H = H, .th = undefined };
+    var ths: [4]std.Thread = undefined;
+    c.th = &ths;
+    for (&ths, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Ctx.work, .{ &c, i });
+    for (ths) |t| t.join();
+    try testing.expectEqualSlices(f32, want, got);
+}
+
+test "qch on the GPU: ZINC_QCH=0 over a loaded head is the no-head logits" {
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    var w: dt.Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const m = &w.model;
+    _ = try offload.upload(gpu, m, .{ .reserve = 0 });
+    const pool = try Pool.create(gpa, testing.io, 4);
+    defer pool.destroy();
+    const H = m.cfg.hidden_size;
+    const r = 4;
+    const ab = try gpa.alloc(f32, 2 * r * H);
+    defer gpa.free(ab);
+    for (ab, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.03 - 0.09;
+    m.qch = .{ .H = H, .r = r, .act = false, .a = ab[0 .. r * H], .b = ab[r * H ..] };
+    defer m.qch = null;
+    const off = try run(m, gpu, pool, .steps);
+    defer gpa.free(off);
+    _ = setenv("ZINC_QCH", "0", 1);
+    defer _ = unsetenv("ZINC_QCH");
+    const muted = try run(m, gpu, pool, .steps);
+    defer gpa.free(muted);
+    m.qch = null;
+    const bare = try run(m, gpu, pool, .steps);
+    defer gpa.free(bare);
+    for (muted, bare) |x, y| try testing.expectApproxEqAbs(y, x, 3e-3 + 0.02 * @abs(y));
+    try testing.expect(!std.mem.eql(f32, off, bare));
 }

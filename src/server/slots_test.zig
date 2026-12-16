@@ -389,6 +389,26 @@ test "slots: setBudget drops idle slots but the latest; the hook brackets reques
     try testing.expectEqual(@as(u64, 1), sl.evictions);
 }
 
+test "slots: dropIdle spares a busy slot (the RAM-reclaim guard)" {
+    var t: Tiny = undefined;
+    try t.init();
+    defer t.deinit();
+    var sl = try Slots.init(testing.allocator, &t.model, .{}, 3, std.math.maxInt(usize));
+    defer sl.deinit();
+    var a = try conv(&.{ 11, 22, 33, 44, 55 });
+    defer a.deinit();
+    var b = try conv(&.{ 3, 141, 59, 26, 5, 35 });
+    defer b.deinit();
+    _ = try a.turn(&sl, .{});
+    _ = try b.turn(&sl, .{});
+    const bi = sl.pickIndex(b.prompt.items, &.{}) catch unreachable;
+    try testing.expect(!sl.dropIdle(bi)); // busy mid-request: kept
+    try testing.expect(sl.sessions[bi] != null);
+    sl.release(bi);
+    try testing.expect(sl.dropIdle(bi)); // idle now: dropped
+    try testing.expect(sl.sessions[bi] == null);
+}
+
 // The side-request exception keys on the newcomer's prompt: a long new conversation in a
 // fresh slot (its recorded history is still 0) evicts the long idle one at pick, as before.
 test "slots: a long newcomer in a fresh slot still evicts the long idle conversation at pick" {

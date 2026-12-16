@@ -108,6 +108,15 @@ inwt() {
         case "$(readlink "/proc/$p/cwd" 2>/dev/null)" in "$r" | "$r"/*) echo "$p" ;; esac
     done
 }
+# processes whose cwd is the job's lane home (rule 23 scratch, e.g. a baseline checkout), by exact PID (12-14:
+# rev-h89 was stopped as stalled while its zbuild ran in a baseline tree there)
+inhome() {
+    h="$scratch/agent-lanes/homes/$job"
+    for p in /proc/[0-9]*; do
+        p=${p#/proc/}
+        case "$(readlink "/proc/$p/cwd" 2>/dev/null)" in "$h" | "$h"/*) echo "$p" ;; esac
+    done
+}
 # a hung command once held a job idle for 4 h (2026-12-09): stop pi when its session has not grown for
 # AGENT_STALL seconds and no young zbuild (which waits for a slot, then has its own timeout) is running.
 # On a stall, log the last tool name (names only) and the newest zbuild's age, split queue/build via
@@ -121,13 +130,24 @@ stall_watch() {
         now=$(date +%s)
         [ $(( now - ${line%%.*} )) -gt "${AGENT_STALL:-3000}" ] || continue
         zb_pid= zb_age=                       # newest (youngest) zbuild under the worktree
-        for p in $(inwt); do
+        for p in $(inwt) $(inhome); do   # a zbuild in the lane home counts too (rule 23 scratch trees)
             iszb=0; [ "$(cat "/proc/$p/comm" 2>/dev/null)" = zbuild ] && iszb=1
             # subshell+||true: a pid that exits mid-scan must not kill the watchdog (set -e, bg subshell)
             [ "$({ while IFS= read -r -d '' a; do case "$a" in */zbuild | zbuild) echo 1; break ;; esac; done 2>/dev/null <"/proc/$p/cmdline"; } 2>/dev/null || true)" = 1 ] && iszb=1
             [ "$iszb" = 1 ] || continue
             st=$(awk '{print $22}' "/proc/$p/stat" 2>/dev/null) || continue
             age=$(( $(awk '{print int($1)}' /proc/uptime) - st / hz ))
+            # a zbuild waiting for the GPU lock (its `flock` child) is waiting its turn, not stuck: an overnight
+            # model run holds the GPU for hours (12-14), so count it as fresh
+            # age from the youngest child: a zbuild that waited long for the GPU or a slot is old by the time its
+            # build starts, and the build itself has zbuild's own timeout (12-15: vram-ledger stopped a minute
+            # into a build after a 59 min GPU wait); a child `flock` is still waiting its turn: fresh
+            for c in $(cat "/proc/$p/task/$p/children" 2>/dev/null); do
+                [ "$(cat "/proc/$c/comm" 2>/dev/null)" = flock ] && { age=0; break; }
+                cst=$(awk '{print $22}' "/proc/$c/stat" 2>/dev/null) || continue
+                cage=$(( $(awk '{print int($1)}' /proc/uptime) - cst / hz ))
+                [ "$cage" -lt "$age" ] && age=$cage
+            done
             { [ -z "$zb_age" ] || [ "$age" -lt "$zb_age" ]; } && { zb_age=$age; zb_pid=$p; }
         done
         [ -n "$zb_age" ] && [ "$zb_age" -le "${AGENT_STALL:-3000}" ] && continue

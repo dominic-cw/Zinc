@@ -12,6 +12,16 @@ const gdn_round = @import("gdn_round.zig");
 const session_zig = @import("session.zig");
 const Session = session_zig.Session;
 const tiny = @import("testdata.zig");
+const pc = @import("../sys/pc.zig");
+const env_unset = struct {
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+}.unsetenv;
+fn saveEvict() ?[*:0]const u8 {
+    return std.c.getenv("ZINC_SPEC_EVICT");
+}
+fn restoreEvict(saved: ?[*:0]const u8) void {
+    if (saved) |v| _ = pc.setenv("ZINC_SPEC_EVICT", v, 1) else _ = env_unset("ZINC_SPEC_EVICT");
+}
 
 const Rig = struct {
     gpu: *Gpu,
@@ -46,6 +56,9 @@ const Rig = struct {
 };
 
 test "speculative rounds on the device trunk give plain device decoding's tokens" {
+    const saved = saveEvict();
+    defer restoreEvict(saved);
+    _ = pc.setenv("ZINC_SPEC_EVICT", "0", 1); // these pin fixed depths' shapes; pricing is covered in spec_sel_test
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
@@ -253,6 +266,9 @@ fn expectMirror(st: *const model_zig.State, d: *devstep.Dev) !void {
 }
 
 test "the MTP head's runner-up as a second branch: two-branch rounds, plain decoding's tokens" {
+    const saved = saveEvict();
+    defer restoreEvict(saved);
+    _ = pc.setenv("ZINC_SPEC_EVICT", "0", 1);
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
@@ -509,6 +525,9 @@ const Oracle = struct {
 };
 
 test "two-branch rounds (MTP and a second drafter) give plain device decoding's tokens" {
+    const saved = saveEvict();
+    defer restoreEvict(saved);
+    _ = pc.setenv("ZINC_SPEC_EVICT", "0", 1);
     const gpa = testing.allocator;
     var rig: Rig = undefined;
     try rig.init(gpa);
@@ -797,5 +816,76 @@ test "lookup on a repeat prompt still drafts and accepts at measured costs" {
     std.debug.print("repeat prompt: drafted {d}, accepted {d}, rounds {d}\n", .{ s.spec_stats.drafted, s.spec_stats.accepted, s.spec_stats.rounds });
     try testing.expect(s.spec_stats.drafted > 0 and s.spec_stats.accepted > 0);
     try testing.expect(s.spec_stats.tokensPerRound() > 1.0);
+    try testing.expect(!rig.gpu.failed);
+}
+
+// A round no drafter consumes streams from (lookup: no accept hook) must not pay the
+// final-streams download: st.streams stays as it was (main overwrote it with the last
+// row, one full sync per round for data nobody reads). Tokens stay plain's.
+test "rounds without a streams consumer do not publish st.streams" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    const prompt: [60]u32 = @splat(305); // lookup drafts and accepts here
+    var plain = try rig.session(gpa, dev);
+    defer plain.deinit();
+    const want = try plain.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(want);
+    var s = try rig.session(gpa, dev);
+    defer s.deinit();
+    s.lookup = try @import("spec.zig").Lookup.init(gpa, 8, .{ .min_match = 1 });
+    gpa.free(try s.generate(gpa, &prompt, 4, null, .{})); // warm the round graphs
+    // one round by hand, st.streams sentinel-marked
+    const m = &rig.model;
+    const V = m.cfg.vocab_size;
+    var logits: [9 * 320]f32 = undefined;
+    const toks = [_]u32{ 305, 305, 305, 305, 305 };
+    for (s.st.streams) |*x| x.* = 777;
+    try verify_dev.run(m, &s.st, dev, &toks, &.{5}, logits[0 .. 5 * V], null);
+    try verify_dev.keep(m, &s.st, dev, 0, &toks, 5);
+    for (s.st.streams) |x| try testing.expectEqual(@as(f32, 777), x);
+    // and the session path still gives plain's tokens
+    const got = try s.generate(gpa, &prompt, 24, null, .{});
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u32, want, got);
+    try testing.expect(s.spec_stats.drafted > 0);
+    try testing.expect(!rig.gpu.failed);
+}
+
+// The round's host downloads (streams, router x + logits) ride the handoff kernels:
+// their buffers are page-locked (Verify.pinned). Main downloaded into pageable memory
+// (two stream syncs a get, plus an unwatched async copy of x): hand.gets stayed 0 here.
+test "round downloads ride the handoff kernels" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.init(gpa);
+    defer rig.deinit();
+    const dev = try devstep.Dev.init(gpa, rig.gpu, &rig.model);
+    defer dev.deinit();
+    defer devstep.gpu_attn = false;
+    devstep.gpu_attn = true;
+    const m = &rig.model;
+    const V = m.cfg.vocab_size;
+    var s = try rig.session(gpa, dev);
+    defer s.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55 };
+    _ = try m.prefill(&s.st, &prompt, false, null);
+    try dev.push(&s.st);
+    s.st.dev = dev;
+    var logits: [5 * 320]f32 = undefined;
+    var rows: [5 * 192]f32 = undefined;
+    const toks = [_]u32{ 17, 250, 99, 4, 201 };
+    try verify_dev.run(m, &s.st, dev, &toks, &.{5}, logits[0 .. 5 * V], rows[0..]); // warm-up (graphs, pins)
+    try verify_dev.keep(m, &s.st, dev, 0, &toks, 5);
+    if (!rig.gpu.hand.mapped(dev.vf.?.ch.xs) or dev.vf.?.pinned[1].host_ptr == null) return error.SkipZigTest; // no slot free: copies, as main
+    const g0 = rig.gpu.hand.gets;
+    try verify_dev.run(m, &s.st, dev, &toks, &.{5}, logits[0 .. 5 * V], rows[0..]);
+    try verify_dev.keep(m, &s.st, dev, 0, &toks, 5);
+    try testing.expect(rig.gpu.hand.gets > g0);
     try testing.expect(!rig.gpu.failed);
 }

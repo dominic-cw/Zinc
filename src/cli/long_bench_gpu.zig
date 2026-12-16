@@ -139,7 +139,9 @@ fn score(a: *attn_dev.AttnDev, keys: hal.DevPtr, iq: hal.DevPtr, f8: bool) !void
     var inv: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(m.D)));
     var p = [_]?*anyopaque{ &g, &q, &me, &sc, &ih, &D, &gs, &kb, &inv };
     const ng = a.cap / m.gsz;
-    try a.gpu.launch(a.f[if (f8) 6 else 1], .{ @intCast((ng + 63) / 64), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(4 * (64 * (m.D + 1) + m.ih * (m.D + 64))), &p);
+    // Vulkan's k_attn_score stages only ih*(D+64) (keys from memory); CUDA/Metal stage keys too
+    const smem: usize = if (hal.vulkan()) 4 * m.ih * (m.D + 64) else 4 * (64 * (m.D + 1) + m.ih * (m.D + 64));
+    try a.gpu.launch(a.f[if (f8) 6 else 1], .{ @intCast((ng + 63) / 64), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(smem), &p);
 }
 
 fn topk(a: *attn_dev.AttnDev) !void {

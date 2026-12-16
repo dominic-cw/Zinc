@@ -113,6 +113,14 @@ pub const Store = struct {
         return self.saveWith(snap, tokens, false);
     }
 
+    /// A routine prefix-cache spill (an eviction under serving load, not an explicit
+    /// shrink/idle release): prune shorter files of the same tokens, as `save` does.
+    /// Periodic spills at growing lengths would otherwise leave one file per cadence
+    /// step forever (serve-soak: +0.3 files/turn until the byte budget thrashes).
+    pub fn saveSpillWrote(self: *Store, snap: *const Snapshot, tokens: []const u32) !bool {
+        return self.saveWith(snap, tokens, true);
+    }
+
     fn saveWith(self: *Store, snap: *const Snapshot, tokens: []const u32, prune_shorter: bool) !bool {
         const t0 = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
         const e: Entry = .{ .hash = keyHash(self.seed(snap.codec), tokens), .n = tokens.len };

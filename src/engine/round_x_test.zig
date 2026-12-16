@@ -12,6 +12,7 @@ const xcache = @import("xcache.zig");
 const bpx = @import("bpx.zig");
 const kld = @import("kld.zig");
 const Wide = @import("determinism_test.zig").Wide;
+const hal = @import("../gpu/hal.zig");
 
 const prompt = [_]u32{ 3, 141, 59, 26, 5, 35, 89, 79 };
 const toks = [_]u32{ 17, 250, 99, 4, 61 };
@@ -93,6 +94,131 @@ test "a round's rows route the same batched or a row a launch" {
     const r = n - 1;
     try testing.expectEqualSlices(u32, @ptrCast(tab[0 .. 1 + k]), @ptrCast(tab[n * (1 + k) + r * (1 + k) ..][0 .. 1 + k]));
     try testing.expectEqualSlices(u32, @ptrCast(wt[0..k]), @ptrCast(wt[n * k + r * k ..][0..k]));
+    try testing.expect(!gpu.failed);
+}
+
+test "mixed with a row-copy R (batch serving): batched hits equal the per-row hits" {
+    var w: Wide = undefined;
+    try w.init();
+    defer w.deinit();
+    const gpa = testing.allocator;
+    const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    const m = &w.model;
+    const c = &m.cfg;
+    const H = c.hidden_size;
+    const E = c.num_experts;
+    const kk = c.top_k;
+    const L = m.layers.len;
+    const n = toks.len;
+    _ = try offload.upload(gpu, m, .{ .reserve = 0 });
+    const dev = try devstep.Dev.init(gpa, gpu, m);
+    defer dev.deinit();
+    if (dev.xc) |x| x.deinit();
+    dev.xc = (try xcache.XCache.init(gpa, gpu, L, E, H, c.moe_inter, 0, kk, .{})).?;
+    for (m.layers, 0..) |*l, li| if (bpx.cacheable(l.moe.bp.?)) try dev.xc.?.makeResident(li, l.moe.bp.?, .experts);
+    if (dev.xc.?.rot == null and m.layers[0].moe.bp.?.rot != null) dev.xc.?.rot = try @import("xrot.zig").XRot.init(gpa, gpu, H, c.moe_inter) orelse return error.SkipZigTest;
+    try testing.expect(dev.xc.?.canBatchRows(m.layers[0].moe.bp.?.rot != null));
+    var st = try model_zig.State.init(gpa, m);
+    defer st.deinit();
+    st.gpu = gpu;
+    _ = try m.prefill(&st, &prompt, false, null);
+    try dev.push(&st);
+    st.dev = dev;
+    try dev.pf.ensure(dev, c, n);
+    var rx = try @import("round_x.zig").Scratch.make(struct {
+        pub fn alloc(_: @This(), d: *devstep.Dev, floats: usize) !hal.DevPtr {
+            return d.gpu.allocFor(.scratch, floats * 4);
+        }
+    }{}, dev, gpa, H, n);
+    defer {
+        gpu.freeDev(rx.xq);
+        gpu.freeDev(rx.xs);
+        gpu.freeDev(rx.tw);
+        gpu.freeDev(rx.yk);
+        gpu.freeDev(rx.yc);
+        if (rx.b_gu != 0) gpu.freeDev(rx.b_gu);
+        if (rx.b_aq != 0) gpu.freeDev(rx.b_aq);
+        if (rx.b_as != 0) gpu.freeDev(rx.b_as);
+        if (rx.b_grp != 0) gpu.freeDev(rx.b_grp);
+        gpa.free(rx.host);
+    }
+    const xr = try gpu.allocFor(.scratch, H * 4);
+    defer gpu.freeDev(xr);
+    const R = struct {
+        b: *devstep.Dev,
+        x: *xcache.XCache,
+        mo: *const @import("model.zig").Layer,
+        H: usize,
+        r0: usize,
+        xr: hal.DevPtr,
+        pub fn row(r: @This(), i: usize) ![2]hal.DevPtr {
+            const xrb = r.xr;
+            try r.b.gpu.copy(xrb, @import("devstep.zig").Dev.off(r.b.pf.x, (r.r0 + i) * r.H), r.H);
+            if (r.mo.moe.bp.?.rot) |rt| {
+                try r.x.rot.?.x(xrb, rt.gu_seed);
+                r.x.rot_seed = rt.dn_seed;
+                return .{ r.x.rot.?.xq, r.x.rot.?.xs };
+            }
+            return r.x.quantIn(xrb);
+        }
+        pub fn xIn(r: @This()) hal.DevPtr {
+            return @import("devstep.zig").Dev.off(r.b.pf.x, r.r0 * r.H);
+        }
+    };
+    const y = try gpa.alloc(f32, 2 * n * H);
+    defer gpa.free(y);
+    for (0..2) |mode| {
+        // mode 0: batched (what mixed must do), mode 1: reference per-row via hitsRow
+        const xs_h = try gpa.alloc(f32, n * H);
+        defer gpa.free(xs_h);
+        try gpu.get(xs_h, dev.pf.x);
+        const mo = &m.layers[0].moe;
+        const bp = mo.bp.?;
+        var mb = try @import("moe.zig").Batch.init(gpa, c, n);
+        defer {
+            gpa.free(mb.sgu);
+            gpa.free(mb.saq);
+            gpa.free(mb.ssum);
+            gpa.free(mb.ssc);
+            gpa.free(mb.aqx);
+            gpa.free(mb.sumx);
+            gpa.free(mb.scx);
+            gpa.free(mb.slot_y);
+            gpa.free(mb.logits);
+            gpa.free(mb.sg);
+            gpa.free(mb.su);
+            gpa.free(mb.scale);
+            gpa.free(mb.sel);
+            gpa.free(mb.wts);
+            gpa.free(mb.order);
+            gpa.free(mb.start);
+            gpa.free(mb.xs);
+            gpa.free(mb.gu);
+            gpa.free(mb.act);
+            gpa.free(mb.ys);
+        }
+        try gpu.get(mb.logits[0 .. n * E], dev.pf.logits);
+        @import("moe.zig").routeBatch(c, 0, &mb, n);
+        dev.xc.?.setLayer(bp);
+        const nq = toks.len;
+        _ = nq;
+        if (mode == 0) {
+            _ = try @import("round_x.zig").mixed(dev, dev.xc.?, &rx, c, &st, mo, 0, &mb, n, xs_h, true, false, R{ .b = dev, .x = dev.xc.?, .mo = &m.layers[0], .H = H, .r0 = 0, .xr = xr }, dev.pf.y);
+            try gpu.get(y[0 .. n * H], dev.pf.y);
+        } else {
+            try gpu.segEnd();
+            @import("moe.zig").routeBatch(c, 0, &mb, n); // mixed zeroed the hit weights
+            for (0..n) |r| {
+                const q = try R.row(.{ .b = dev, .x = dev.xc.?, .mo = &m.layers[0], .H = H, .r0 = 0, .xr = xr }, r);
+                var es: [xcache.max_hits]u32 = undefined;
+                for (mb.sel[r * kk ..][0..kk], 0..) |e, j| es[j] = @intCast(e);
+                try dev.xc.?.runLayer(0, es[0..kk], mb.wts[r * kk ..][0..kk], q[0], q[1], devstep.Dev.off(dev.pf.y, r * H));
+            }
+            try gpu.get(y[n * H ..][0 .. n * H], dev.pf.y);
+        }
+    }
+    try testing.expectEqualSlices(u32, @ptrCast(y[0 .. n * H]), @ptrCast(y[n * H ..][0 .. n * H]));
     try testing.expect(!gpu.failed);
 }
 

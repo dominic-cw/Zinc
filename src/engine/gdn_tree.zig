@@ -59,8 +59,9 @@ pub fn run(d: *Dev, c: anytype, li: usize, n: usize, tree: u64, raw: Ptr, zp: Pt
     var tw = tree;
     var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn, &tw };
     try d.gpu.launch(kt[0], Dev.grid(cd), .{ 256, 1, 1 }, 0, &p1);
-    // k_gdn_head_t128 normalizes q and k inline, skipping both k_l2norm_n launches
-    if (!inRegs(c) or hal.metal) {
+    // the q/k norms as gdnRun's: an inline copy rounds differently than k_l2norm_n
+    // on some targets (sm_61 clang) and a commit must match the pass to the bit
+    if (!inRegs(c) or hal.metal or !hal.vulkan()) {
         var dku: u32 = @intCast(dk);
         var qs: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
         var one: f32 = 1.0;

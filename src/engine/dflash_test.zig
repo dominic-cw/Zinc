@@ -12,6 +12,10 @@ const Taps = @import("taps.zig").Taps;
 const spec = @import("spec.zig");
 const Mix = @import("spec_mix.zig").Mix;
 const tiny = @import("testdata.zig");
+const pc = @import("../sys/pc.zig");
+const env_unset = struct {
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+}.unsetenv;
 const mem = @import("../mem/mem.zig");
 
 const targets = [_]usize{ 1, 3 };
@@ -373,6 +377,11 @@ test "DFlash2 beside an MTP head in a mix: the head gets streams, the drafter ta
 }
 
 test "DFlash2 in a two-branch mix on the device trunk: the kept branch's taps feed it" {
+    const saved = std.c.getenv("ZINC_SPEC_EVICT");
+    defer {
+        if (saved) |v| _ = pc.setenv("ZINC_SPEC_EVICT", v, 1) else _ = env_unset("ZINC_SPEC_EVICT");
+    }
+    _ = pc.setenv("ZINC_SPEC_EVICT", "0", 1); // pins the fixed tree; pricing covered in spec_sel_test
     const gpa = testing.allocator;
     const gpu = Gpu.init(gpa, 0) catch return error.SkipZigTest;
     defer gpu.deinit();

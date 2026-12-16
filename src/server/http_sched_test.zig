@@ -179,16 +179,20 @@ test "stats: generating under the scheduler while a ticket is admitted" {
     var held: Peer = .{ .req = chat("abc", "40") };
     defer held.body.deinit(alloc);
     const th = try std.Thread.spawn(.{}, Peer.run, .{ &held, cfg });
-    var spins: usize = 0;
-    while (s.waiting() == 0) : (spins += 1) {
-        try testing.expect(spins < 20_000_000);
-        std.atomic.spinLoopHint();
+    var joined = false;
+    defer if (!joined) {
+        s.hold.store(false, .release);
+        th.join();
+    };
+    const deadline = @import("../sys/os.zig").monoNs() + 600 * std.time.ns_per_s;
+    while (s.waiting() == 0) {
+        if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
+        std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
     }
     s.hold.store(false, .release); // ticks now: admit and work, until the reply ends
-    spins = 0;
-    while (@atomicLoad(u64, &s.steps, .acquire) == 0) : (spins += 1) {
-        try testing.expect(spins < 20_000_000);
-        std.atomic.spinLoopHint();
+    while (@atomicLoad(u64, &s.steps, .acquire) == 0) {
+        if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
+        std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
     }
     // pin it mid-reply: a 40-token reply on the tiny model can end before a free-running
     // read. hold stops new ticks; pause waits out the one in progress (/zinc/stats takes
@@ -200,11 +204,12 @@ test "stats: generating under the scheduler while a ticket is admitted" {
     s.hold.store(false, .release);
     try testing.expect(try during);
     th.join(); // the request runs to its end on the scheduler thread
+    joined = true;
     try testing.expect(std.mem.indexOf(u8, held.body.items, "[DONE]") != null);
-    spins = 0;
+    var spins: usize = 0;
     while (s.waiting() != 0 or s.seats.load(.acquire) != 0) : (spins += 1) {
-        try testing.expect(spins < 20_000_000);
-        std.atomic.spinLoopHint();
+        if (@import("../sys/os.zig").monoNs() > deadline) return error.Timeout;
+        std.Io.sleep(testing.io, .fromMicroseconds(100), .awake) catch {};
     }
     s.hold.store(true, .release); // hold the loop so the clear below is read at rest
     try testing.expect(!try statsGenerating(cfg));

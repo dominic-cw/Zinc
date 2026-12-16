@@ -274,10 +274,22 @@ void normQ(F32 g, F32 ww, ptr out_, ptr xq, ptr xs, uint o, uint group, float in
 }
 
 #ifdef K_k_group_rms_q
-PC { ptr x, w, out_, xq, xs; uint group; float eps; uint wmod; } p;
+PC { ptr x, w, out_, xq, xs; uint group; float eps; uint wmod; uint fast; } p;
 void main() {
     uint o = BID.x * p.group;
     F32 g = F32(p.x + uint64_t(o) * 4);
+    // Opt-in (ZINC_RMS2048=1) fast path, mirroring matvec.cu: one 64-group per warp,
+    // summed as v0*v0+v1*v1 instead of the loop's per-thread stride. Off (the default)
+    // the loop below keeps the CUDA loop path's reduction order bit for bit.
+    if (p.fast != 0u && p.group == 2048u) {
+        uint wp = TID.x >> 5, ln = TID.x & 31u;
+        uint i0 = wp * 64u + ln, i1 = i0 + 32u;
+        F32 ww = F32(p.w + uint64_t(BID.x % p.wmod) * p.group * 4ul);
+        float v0 = g.v[i0], v1 = g.v[i1];
+        float inv = inversesqrt(blockSum(v0 * v0 + v1 * v1) / 2048.f + p.eps);
+        put64q(p.out_, p.xq, p.xs, o + wp * 64u, ln, v0 * inv * ww.v[i0], v1 * inv * ww.v[i1]);
+        return;
+    }
     float ss = 0.f;
     for (uint i = TID.x; i < p.group; i += BDIM.x) ss += g.v[i] * g.v[i];
     normQ(g, F32(p.w + uint64_t(BID.x % p.wmod) * p.group * 4), p.out_, p.xq, p.xs, o, p.group, inversesqrt(blockSum(ss) / p.group + p.eps));
@@ -286,12 +298,25 @@ void main() {
 
 // k_moe_out (shy not 0) or k_inject_raw, then k_group_rms_q of the new streams
 #ifdef K_k_add_rms_q
-PC { ptr streams, y, shy, scale, raw, w, out_, xq, xs; uint group; float eps; uint hc; } p;
+PC { ptr streams, y, shy, scale, raw, w, out_, xq, xs; uint group; float eps; uint hc; uint fast; } p;
 void main() {
     uint o = BID.x * p.group;
     F32 g = F32(p.streams + uint64_t(o) * 4), y = F32(p.y), shy = F32(p.shy);
     bool sh = p.shy != 0;
     float f = 2.f * sigm(F32(p.raw).v[BID.x] / p.hc), sg = sh ? sigm(F32(p.scale).v[0]) : 0.f, ss = 0.f;
+    // Opt-in (ZINC_RMS2048=1) fast path, mirroring matvec.cu (see k_group_rms_q).
+    if (p.fast != 0u && p.group == 2048u) {
+        uint wp = TID.x >> 5, ln = TID.x & 31u;
+        uint i0 = wp * 64u + ln, i1 = i0 + 32u;
+        float v0 = g.v[i0] + f * (sh ? y.v[i0] + sg * shy.v[i0] : y.v[i0]);
+        float v1 = g.v[i1] + f * (sh ? y.v[i1] + sg * shy.v[i1] : y.v[i1]);
+        g.v[i0] = v0;
+        g.v[i1] = v1;
+        float inv = inversesqrt(blockSum(v0 * v0 + v1 * v1) / 2048.f + p.eps);
+        F32 ww = F32(p.w + uint64_t(o) * 4ul);
+        put64q(p.out_, p.xq, p.xs, o + wp * 64u, ln, v0 * inv * ww.v[i0], v1 * inv * ww.v[i1]);
+        return;
+    }
     for (uint i = TID.x; i < p.group; i += BDIM.x) {
         float v = g.v[i] + f * (sh ? y.v[i] + sg * shy.v[i] : y.v[i]);
         g.v[i] = v;
@@ -394,7 +419,7 @@ void main() {
 
 // Multi-token fused inject + RMSNorm + int8 quant (prefill_dev.zig): grid = (hc * n, 1, 1), block = 1024.
 #ifdef K_k_inject_rms_q
-PC { ptr streams, y, shy, scale, inj, w, out_, xq, xs; uint group; float eps; uint hc; } p;
+PC { ptr streams, y, shy, scale, inj, w, out_, xq, xs; uint group; float eps; uint hc; uint fast; } p;
 void main() {
     uint b = BID.x, t = b / p.hc, s = b % p.hc;
     uint64_t o = uint64_t(b) * uint64_t(p.group);
@@ -403,7 +428,7 @@ void main() {
     bool sh = p.shy != 0;
     F32 shyt = F32(sh ? p.shy + uint64_t(t) * p.group * 4ul : 0ul);
     float f = F32(p.inj).v[b], sg = sh ? sigm(F32(p.scale).v[t]) : 0.f;
-    if (p.group == 2048u) {
+    if (p.fast != 0u && p.group == 2048u) {
         uint wp = TID.x >> 5, ln = TID.x & 31u;
         uint i0 = wp * 64u + ln, i1 = i0 + 32u;
         float v0 = g.v[i0] + f * (sh ? yt.v[i0] + sg * shyt.v[i0] : yt.v[i0]);

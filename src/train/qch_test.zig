@@ -12,6 +12,9 @@ const fit = @import("qch_fit.zig");
 const Net = @import("qch.zig").Net;
 const data = @import("data.zig");
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 /// Wide (RTN experts, unrotated) or, with gptq, the experts zn compile makes (GPTQ rotated,
 /// refine, scale tune, GPTAQ).
 pub const Bed = struct {
@@ -227,6 +230,38 @@ test "qch in the engine: none and a zero B give the same bits; steps, batches an
     for (0..toks.len * V) |i| try near(on[0][i] - none[0][i], on[1][i] - none[1][i]);
     const last = (toks.len - 1) * V;
     for (0..V) |i| try near(on[0][last + i] - none[0][last + i], on[2][i] - none[2][i]);
+}
+
+test "qch in the engine: ZINC_QCH is read per forward, not only at load" {
+    // kld paired mode flips ZINC_QCH between candidates via setEnvPair: with a head
+    // loaded, =0 must score exactly the no-head logits on every path, =1 (and unset)
+    // the corrected ones.
+    const gpa = testing.allocator;
+    var b: Bed = undefined;
+    try b.init(false);
+    defer b.deinit();
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = &b.w.model;
+    const H = m.cfg.hidden_size;
+    const toks = [_]u32{ 7, 231, 101, 88, 175, 303, 257, 283, 173, 28 };
+    const none = try paths(a, m, &toks);
+    var net = try Net.init(gpa, H, 4, true, 3);
+    defer net.deinit();
+    for (net.b(), 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) * 0.05 - 0.1;
+    m.qch = .{ .H = H, .r = 4, .act = true, .a = net.a(), .b = net.b() };
+    defer m.qch = null;
+    _ = setenv("ZINC_QCH", "0", 1);
+    defer _ = unsetenv("ZINC_QCH");
+    const off = try paths(a, m, &toks);
+    for (none, off) |x, y| try testing.expectEqualSlices(f32, x, y);
+    _ = setenv("ZINC_QCH", "1", 1);
+    const on = try paths(a, m, &toks);
+    try testing.expect(!std.mem.eql(f32, none[0], on[0]));
+    _ = unsetenv("ZINC_QCH");
+    const unset = try paths(a, m, &toks);
+    for (on, unset) |x, y| try testing.expectEqualSlices(f32, x, y);
 }
 
 fn near(want: f32, got: f32) !void {

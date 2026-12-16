@@ -357,7 +357,16 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
     var xs = ch.xs[p.r0 * H ..][0 .. n * H];
     const ys = ch.ys[p.r0 * H ..][0 .. n * H];
     if (l.groute) { // nothing comes back
-        if (host == null and !devstep.serial_shared) try shared(d, &bf, c, mo, n, true);
+        // batched rows: the shared expert beside the routed experts' launches (overlap,
+        // when the multi-row call below will run); otherwise up front, as before
+        var sd: ?xcache.Side = null;
+        var ss: SharedSide(@TypeOf(c), @TypeOf(mo)) = .{ .d = d, .bf = &bf, .c = c, .mo = mo, .n = n, .scale = true };
+        const lap = host == null and !devstep.serial_shared and xcache.rowsBatched() and n >= 2 and xc.?.canBatchRows(mo.bp.?.rot != null) and k <= xcache.max_hits;
+        if (lap) {
+            if (b.rx == null and gpu.mode == .direct) _ = b.scratch(H) catch {};
+        }
+        const will_batch = lap and b.rx != null and n <= b.rx.?.b_cap;
+        if (host == null and !devstep.serial_shared and !will_batch) try shared(d, &bf, c, mo, n, true);
         if (xcache.rowsBatched()) {
             try xc.?.routeRows(bf.logits, E, k, c.norm_topk_prob, n);
             var batched = false;
@@ -367,8 +376,19 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
                     const gu_seed: ?u32 = if (mo.bp.?.rot) |rt| rt.gu_seed else null;
                     const dn_seed: ?u32 = if (mo.bp.?.rot) |rt| rt.dn_seed else null;
                     try xc.?.quantRows(bf.x, rx.xq, rx.xs, n, gu_seed);
-                    try xc.?.runRoutedRowsBatch(li, n, k, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, rx.yk, bf.y, dn_seed);
+                    if (will_batch) {
+                        sd = .{ .ctx = &ss, .f = SharedSide(@TypeOf(c), @TypeOf(mo)).step, .n = 3 };
+                        xcache.side = &sd.?;
+                    }
+                    xc.?.runRoutedRowsBatch(li, n, k, rx.xq, rx.xs, rx.b_gu, rx.b_aq, rx.b_as, rx.b_grp, rx.yk, bf.y, dn_seed) catch |e| {
+                        xcache.side = null; // never leave the side armed past this call
+                        return e;
+                    };
                     batched = true;
+                    if (sd) |*s| {
+                        xcache.side = null;
+                        try s.finish();
+                    }
                 };
             }
             if (!batched) for (0..n) |r| {
@@ -429,10 +449,19 @@ pub fn experts(b: *BatchDev, m: *const Model, p: Part, li: usize, host: ?Host) !
 /// The gated shared expert's parts for n rows (add_sig adds them); scale: its gate's input
 /// too (not when it ran with the router, as they went up together).
 pub fn shared(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize, scale: bool) !void {
+    for (0..3) |i| try sharedStep(d, bf, c, mo, n, scale, i);
+}
+
+/// shared in three steps: 0 gate | up (| scale), 1 silu (and down's int8 x), 2 down.
+pub fn sharedStep(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: usize, scale: bool, i: usize) !void {
     const gpu = d.gpu;
-    if (scale) {
-        try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up, mo.sh_scale }, n, bf.x, &.{ bf.sg, bf.su, bf.scale });
-    } else try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up }, n, bf.x, &.{ bf.sg, bf.su });
+    if (i == 0) {
+        if (scale) {
+            try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up, mo.sh_scale }, n, bf.x, &.{ bf.sg, bf.su, bf.scale });
+        } else try gpu.mmDevEach(&.{ mo.sh_gate, mo.sh_up }, n, bf.x, &.{ bf.sg, bf.su });
+        return;
+    }
+    if (i == 2) return gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
     var sg = bf.sg;
     var su = bf.su;
     var S: u32 = @intCast(c.shared_inter * n);
@@ -445,7 +474,25 @@ pub fn shared(d: *Dev, bf: *const prefill_dev.Bufs, c: anytype, mo: anytype, n: 
         var ps = [_]?*anyopaque{ &sg, &su, &S };
         try gpu.launch(d.k.silu_mul, grid(S), .{ 256, 1, 1 }, 0, &ps);
     }
-    try gpu.mmDev(mo.sh_down, n, bf.sg, bf.shy);
+}
+
+/// The shared expert as an xcache.Side beside the multi-row routed experts: step 0
+/// (gate | up) beside its first launch, silu beside the second, down beside the third
+/// (they read only bf.x and their own buffers).
+pub fn SharedSide(comptime C: type, comptime Mo: type) type {
+    return struct {
+        d: *Dev,
+        bf: *const prefill_dev.Bufs,
+        c: C,
+        mo: Mo,
+        n: usize,
+        scale: bool,
+        const Self = @This();
+        pub fn step(ctx: *anyopaque, i: usize) anyerror!void {
+            const s: *Self = @ptrCast(@alignCast(ctx));
+            try sharedStep(s.d, s.bf, s.c, s.mo, s.n, s.scale, i);
+        }
+    };
 }
 
 /// Once the CPU has the router logits and x: the shared expert sent now, so it runs

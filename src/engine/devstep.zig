@@ -22,6 +22,7 @@ const bpx = @import("bpx.zig");
 const Defer = @import("defer.zig").Defer;
 const xroute = @import("xroute.zig");
 const tlsplit = @import("tlsplit.zig");
+const qch = @import("qch.zig");
 
 /// ZINC_OLD_GDN_HEAD=1: the two-pass head kernel (for A/B checks).
 var old_head = false;
@@ -34,6 +35,9 @@ pub var gdn_seq = false;
 /// ZINC_NO_FUSE=1: decode's conv, head and int8 copy, and each streams update and the next
 /// norm, as separate launches (A/B).
 pub var no_fuse = false;
+/// ZINC_RMS2048=1: the group-2048 fast paths in k_group_rms_q/k_add_rms_q/k_inject_rms_q
+/// (different reduction order than the loop; off by default so default numerics stay put).
+pub var rms2048 = false;
 /// Resident layers route on the CPU (ZINC_CPU_ROUTE=1; tests set it).
 pub var cpu_route = false;
 /// Decode's attention core on the GPU too (attn_dev.zig); ZINC_GPU_ATTN=0 keeps it on the CPU.
@@ -96,6 +100,7 @@ pub const Dev = struct {
     cnt: Ptr = 0, // per key head: blocks of k_gdn_conv_head1n done reading (zero between launches)
     owned: std.ArrayList(Ptr) = .empty,
     pf: @import("prefill_dev.zig").Bufs = .{}, // resident-prefill buffers
+    feed: @import("mtp_feed.zig").Bufs = .{}, // an MTP head's: a prompt's fusion
     xc: ?*xcache.XCache = null, // routed experts cached in VRAM
     ahead: prefetch.Slot = .{}, // routed experts read ahead into L3 (prefetch.zig)
     xpf: ?*@import("xpf.zig").XPf = null, // prefill's routed experts streamed to the GPU
@@ -292,6 +297,10 @@ pub const Dev = struct {
         // int8 activations into the int8 matvecs (ZINC_GPU_ACT8=0: float activations)
         gpu.act8 = if (libc.getenv("ZINC_GPU_ACT8")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
         no_fuse = libc.getenv("ZINC_NO_FUSE") != null;
+        rms2048 = blk: {
+            const v = libc.getenv("ZINC_RMS2048") orelse break :blk false;
+            break :blk !std.mem.eql(u8, std.mem.span(v), "0");
+        };
         // its shape-specialized kernels; a q6 trunk keeps the descriptor gpu_opt.setup picked
         // (this decoder, e.g. MTP's one layer, need not match one, but q6 always needs its widths)
         if (@import("descr.zig").match(c)) |m| {
@@ -368,6 +377,7 @@ pub const Dev = struct {
         if (d.xr) |r| r.deinit(d.gpu);
         // int8 slots are found by buffer address: none may outlive the buffers freed here
         d.gpu.dropSlots();
+        @import("mtp_feed.zig").drop(d);
         d.pf.free(d);
         d.freeChunk();
         if (d.scr != 0) d.gpu.freeDev(d.scr);
@@ -814,13 +824,14 @@ pub const Dev = struct {
     }
 
     /// State-only GDN commit over n kept tokens (verify_dev.keep): skips q/o/z/normw/o_all
-    /// and both k_l2norm_n launches when dk == 128 and dv <= 128, matching gdnRun's state to the bit.
+    /// when dk == 128 and dv <= 128, matching gdnRun's state to the bit. The k norm runs
+    /// as gdnRun's launch, not k_gdn_keep_n128's inline copy (rounds differently on sm_61).
     pub fn gdnKeep(d: *Dev, c: anytype, li: usize, gs: anytype, n: usize, raw: Ptr, zp: Ptr, ap: Ptr, bp: Ptr, op: Ptr, qkv: Ptr) !void {
         const nk = c.num_k_heads;
         const dk = c.k_head_dim;
         const nv = c.num_v_heads;
         const dv = c.v_head_dim;
-        if (hal.metal or dk != 128 or dv > 128 or !d.gdn_on_dev or (!d.gdn_regs and !gdn_seq and n > gdn_seq_max)) return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
+        if (hal.metal or hal.vulkan() or dk != 128 or dv > 128 or !d.gdn_on_dev or (!d.gdn_regs and !gdn_seq and n > gdn_seq_max)) return d.gdnRun(c, li, gs, n, raw, zp, ap, bp, op, qkv);
         const key_dim = nk * dk;
         const cd = 2 * key_dim + nv * dv;
         const gd = d.gdn[li].?;
@@ -835,6 +846,13 @@ pub const Dev = struct {
         var nn: u32 = @intCast(n);
         var p1 = [_]?*anyopaque{ &rawp, &conv, &hist, &qkvp, &cdu, &K, &nn };
         try d.gpu.launch(d.kn.?[0], grid(cd), .{ 256, 1, 1 }, 0, &p1);
+        // k_l2norm_n on k alone, as gdnRun (k_gdn_keep_n128 reads the normalized k)
+        var dku: u32 = @intCast(dk);
+        var one: f32 = 1.0;
+        var nku: u32 = @intCast(nk);
+        var kp = off(qkv, key_dim);
+        var pkq = [_]?*anyopaque{ &kp, &dku, &one, &nku, &cdu };
+        try d.gpu.launch(d.kn.?[1], .{ @intCast(n * nk), 1, 1 }, .{ 128, 1, 1 }, 0, &pkq);
         var s = gd.s;
         var kd: u32 = @intCast(key_dim);
         var aa = ap;
@@ -935,7 +953,8 @@ pub const Dev = struct {
         if (if (H % 64 == 0) try d.gpu.slotFor(d.normed, H * hc) else null) |sl| {
             var xq = sl.xq;
             var xs = sl.xs;
-            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod };
+            var fast: u32 = @intFromBool(rms2048);
+            var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &xq, &xs, &group, &eps, &wmod, &fast };
             try d.gpu.launch(d.k.rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p1);
         } else {
             var p1 = [_]?*anyopaque{ &streams, &nrm, &normed, &group, &eps, &wmod };
@@ -961,7 +980,8 @@ pub const Dev = struct {
             var xq = sl.xq;
             var xs = sl.xs;
             var eps: f32 = c.rms_norm_eps;
-            var p = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &nrm, &normed, &xq, &xs, &H, &eps, &hc };
+            var fast: u32 = @intFromBool(rms2048);
+            var p = [_]?*anyopaque{ &streams, &y, &shy, &sc, &inj, &nrm, &normed, &xq, &xs, &H, &eps, &hc, &fast };
             try d.gpu.launch(d.k.add_rms_q, .{ hc, 1, 1 }, .{ 1024, 1, 1 }, 0, &p);
             return true;
         };
@@ -1412,7 +1432,7 @@ pub const Dev = struct {
             try d.fill(st);
             return null;
         }
-        if (d.qd) |q| try q.apply(gpu, d.xl, 1);
+        if (d.qd) |q| if (qch.enabled()) try q.apply(gpu, d.xl, 1);
         const lrow = if (d.logits_dst != 0) d.logits_dst else d.logits;
         d.logits_dst = 0;
         try gpu.mvDev(model.lm_head, d.xl, lrow);

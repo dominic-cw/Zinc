@@ -1045,6 +1045,14 @@ fn paramError(root: ?std.json.ObjectMap) ?anyerror {
             return error.InvalidSampling;
         };
     }
+    // the rest of the sampling fields are silently ignored when mistyped, then
+    // served with defaults: reject instead (a client that meant to set them
+    // would never know its value was dropped)
+    for ([_][]const u8{ "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty" }) |k| {
+        if (obj.get(k)) |v| if (v != .null and v != .integer and v != .float) return error.InvalidSampling;
+    }
+    if (obj.get("top_k")) |v| if (v != .null and !(v == .integer and v.integer >= 0)) return error.InvalidSampling;
+    if (obj.get("seed")) |v| if (v != .null and v != .integer) return error.InvalidSampling;
     return null;
 }
 
@@ -1270,7 +1278,11 @@ fn wantsProgress(root: ?std.json.ObjectMap) bool {
 pub const sse_headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
 
 /// Request body -> prompt token ids. `thinking` says the prompt ends inside an open <think>.
-pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
+/// Tokenize `body` up to `max_ids` prompt tokens; past that, error.ContextTooLong
+/// (the loopback callers that only count ids then over-count by at most one
+/// segment — bounded work, which is the point: a 2 MiB tool result must not
+/// tokenize whole). maxInt: no cap.
+pub fn promptIdsCapped(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options, max_ids: usize) !Prompt {
     engine.ttft.begin();
     const t0 = engine.ttft.now();
     defer engine.ttft.add(.tokenize, t0);
@@ -1294,7 +1306,29 @@ pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.
     }
     const rendered = try prompt.text(alloc);
     errdefer alloc.free(rendered);
-    return .{ .ids = try tok.encodeSegments(alloc, prompt.segments), .thinking = prompt.effort != .off, .images = images, .rendered = rendered };
+    // Tokenize segment by segment, stopping the moment the prompt passes the
+    // cap: a multi-MB tool result must cost ~cap tokens of work, not its whole
+    // length (serve-fuzz: a 2 MiB result once asked for 80 MiB at once).
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(alloc);
+    for (prompt.segments) |seg| {
+        if (seg.special) {
+            const part = try tok.encode(alloc, seg.text);
+            defer alloc.free(part);
+            if (ids.items.len + part.len > max_ids) return error.ContextTooLong;
+            try ids.appendSlice(alloc, part);
+        } else {
+            const part = try tok.encodeOrdinaryFrom(alloc, seg.text, ids.items.len, max_ids);
+            defer alloc.free(part.ids);
+            if (part.over) return error.ContextTooLong;
+            try ids.appendSlice(alloc, part.ids);
+        }
+    }
+    return .{ .ids = try ids.toOwnedSlice(alloc), .thinking = prompt.effort != .off, .images = images, .rendered = rendered };
+}
+
+pub fn promptIds(alloc: std.mem.Allocator, tok: *const bpe.Tokenizer, api: chat.Api, body: []const u8, opts: chat.Options) !Prompt {
+    return promptIdsCapped(alloc, tok, api, body, opts, std.math.maxInt(usize));
 }
 
 /// Whether an EOF from this thread's client means it left (connection() sets it once the
@@ -1928,7 +1962,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
         var cached: ChatTimings.Cached = .{};
         var thinking = false;
         const raw_out = if (cfg.tokenizer) |tok| blk: {
-            var prompt = try promptIds(alloc, tok, api, req_body, cfg.chat);
+            var prompt = try promptIdsCapped(alloc, tok, api, req_body, cfg.chat, @max(contextSize(cfg), 1));
             defer prompt.deinit(alloc);
             if (cfg.capture_dir) |cd| if (cfg.io) |cio| blk2: {
                 var ca = std.heap.ArenaAllocator.init(alloc);
@@ -3064,7 +3098,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
         const req_root = objectOf(doc);
         request_tools = toolsValue(tools_arena.allocator(), api_now, req_root);
         defer request_tools = null;
-        var prompt = promptIds(alloc, tok, api.?, req_body, cfg.chat) catch |err| {
+        var prompt = promptIdsCapped(alloc, tok, api.?, req_body, cfg.chat, @max(contextSize(cfg), 1)) catch |err| {
             reportChatFailure(fd, api.?, err, false, null);
             return;
         };

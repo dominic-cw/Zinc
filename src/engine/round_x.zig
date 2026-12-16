@@ -83,14 +83,27 @@ fn plan(d: *Dev, c: *const Config, st: *const State, mo: anytype, li: usize) Pla
     return if (x.quota > 0) .cached else .cpu;
 }
 
+/// Whether end runs layer li's n rows' routed experts at once on the GPU (runRoutedRows).
+pub fn rowsAtOnce(d: *Dev, c: *const Config, st: *const State, mo: anytype, li: usize, n: usize) bool {
+    if (plan(d, c, st, mo, li) != .routed or !xcache.rowsBatched()) return false;
+    const x = d.xc orelse return false;
+    return n > 1 and x.canBatchRows(mo.bp != null and mo.bp.?.rot != null) and c.top_k <= xcache.max_hits;
+}
+
 /// Before the GPU's work: the router logits and x down (one wait), unless layer li routes
 /// on the GPU. Then the caller queues the shared expert (batch_round.sharedBeside), and end
 /// runs the routed ones.
 pub fn begin(d: *Dev, c: *const Config, st: *const State, mo: anytype, li: usize, n: usize, ch: *prefill.Chunk) !void {
     if (plan(d, c, st, mo, li) == .routed) return;
     const bf = &d.pf;
-    try d.gpu.get(ch.mb.logits[0 .. n * c.num_experts], bf.logits);
-    try hal.Backend.download(std.mem.sliceAsBytes(ch.xs[0 .. n * c.hidden_size]), bf.x, d.gpu.stream);
+    // ch.mb.logits and ch.xs are page-locked when they are the Verify's (verify_dev):
+    // the gets then skip the pre-sync, and x waits properly (an async download into
+    // pageable memory was read back without a wait on this path)
+    const vf = d.vf;
+    const xs_ring = vf != null and vf.?.pinned[1].host_ptr != null and ch.xs.ptr == vf.?.ch.xs.ptr;
+    const lg_ring = vf != null and vf.?.pinned[2].host_ptr != null and ch.mb.logits.ptr == vf.?.ch.mb.logits.ptr;
+    try d.gpu.getWithPinned(ch.mb.logits[0 .. n * c.num_experts], bf.logits, lg_ring);
+    try d.gpu.getWithPinned(ch.xs[0 .. n * c.hidden_size], bf.x, xs_ring);
 }
 
 /// The routed experts of n rows into d.pf.y; with deferral, each row's deferred experts

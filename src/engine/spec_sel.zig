@@ -1,5 +1,7 @@
 //! spec_pick for a decode loop (Session, the server's rounds): choose before a round, learn
-//! its rows' routing after. ZINC_SPEC_EVICT=0: off (every draft verified, as before);
+//! its rows' routing after. Adaptive rounds price their drafts here; fixed-depth and
+//! mix rounds opt in through the same switch (Sel.onSetup, on by default).
+//! ZINC_SPEC_EVICT=0: off (every draft verified, as before);
 //! ZINC_SPEC_ROUTE_KEY=pair: guess by (previous, token); ZINC_SPEC_ROUTE_STATS=1: print the
 //! guesses' recall at exit.
 const std = @import("std");
@@ -30,9 +32,15 @@ pub const Sel = struct {
     n: usize = 0,
     guess: f64 = -1, // spec_pick's, for the rows laid out (-1: none)
 
-    pub fn on() bool {
+    /// The switch for rounds Depth.pick does not govern (fixed-depth and mix rounds):
+    /// on by default, ZINC_SPEC_EVICT=0 turns expert pricing off there too.
+    pub fn onSetup() bool {
         const v = std.c.getenv("ZINC_SPEC_EVICT") orelse return true;
         return !std.mem.eql(u8, std.mem.span(v), "0");
+    }
+
+    pub fn on() bool {
+        return onSetup();
     }
 
     /// Null when off or the model is too wide for it.
@@ -95,6 +103,7 @@ pub const Sel = struct {
             r.kb = 0;
         }
         r.own = lead(own, out[0..r.k]);
+        r.swapped = p.ka == 0 and p.kb > 0;
         return r;
     }
 
@@ -160,7 +169,7 @@ pub const Sel = struct {
 
 /// After apply: the chain's length, the second branch's, the first drafter's drafts in the
 /// chain (its verified count), spec_pick's guess.
-pub const Applied = struct { k: usize, kb: usize, own: usize, guess: f64 };
+pub const Applied = struct { k: usize, kb: usize, own: usize, guess: f64, swapped: bool = false };
 
 /// The second drafter's drafts a round verifies: its branch, or the part the chain holds.
 pub fn altVerified(alt: []const u32, kb: usize, chain: []const u32) usize {

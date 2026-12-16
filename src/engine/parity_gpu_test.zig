@@ -919,12 +919,13 @@ test "k_inject_rms_q4 matches k_inject_rms_q within tolerance (with and without 
         var hu = H;
         var hcu = hc;
         var epsu = eps;
+        var fastu: u32 = 0;
         {
             var ps = d_s0;
             var po = d_o0;
             var pq = d_q0;
             var pxs = d_xs0;
-            var pa = [_]?*anyopaque{ &ps, &py, &pshy, &psc, &pinj, &pw, &po, &pq, &pxs, &hu, &epsu, &hcu };
+            var pa = [_]?*anyopaque{ &ps, &py, &pshy, &psc, &pinj, &pw, &po, &pq, &pxs, &hu, &epsu, &hcu, &fastu };
             try gpu.launch(fq, .{ hc * n_tok, 1, 1 }, .{ 1024, 1, 1 }, 0, &pa);
         }
         {

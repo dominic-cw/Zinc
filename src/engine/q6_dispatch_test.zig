@@ -217,6 +217,45 @@ test "q6 weights: groups run as one matrix, one-row and skinny, like the int8 gr
     try testing.expect(!gpu.failed);
 }
 
+test "q6 direct TC GEMM equals unpack+TC (both tiles, ragged)" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    try setup(gpu);
+    defer gpu.dropSlots();
+    defer gz.tc_off = false;
+    defer gz.q6tc_off = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x1206);
+    const rnd = prng.random();
+    // >1024 rows exercises the 128-row tile; small rows the 64-row tile; n ragged.
+    for ([_][2]usize{ .{ 1030, 2048 }, .{ 300, 512 }, .{ 130, 4096 } }) |rc| {
+        const rows = rc[0];
+        const cols = rc[1];
+        const p = try makePair(arena.allocator(), rnd, rows, cols);
+        try gpu.uploadQ8(p.m8);
+        try gpu.uploadQ6(p.m6);
+        for ([_]usize{ 64, 100, 257 }) |n| {
+            const x = try randomX(arena.allocator(), gpu, rnd, n, cols);
+            defer gpu.freeDev(x);
+            const y8 = try gpu.allocF32(n * rows);
+            const y6 = try gpu.allocF32(n * rows);
+            defer gpu.freeDev(y8);
+            defer gpu.freeDev(y6);
+            try gpu.mmDev(p.m8, n, x, y8); // unpack+TC reference
+            try gpu.mmDev(p.m6, n, x, y6); // direct q6 TC (if loaded)
+            try expectSame(gpu, arena.allocator(), y8, y6, n * rows);
+            if (gpu.mod80 != null) {
+                gz.q6tc_off = true; // force the unpack path on the q6 weights
+                try gpu.mmDev(p.m6, n, x, y6);
+                gz.q6tc_off = false;
+                try expectSame(gpu, arena.allocator(), y8, y6, n * rows);
+            }
+        }
+    }
+    try testing.expect(!gpu.failed);
+}
+
 test "q6 weights: k_q6_unpack makes uploadQ8's bytes, padding included" {
     const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
     defer gpu.deinit();

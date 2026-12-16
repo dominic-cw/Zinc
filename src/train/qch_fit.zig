@@ -11,6 +11,7 @@ const nn = @import("nn.zig");
 const loss = @import("loss.zig");
 const Net = @import("qch.zig").Net;
 const dv = @import("../engine/draft_vocab.zig");
+const topkmod = @import("../cli/kld_topk.zig");
 
 /// Positions: the quantized model's lm_head input and the teacher's top-k log-probabilities
 /// (full: its logits, for evalFull; next: the text's next tokens, for perplexity).
@@ -22,13 +23,50 @@ pub const Set = struct {
     lq: []const f32,
     full: []const f32 = &.{}, // [n][V]
     next: []const u32 = &.{},
+    topk_ref: []const u8 = &.{}, // Q4ZT window bytes when full is empty (evalTopk)
+    topk_k: usize = 0,
 
     /// Positions i..i+m (V from full's length: lm may be a draft vocabulary's rows).
     pub fn slice(s: Set, H: usize, i: usize, m: usize) Set {
         const V = if (s.n > 0) s.full.len / s.n else 0;
-        return .{ .n = m, .k = s.k, .x = s.x[i * H ..][0 .. m * H], .ids = s.ids[i * s.k ..][0 .. m * s.k], .lq = s.lq[i * s.k ..][0 .. m * s.k], .full = if (s.full.len > 0) s.full[i * V ..][0 .. m * V] else &.{}, .next = if (s.next.len > 0) s.next[i..][0..m] else &.{} };
+        return .{ .n = m, .k = s.k, .x = s.x[i * H ..][0 .. m * H], .ids = if (s.k > 0) s.ids[i * s.k ..][0 .. m * s.k] else &.{}, .lq = if (s.k > 0) s.lq[i * s.k ..][0 .. m * s.k] else &.{}, .full = if (s.full.len > 0) s.full[i * V ..][0 .. m * V] else &.{}, .next = if (s.next.len > 0) s.next[i..][0..m] else &.{}, .topk_ref = if (s.topk_ref.len > 0) s.topk_ref[i * topkmod.recBytes(s.topk_k) ..][0 .. m * topkmod.recBytes(s.topk_k)] else &.{}, .topk_k = s.topk_k };
     }
 };
+
+/// Top-k KL and top-1 against a Q4ZT record (kld_topk.position); net null: uncorrected.
+pub fn evalTopk(gpa: std.mem.Allocator, pool: ?*Pool, net: ?*Net, lm: Mat, s: Set, rec: []const u8) !Metrics {
+    const V = lm.rows;
+    const H = lm.cols;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const c: nn.Ctx = .{ .gpa = gpa, .a = ar.allocator(), .pool = pool };
+    var r: Metrics = .{};
+    var nll: f64 = 0;
+    var nll_t: f64 = 0;
+    const B = 256;
+    const z = try c.alloc(B * V);
+    const xc = try c.alloc(B * H);
+    var i: usize = 0;
+    while (i < s.n) : (i += B) {
+        const m = @min(B, s.n - i);
+        const x = s.x[i * H ..][0 .. m * H];
+        if (net) |nt| _ = try nt.forward(c, m, x, xc) else @memcpy(xc[0 .. m * H], x);
+        try gemm.fwd(gpa, pool, lm, m, xc[0 .. m * H], z[0 .. m * V]);
+        for (0..m) |j| {
+            const p = topkmod.position(rec[(i + j) * topkmod.recBytes(s.topk_k) ..][0..topkmod.recBytes(s.topk_k)], s.topk_k, z[j * V ..][0..V], s.next[i + j]);
+            r.kl += p.kl;
+            r.top1 += @floatFromInt(@intFromBool(p.top1));
+            nll += p.nll;
+            nll_t += p.nll_ref;
+        }
+    }
+    const nf: f64 = @floatFromInt(@max(s.n, 1));
+    r.kl /= nf;
+    r.top1 /= nf;
+    r.ppl = @exp(nll / nf);
+    r.ppl_teacher = @exp(nll_t / nf);
+    return r;
+}
 
 pub const Opts = struct {
     epochs: usize = 30,

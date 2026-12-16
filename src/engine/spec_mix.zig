@@ -51,6 +51,8 @@ pub const Source = struct {
 pub const Pick = struct { src: usize, k: usize };
 pub const Plan = struct { a: ?Pick = null, b: ?Pick = null, value: f64 = 0 };
 
+/// spec_sel trims a mix round's plan after plan() (session.zig): syncPlan keeps plan_now
+/// honest for propose/observe when ZINC_SPEC_EVICT is on (default).
 pub const Mix = struct {
     srcs: [3]Source = undefined,
     n: usize = 0,
@@ -63,6 +65,8 @@ pub const Mix = struct {
     fixed: ?Plan = null,
     /// Rounds left without trees (a tree went unverified: no mirror or no room for it).
     no_trees: u32 = 0,
+    /// Rounds spec_sel cut this plan (trimmed there; here only the plan sync is kept).
+    trimmed: u64 = 0,
 
     pub fn add(m: *Mix, kind: Kind, d: spec.Drafter) void {
         std.debug.assert(m.n < m.srcs.len);
@@ -179,6 +183,21 @@ pub const Mix = struct {
         const n = s.d.propose(s.d.ctx, history, out[0..k]);
         s.timed(Gpu.now() - t0, k);
         return n;
+    }
+
+    /// spec_sel (session.zig) cut plan_now's depths or swapped its branches for this
+    /// round: the sources score what was verified, not what was planned.
+    pub fn syncPlan(m: *Mix, ka: usize, kb: usize, swapped: bool) void {
+        const pl = &m.plan_now;
+        if (swapped) { // the second branch ran as the chain
+            if (pl.b) |*b| b.k = ka;
+            pl.* = .{ .a = pl.b };
+        } else {
+            if (pl.a) |*a| a.k = @min(a.k, ka);
+            if (pl.b) |*b| b.k = @min(b.k, kb);
+        }
+        if (pl.b != null and pl.b.?.k == 0) pl.b = null;
+        if (pl.a != null and pl.a.?.k == 0) pl.* = .{ .a = pl.b };
     }
 
     fn observeAt(m: *Mix, pk: ?Pick, accepted: usize, drafted: usize) void {
@@ -304,4 +323,33 @@ test "mix: two sources that each hold half the time go in one tree when rows are
     const dear = timedDepth(20);
     m.rounds = 1;
     try tt.expectEqual(null, m.plan(&dear, 4, true, &.{}).b);
+}
+
+test "mix syncPlan: expert pricing cuts depths and swaps branches the sources then score" {
+    var x: Fake = .{ .tok = 1 };
+    var y: Fake = .{ .tok = 2 };
+    var m: Mix = .{};
+    m.add(.mtp, x.drafter());
+    m.add(.dflash, y.drafter());
+    m.plan_now = .{ .a = .{ .src = 0, .k = 4 }, .b = .{ .src = 1, .k = 3 } };
+    m.syncPlan(2, 1, false); // trimmed both
+    try tt.expectEqual(2, m.plan_now.a.?.k);
+    try tt.expectEqual(1, m.plan_now.b.?.k);
+    // observe scores only the verified depths (2 and 1), not the planned 4 and 3
+    var out: [8]u32 = undefined;
+    const na = m.primary().propose(&m, &.{}, &out);
+    const nb = m.second().propose(&m, &.{}, &out);
+    try tt.expectEqual(2, na);
+    try tt.expectEqual(1, nb);
+    // swapped: the second branch ran as the chain and its source scores it
+    m.plan_now = .{ .a = .{ .src = 0, .k = 4 }, .b = .{ .src = 1, .k = 3 } };
+    m.syncPlan(2, 0, true);
+    try tt.expect(m.plan_now.b == null);
+    try tt.expectEqual(1, m.plan_now.a.?.src);
+    try tt.expectEqual(2, m.plan_now.a.?.k);
+    // cut to zero: the other branch stands alone
+    m.plan_now = .{ .a = .{ .src = 0, .k = 4 }, .b = .{ .src = 1, .k = 3 } };
+    m.syncPlan(0, 2, false);
+    try tt.expectEqual(1, m.plan_now.a.?.src);
+    try tt.expectEqual(2, m.plan_now.a.?.k);
 }

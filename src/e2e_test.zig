@@ -128,6 +128,7 @@ fn startCtx(io: std.Io, a: std.mem.Allocator, root: []const u8, ctx: ?[]const u8
 }
 
 test "zn chat uses a running server; zn status and zn stop" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no pid_t (handle server)
     const io = t.io;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
@@ -243,6 +244,7 @@ test "zn eval against the tiny model, end to end" {
 // The serve that `zn eval --local` starts dies with it, even when eval is SIGKILLed
 // (sys/child.zig): no 13 GB orphan after a killed eval.
 test "zn eval --local: a killed eval takes its server with it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: poll on a pipe, no pid tree
     const io = t.io;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
@@ -316,6 +318,7 @@ fn request(port: u16, req: []const u8, buf: []u8) ![]const u8 {
 }
 
 test "POST /zinc/admin/restart stops gracefully and comes back in the same process" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no pid_t (handle server)
     const io = t.io;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
@@ -490,4 +493,113 @@ test "RSS vs plan: RssAnon and VmRSS stay within the --ram budget and the planne
     const after_gen = zinc.rss_check.measured(pid);
     try t.expect(zinc.rss_check.withinPlan(plan, after_gen));
     std.debug.print("RSS vs plan: after load RssAnon {d} B VmRSS {d} B; after generation RssAnon {d} B VmRSS {d} B; plan {d} B, tolerance {d}\n", .{ a_load, after_load.vm_rss.?, after_gen.rss_anon.?, after_gen.vm_rss.?, plan, zinc.rss_check.tol_floor });
+}
+
+fn countDirEntries(io: std.Io, path: []const u8) usize {
+    var d = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return 0;
+    defer d.close(io);
+    var n: usize = 0;
+    var it = d.iterate();
+    while (it.next(io) catch null) |_| n += 1;
+    return n;
+}
+
+fn countProc(p: []const u8) usize {
+    var d = std.Io.Dir.openDirAbsolute(std.testing.io, p, .{ .iterate = true }) catch return 0;
+    defer d.close(std.testing.io);
+    var n: usize = 0;
+    var it = d.iterate();
+    while (it.next(std.testing.io) catch null) |_| n += 1;
+    return n;
+}
+
+fn procFdsThreads(pid: i32) struct { fds: usize, threads: usize } {
+    const a = std.testing.allocator;
+    const fdp = std.fmt.allocPrint(a, "/proc/{d}/fd", .{pid}) catch return .{ .fds = 0, .threads = 0 };
+    defer a.free(fdp);
+    const tp = std.fmt.allocPrint(a, "/proc/{d}/task", .{pid}) catch return .{ .fds = 0, .threads = 0 };
+    defer a.free(tp);
+    return .{ .fds = countProc(fdp), .threads = countProc(tp) };
+}
+
+test "serve soak (short): 100 turns over two growing histories leak no fds, threads or unbounded cache files" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    var s = try startCtx(io, a, root, "4096");
+    defer s.child.kill(io);
+    const pid: i32 = @intCast(s.child.id.?);
+    const conv_dir = try std.fmt.allocPrint(a, "{s}/.zinc/cache/conv", .{s.home});
+    defer a.free(conv_dir);
+    // Two histories, each a JSON messages array body, growing by a tool-result
+    // bulk every 7th turn; compacted (middle dropped) every 25th; a subagent
+    // session every 20th turn, alternating the two extra APIs.
+    var msgs: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer msgs[0].deinit(a);
+    defer msgs[1].deinit(a);
+    for (&msgs) |*m| try m.appendSlice(a, "[{\"role\":\"system\",\"content\":\"You are a coding agent. Be brief.\"}");
+    const at_start = procFdsThreads(pid);
+    var files_start: usize = countDirEntries(io, conv_dir);
+    for (0..2) |si| {
+        for (0..50) |k| {
+            if (k > 0 and k % 25 == 0) { // compaction-style rewrite of early history
+                msys_compact(a, &msgs[si]);
+            }
+            try msgs[si].appendSlice(a, ",");
+            var chunk: std.Io.Writer.Allocating = .init(a);
+            defer chunk.deinit();
+            try chunk.writer.print("{{\"role\":\"user\",\"content\":\"s{d} turn {d} fix src/f{d}.zig ", .{ si, k, k });
+            if (k % 7 == 0) for (0..2000) |_| try chunk.writer.writeByte('x');
+            try chunk.writer.writeAll("\"}");
+            try msgs[si].appendSlice(a, chunk.written());
+            var body: std.Io.Writer.Allocating = .init(a);
+            defer body.deinit();
+            try body.writer.print("{{\"stream\":true,\"temperature\":0,\"max_tokens\":8,\"messages\":{s}]}}", .{msgs[si].items});
+            const r = try zinc.hclient.fetch(a, "POST", s.port, "/v1/chat/completions", null, body.written(), 60);
+            _ = r.body; // a slice of fetch's buffer: freed with it, not by us
+            if (r.status == 400) { // the small ctx refuses: the client compacts and retries once
+                msys_compact(a, &msgs[si]);
+                body.clearRetainingCapacity();
+                try body.writer.print("{{\"stream\":true,\"temperature\":0,\"max_tokens\":8,\"messages\":{s}]}}", .{msgs[si].items});
+                const r2 = try zinc.hclient.fetch(a, "POST", s.port, "/v1/chat/completions", null, body.written(), 60);
+                _ = r2.body;
+            }
+            if (k % 20 == 0) { // short-lived subagent beside the main sessions
+                const sub = "{\"stream\":true,\"max_tokens\":4,\"messages\":[{\"role\":\"user\",\"content\":\"sub: read src/a.zig\"}]}";
+                const rs = try zinc.hclient.fetch(a, "POST", s.port, "/v1/chat/completions", null, sub, 30);
+                _ = rs.body;
+            }
+        }
+        _ = &files_start;
+    }
+    try std.Io.sleep(io, .fromMilliseconds(500), .awake); // let disconnects/saves settle
+    const at_end = procFdsThreads(pid);
+    const files_end = countDirEntries(io, conv_dir);
+    const health = try zinc.hclient.fetch(a, "GET", s.port, "/health", null, "", 10);
+    _ = health.body;
+    std.debug.print("soak short: fds {d}->{d} threads {d}->{d} conv_files {d}->{d} health_bytes {d}\n", .{ at_start.fds, at_end.fds, at_start.threads, at_end.threads, files_start, files_end, health.body.len });
+    try t.expect(at_end.fds <= at_start.fds + 4);
+    try t.expect(at_end.threads <= at_start.threads + 4);
+    // Bounded growth: checkpoints of distinct histories are kept (byte-budgeted
+    // in conv_store), but same-conversation shorter files must not accumulate
+    // one per eviction; 100 short turns stay far under that.
+    try t.expect(files_end <= 60);
+}
+
+fn msys_compact(a: std.mem.Allocator, m: *std.ArrayList(u8)) void {
+    const keep_from = std.mem.indexOf(u8, m.items[m.items.len / 2 ..], "{\"role\"") orelse return;
+    const tail = m.items[m.items.len / 2 + keep_from ..];
+    const head_len = std.mem.indexOfScalar(u8, m.items, '}') orelse return;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    out.appendSlice(a, m.items[0 .. head_len + 1]) catch return;
+    out.appendSlice(a, ",{\"role\":\"user\",\"content\":\"[compacted]\"}") catch return;
+    out.appendSlice(a, tail) catch return;
+    m.clearRetainingCapacity();
+    m.appendSlice(a, out.items) catch {};
 }

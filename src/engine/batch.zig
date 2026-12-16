@@ -12,6 +12,7 @@ const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 const moe = @import("moe.zig");
 const row = prefill.row;
+const qch = @import("qch.zig");
 
 /// Scratch for up to `cap` streams.
 pub const Scratch = struct {
@@ -131,7 +132,7 @@ pub fn round(m: *const Model, sc: *Scratch, items: []const Item, logits: []f32, 
         }
         st.pos += it.tokens.len;
     }
-    if (m.qch) |*q| q.applyRows(n, xs[0 .. n * H]);
+    if (m.qch) |*q| if (qch.enabled()) q.applyRows(n, xs[0 .. n * H]);
     st0.matmat(m.lm_head, n, xs, logits[0 .. n * c.vocab_size]);
 }
 

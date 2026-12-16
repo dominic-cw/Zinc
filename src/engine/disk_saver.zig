@@ -72,7 +72,7 @@ pub const Saver = struct {
     fork_ns: std.atomic.Value(u64) = .init(0), // the last fork, on offer's thread
 
     const Job = struct { snap: Snapshot, tokens: []u32, dir: []u8, variant: u64 };
-    const Spill = struct { snap: Snapshot, tokens: []u32, bytes: u64 };
+    const Spill = struct { snap: Snapshot, tokens: []u32, bytes: u64, prune_shorter: bool = false };
 
     pub const SpillHook = struct { ctx: *anyopaque, f: *const fn (*anyopaque, u64, u64) void };
 
@@ -120,12 +120,12 @@ pub const Saver = struct {
     /// forked, recurrent state copied) on this thread, never written here. false when
     /// the queue is full or stopped (the caller drops the spill and frees its entry).
     /// `bytes` is the entry's size in bytes (Cost learns from finished spills).
-    pub fn offerSpill(s: *Saver, snap: *const Snapshot, tokens: []const u32, bytes: u64) bool {
+    pub fn offerSpill(s: *Saver, snap: *const Snapshot, tokens: []const u32, bytes: u64, prune_shorter: bool) bool {
         s.mutex.lockUncancelable(s.io);
         const ok = s.roomFor(bytes);
         s.mutex.unlock(s.io);
         if (!ok) return false;
-        var job = s.cloneSpill(snap, tokens, bytes) catch return false;
+        var job = s.cloneSpill(snap, tokens, bytes, prune_shorter) catch return false;
         s.mutex.lockUncancelable(s.io);
         if (!s.roomFor(bytes)) {
             s.mutex.unlock(s.io);
@@ -165,12 +165,12 @@ pub const Saver = struct {
         return s.stopped or s.pending >= s.spill_max or (s.pending > 0 and s.spill_bytes >= s.spill_max_bytes);
     }
 
-    fn cloneSpill(s: *Saver, snap: *const Snapshot, tokens: []const u32, bytes: u64) !Spill {
+    fn cloneSpill(s: *Saver, snap: *const Snapshot, tokens: []const u32, bytes: u64, prune_shorter: bool) !Spill {
         var c = try snap.clone(s.gpa);
         errdefer c.deinit();
         const t = try s.gpa.dupe(u32, tokens);
         errdefer s.gpa.free(t);
-        return .{ .snap = c, .tokens = t, .bytes = bytes };
+        return .{ .snap = c, .tokens = t, .bytes = bytes, .prune_shorter = prune_shorter };
     }
 
     fn freeSpill(s: *Saver, j: *Spill) void {
@@ -219,7 +219,7 @@ pub const Saver = struct {
                 const t0 = now(s.io);
                 // written, or a file already there touched (no disk figure: a touch is not
                 // a write, and its microseconds would read as TB/s); an error is a failure
-                const wrote: ?bool = if (s.store) |st| st.saveKeepWrote(&sp.snap, sp.tokens) catch null else null;
+                const wrote: ?bool = if (s.store) |st| (if (sp.prune_shorter) st.saveSpillWrote(&sp.snap, sp.tokens) else st.saveKeepWrote(&sp.snap, sp.tokens)) catch null else null;
                 if (wrote) |w| {
                     _ = s.saves.fetchAdd(1, .monotonic);
                     if (w) if (s.on_spill) |h| h.f(h.ctx, sp.bytes, now(s.io) -% t0);
@@ -394,10 +394,10 @@ test "disk saver: spills queue by bytes; a signal stop drops the queued, the one
         s.stop();
         shutdown.reset();
     }
-    try testing.expect(s.offerSpill(&snap, &toks[0], 100)); // in flight: held in the hook
+    try testing.expect(s.offerSpill(&snap, &toks[0], 100, false)); // in flight: held in the hook
     while (Gate.entered.load(.acquire) == 0) std.Thread.yield() catch {};
-    try testing.expect(s.offerSpill(&snap, &toks[1], 100)); // queued: 200 <= 250
-    try testing.expect(!s.offerSpill(&snap, &toks[2], 100)); // 300 > 250: refused
+    try testing.expect(s.offerSpill(&snap, &toks[1], 100, false)); // queued: 200 <= 250
+    try testing.expect(!s.offerSpill(&snap, &toks[2], 100, false)); // 300 > 250: refused
     shutdown.onSignalForTest(); // a signal stop (no watchdog runs in tests)
     const Stopper = struct {
         fn run(sv: *Saver) void {
@@ -425,7 +425,7 @@ test "disk saver: spills queue by bytes; a signal stop drops the queued, the one
             k.note(b, ns);
         }
     }.f };
-    try testing.expect(s2.offerSpill(&snap, &toks[0], 64 << 20));
+    try testing.expect(s2.offerSpill(&snap, &toks[0], 64 << 20, false));
     s2.wait();
     s2.stop();
     try testing.expectEqual(@as(u64, 1), s2.saves.load(.acquire));

@@ -4,7 +4,9 @@
 //! before the step's last download and land in the host pages after it. The device mirror
 //! is rebuilt from the host when it may be stale (push, another state, a rewind, growth).
 //! NVFP4 host KV is mirrored as its codes (prep encodes, attend decodes in registers);
-//! ZINC_IDX_FP8=1 keeps the mirror's index keys in FP8 (the host's stay f32). What does
+//! ZINC_IDX_FP8=1 keeps the mirror's index keys in FP8 (the host's stay f32; opt-in,
+//! default off: dominic's Vulkan-by-default change held back pending a KL check,
+//! rule +0.005). What does
 //! not fit in VRAM: index keys alone for every layer first (the GPU picks the groups, the
 //! CPU attends; FP8 keys if f32 do not fit), whole layers in what is left (attn_fit.zig).
 const std = @import("std");
@@ -48,15 +50,9 @@ pub const Dims = struct {
         return 4 * (64 * (m.D + 1) + m.ih * (m.D + 64));
     }
 
-    /// The Vulkan k_attn_score* read keys from memory (AMD's drivers allow 32 KB of shared
-    /// memory): only the queries and the heads' dots.
+    /// The Vulkan k_attn_score reads keys from memory: only the queries and the heads' dots.
     fn scoreSmemVk(m: Dims) usize {
         return 4 * m.ih * (m.D + 64);
-    }
-
-    /// Shared bytes the score launch asks for on this backend.
-    fn scoreSmemFor(m: Dims) usize {
-        return if (hal.vulkan()) m.scoreSmemVk() else m.scoreSmem();
     }
 
     fn kvd(m: Dims) usize {
@@ -170,7 +166,7 @@ pub var last_vram_fit: ?usize = null;
 pub fn vramShort(cfg: *const Config, layers: usize, nv4: bool, tokens: usize, free: usize, held: usize) usize {
     const m = Dims.of(cfg);
     if (!m.ok() or layers == 0) return 0;
-    const f8 = idx_fp8 or libc.getenv("ZINC_IDX_FP8") != null;
+    const f8 = idxFp8AtInit();
     const sh = m.shape(nv4, f8 and m.D % 4 == 0);
     const room_b = (free -| vram_keep) +| held;
     const need = sh.bytes(layers, std.mem.alignForward(usize, tokens + min_room, 8 * m.gsz));
@@ -216,8 +212,14 @@ pub fn rowsBudget(cap: usize, tok_bytes: usize) usize {
 fn keepFree() usize {
     return @intCast(@import("placement.zig").keepSet() orelse vram_keep);
 }
-/// FP8 index keys in the mirror (ZINC_IDX_FP8=1 at init).
+/// FP8 index keys in the mirror (opt-in ZINC_IDX_FP8=1 at init; off by default).
 pub var idx_fp8 = false;
+
+/// ZINC_IDX_FP8's word at mirror init: =0 forces f32, any other value forces FP8;
+/// unset: idx_fp8 (plan's word, off by default: FP8 keys are opt-in, see the header).
+pub fn idxFp8AtInit() bool {
+    return if (libc.getenv("ZINC_IDX_FP8")) |v| v[0] != '0' else idx_fp8;
+}
 /// Keys-only layers when whole ones do not fit (ZINC_IDX_KEYS=0 at use: off, those on the CPU).
 pub var keys_mode = true;
 /// The lazy long grant (needLong): ON when the plan sets it (ZINC_LONG_KEYS=1; a plan with
@@ -293,8 +295,7 @@ pub const AttnDev = struct {
         errdefer gpa.destroy(a);
         const vis = m.kb * m.gsz + m.gsz; // most tokens a query sees
         const splits = @min(32, (vis + 63) / 64);
-        const env_f8 = libc.getenv("ZINC_IDX_FP8");
-        const f8 = (if (env_f8) |v| !std.mem.eql(u8, std.mem.span(v), "0") else idx_fp8) and m.D % 4 == 0;
+        const f8 = idxFp8AtInit() and m.D % 4 == 0;
         a.* = .{ .gpa = gpa, .gpu = gpu, .m = m, .layers = &.{}, .splits = splits, .chunk = (vis + splits - 1) / splits, .f = undefined, .combine_q = undefined, .f8 = f8, .f8_cfg = f8 };
         errdefer a.free();
         a.layers = try gpa.alloc(?Layer, n_layers);
@@ -743,7 +744,7 @@ pub const AttnDev = struct {
         const s2 = if (m.ih <= 4 and m.D <= 512 and m.D % 4 == 0 and ng >= score2_from) a.g2[@intFromBool(a.f8)] else null;
         if (s2) |f| {
             try a.gpu.launch(f, .{ @intCast(@max(1, (ng + 255) / 256)), 1, 1 }, .{ 128, 1, 1 }, 0, &p1);
-        } else try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmemFor()), &p1);
+        } else try a.gpu.launch(a.f[if (a.f8) 6 else 1], .{ @intCast(@max(1, (ng + 63) / 64)), 1, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(if (hal.vulkan()) m.scoreSmemVk() else m.scoreSmem()), &p1);
         if (a.twoLevel()) {
             var cs = a.cs;
             var ci = a.cs + topBlocks(ng) * m.kb * 4;
@@ -972,7 +973,7 @@ pub const AttnDev = struct {
         var sc_stride: u32 = @intCast(ng);
         var f8u: u32 = @intFromBool(a.f8);
         var p_score = [_]?*anyopaque{ &g, &pr, &me, &sc, &u[4], &u[5], &u[6], &kb, &inv, &pwu, &iq_off, &mwu, &sc_stride, &f8u };
-        try a.gpu.launch(a.batch_k[1], .{ @intCast(@max(1, (ng + 63) / 64)), nu, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(m.scoreSmemFor()), &p_score);
+        try a.gpu.launch(a.batch_k[1], .{ @intCast(@max(1, (ng + 63) / 64)), nu, 1 }, .{ @intCast(64 * m.ih), 1, 1 }, @intCast(if (hal.vulkan()) m.scoreSmemVk() else m.scoreSmem()), &p_score);
 
         var se = a.r_sel;
         var p_topk = [_]?*anyopaque{ &sc, &me, &se, &u[6], &kb, &mwu, &sc_stride };

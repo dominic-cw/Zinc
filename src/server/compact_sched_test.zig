@@ -241,6 +241,11 @@ test "read-ahead: a running draft forbids the swap, nothing is stored, the send 
     sched.pause();
     sched.unpause();
     const dth = try std.Thread.spawn(.{}, http.testConnection, .{ gpa, cfg, fds[0] });
+    var djoined = false;
+    defer if (!djoined) {
+        sched.hold.store(false, .release);
+        dth.join();
+    };
     // wait until the draft's ticket is filed, then send: the send's pre-turn
     // compaction must see the draft and store nothing; release the hold once the
     // send's own ticket is filed too, i.e. after its swap check.
@@ -265,6 +270,11 @@ test "read-ahead: a running draft forbids the swap, nothing is stored, the send 
     };
     var sender: Sender = .{ .r = &r, .cfg = cfg, .text = text };
     const sth = try std.Thread.spawn(.{}, Sender.run, .{&sender});
+    var sjoined = false;
+    defer if (!sjoined) {
+        sched.hold.store(false, .release);
+        sth.join();
+    };
     waited = 0;
     while (sched.waiting() < 2) : (waited += 1) { // the draft's ticket and the send's
         if (waited > 30_000) return error.Timeout;
@@ -272,6 +282,7 @@ test "read-ahead: a running draft forbids the swap, nothing is stored, the send 
     }
     sched.hold.store(false, .release);
     sth.join();
+    sjoined = true;
     if (sender.err) |e| return e;
     const reply = sender.reply;
     try std.testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 200"));
@@ -280,6 +291,7 @@ test "read-ahead: a running draft forbids the swap, nothing is stored, the send 
     // turn itself generated normally: a draft forbids the swap, it must not stop the send
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"type\":\"compacted\"") == null);
     dth.join();
+    djoined = true;
     _ = std.c.close(fds[1]);
     try std.testing.expectEqual(@as(u8, 0), rec.under_draft); // no summary was written under the draft
     var c = try r.load();

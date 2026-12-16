@@ -154,40 +154,42 @@ pub fn setsockopt(fd: c_int, level: c_int, name: c_int, v: ?*const anyopaque, n:
 /// WSAPoll over sockets; a non-socket entry (a CRT fd) counts as always readable.
 pub fn poll(fds: [*]pollfd, n: usize, timeout: c_int) c_int {
     var buf: [16]WSAPOLLFD = undefined;
-    var map: [16]usize = undefined;
+    var at: [16]usize = undefined; // buf[j] polls fds[at[j]]
     if (n > buf.len) return -1;
     var other: c_int = 0;
-    var ns: usize = 0;
+    var m: usize = 0;
     for (fds[0..n], 0..) |*p, i| {
         p.revents = 0;
-        if (p.fd < 0) continue; // POSIX ignores negative fds; WSAPoll returns POLLNVAL at once
-        if (isSock(p.fd)) {
-            buf[ns] = .{ .fd = s(p.fd), .events = p.events & (POLL.IN | POLL.OUT), .revents = 0 };
-            map[ns] = i;
-            ns += 1;
-        } else {
+        if (p.fd < 0) continue; // ignored, as POSIX does (WSAPoll would answer NVAL at once)
+        if (!isSock(p.fd)) {
             p.revents = p.events & POLL.IN;
             if (p.revents != 0) other += 1;
+            continue;
         }
+        buf[m] = .{ .fd = s(p.fd), .events = p.events & (POLL.IN | POLL.OUT), .revents = 0 };
+        at[m] = i;
+        m += 1;
     }
     // WSAPoll with no sockets fails: sleep out the timeout instead
-    if (ns == 0) {
+    if (m == 0) {
         if (other == 0 and timeout > 0) api.Sleep(@intCast(timeout));
         return other;
     }
-    const r = api.WSAPoll(&buf, @intCast(ns), if (other > 0) 0 else timeout);
+    const r = api.WSAPoll(&buf, @intCast(m), if (other > 0) 0 else timeout);
     if (r < 0) return fail();
-    var ready: c_int = other; // counted here: a cleared HUP leaves an entry not ready
-    for (buf[0..ns], map[0..ns]) |q, idx| {
+    var ready: c_int = other;
+    for (buf[0..m], at[0..m]) |q, i| {
+        const p = &fds[i];
         var rev = q.revents;
         // WSAPoll says POLLHUP on the peer's FIN, half-close included; POSIX keeps that a
-        // readable EOF (read returns 0) and HUP for a dead connection, so do the same: a
-        // client that half-closes after its request is not one that left
-        if ((rev & POLL.HUP) != 0 and (rev & POLL.ERR) == 0) {
+        // readable EOF (read returns 0) and HUP for a dead connection, so do the same. With no
+        // POLLIN asked nothing is ready: http.checkConnection watches a connection with events
+        // 0 once its request is read, and a client that half-closed there has not left.
+        if (rev & POLL.HUP != 0 and rev & POLL.ERR == 0) {
             rev &= ~@as(i16, POLL.HUP);
-            if ((fds[idx].events & POLL.IN) != 0) rev |= POLL.IN;
+            if (p.events & POLL.IN != 0) rev |= POLL.IN;
         }
-        fds[idx].revents = rev;
+        p.revents = rev;
         if (rev != 0) ready += 1;
     }
     return ready;
@@ -216,4 +218,23 @@ pub fn socketpair(af: c_int, ty: c_int, proto: c_int, out: *[2]c_int) c_int {
     }
     out.* = .{ c0, c1 };
     return 0;
+}
+
+test "poll: a peer's half-close is a readable EOF, and no event where none was asked" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest; // (the shim is Windows')
+    const t = std.testing;
+    const libc = @import("pc.zig").c;
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(0, socketpair(AF.INET, SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| {
+        _ = libc.close(fd);
+    };
+    try t.expectEqual(0, libc.shutdown(pair[0], 1)); // SHUT_WR: pair[0] can still read
+    var in = [_]pollfd{.{ .fd = pair[1], .events = POLL.IN, .revents = 0 }};
+    try t.expectEqual(1, poll(&in, 1, 2000));
+    try t.expectEqual(POLL.IN, in[0].revents);
+    // http.checkConnection's watch on a request being answered
+    var none = [_]pollfd{.{ .fd = pair[1], .events = 0, .revents = 0 }};
+    try t.expectEqual(0, poll(&none, 1, 0));
+    try t.expectEqual(0, none[0].revents);
 }

@@ -178,6 +178,50 @@ test "checkpoints: an evicted entry spills to disk and reloads with identical lo
     try testing.expectEqual(@as(u64, 1), c.spilled);
 }
 
+fn countConvFiles(dir: []const u8) !usize {
+    var d = try std.Io.Dir.cwd().openDir(testing.io, dir, .{ .iterate = true });
+    defer d.close(testing.io);
+    var n: usize = 0;
+    var it = d.iterate();
+    while (try it.next(testing.io)) |f| if (std.mem.endsWith(u8, f.name, ".conv")) {
+        n += 1;
+    };
+    return n;
+}
+
+test "checkpoints: routine eviction spills prune shorter files of the same tokens (serve-soak)" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var store = t.store();
+    var c = cache(16);
+    defer c.deinit();
+    c.spill = &store;
+    const base = prompt(null);
+    var a = try session(&t, &c);
+    defer a.deinit();
+    testing.allocator.free(try a.generate(testing.allocator, &base, 4, null, .{}));
+    const one = c.held / @max(1, c.entries.items.len);
+    c.budget = @max(one * 4, 1 << 20); // over one entry, under the kept ones: puts past it evict (and spill)
+    c.every = 0; // marked puts below, at growing lengths (a growing history's ends)
+    var st = try model_zig.State.init(testing.allocator, &t.model);
+    defer st.deinit();
+    for (16..96) |n| {
+        st.reset(&t.model);
+        _ = try t.model.prefill(&st, base[0..n], false, null);
+        c.putKind(&st, base[0..n], .marked) catch {}; // aTooLarge end is refused, never spilled
+    }
+    try testing.expect(c.evictions > 0);
+    // growing histories spilled at every cadence step: without pruning, files
+    // accumulate one per spill; with it, each spill prunes the shorter files
+    // of the same tokens (the longest ends stay, bounded by the live entries).
+    try testing.expect(c.spilled > 0);
+    try testing.expect(try countConvFiles(t.dir) <= 6);
+    const kept = try countConvFiles(t.dir);
+    c.shrinkTo(0); // an explicit release still keeps the shorter checkpoints
+    try testing.expect(try countConvFiles(t.dir) >= kept);
+}
+
 test "checkpoints: a session reloads a spilled checkpoint after an edit, same reply as cold" {
     var t: T = undefined;
     try t.init();

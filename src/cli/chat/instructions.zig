@@ -73,7 +73,9 @@ const State = struct {
 };
 
 fn isSep(c: u8) bool {
-    return c == '/' or c == '\\';
+    // '\' separates paths only on Windows; elsewhere it is a filename byte, so
+    // treating it as a separator there would widen the containment roots below.
+    return c == '/' or (@import("builtin").os.tag == .windows and c == '\\');
 }
 
 fn samePath(a: []const u8, b: []const u8) bool {
@@ -347,8 +349,8 @@ test "audit1: escaping imports and a symlinked AGENTS.md are refused; no git sto
     const abs = try std.fmt.allocPrint(a, "{s}/outside.md", .{root});
     try w(tmp.dir, "repo/AGENTS.md", try std.fmt.allocPrint(a, "repo rules\n@../outside.md\n@link.md\n@inside.md\n@{s}", .{abs}));
     try w(tmp.dir, "repo/inside.md", "inside import");
-    tmp.dir.symLink(io, "../outside.md", "repo/link.md", .{}) catch |e| return if (@import("builtin").os.tag == .windows and e == error.PermissionDenied) error.SkipZigTest else e; // Windows: symlinks need Developer Mode or admin
-    tmp.dir.symLink(io, "../outside.md", "repo2/AGENTS.md", .{}) catch |e| return if (@import("builtin").os.tag == .windows and e == error.PermissionDenied) error.SkipZigTest else e; // Windows: symlinks need Developer Mode or admin
+    try @import("../../testkit.zig").symLink(tmp.dir, "../outside.md", "repo/link.md");
+    try @import("../../testkit.zig").symLink(tmp.dir, "../outside.md", "repo2/AGENTS.md");
     try w(tmp.dir, "plain/AGENTS.md", "at the git root");
     try w(tmp.dir, "plain/sub/AGENTS.md", "sub only");
     try w(tmp.dir, "AGENTS.md", "above the git root leak");
@@ -423,7 +425,7 @@ test "audit1-fix: a project import into home is refused (home is the parent of t
     // a home file replaced by a symlink to the key is refused (exact path):
     // the opened file's real path is the key, not ~/.claude/CLAUDE.md.
     try tmp.dir.deleteFile(io, "home/.claude/CLAUDE.md");
-    tmp.dir.symLink(io, "../repo/.ssh/id_ed25519", "home/.claude/CLAUDE.md", .{}) catch |e| return if (@import("builtin").os.tag == .windows and e == error.PermissionDenied) error.SkipZigTest else e; // Windows: symlinks need Developer Mode or admin
+    try @import("../../testkit.zig").symLink(tmp.dir, "../repo/.ssh/id_ed25519", "home/.claude/CLAUDE.md");
     // the literal @~/.ssh_key line above: '~' is a relative name under the
     // repo, so it never resolved; the absolute form is exercised below.
     const abs_key = try std.fmt.allocPrint(a, "{s}/home/.ssh_key", .{root});
@@ -449,9 +451,18 @@ test "nothing found: no instructions" {
 }
 
 test "path helpers treat slash and backslash separators identically" {
-    try std.testing.expect(samePath("C:\\Users\\a\\.config/zinc/AGENTS.md", "C:\\Users\\a\\.config\\zinc\\AGENTS.md"));
-    try std.testing.expect(!samePath("C:\\Users\\a\\AGENTS.md", "C:\\Users\\b\\AGENTS.md"));
-    try std.testing.expect(beneath("C:\\repo", "C:\\repo\\sub\\CLAUDE.md"));
-    try std.testing.expect(beneath("C:\\", "C:\\AGENTS.md"));
-    try std.testing.expect(!beneath("C:\\repo", "C:\\repo2\\CLAUDE.md"));
+    // '\' is a separator on Windows only; elsewhere it is an ordinary filename
+    // byte, so a sibling directory literally named "root\\evil" is not beneath "root".
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expect(samePath("C:\\Users\\a\\.config/zinc/AGENTS.md", "C:\\Users\\a\\.config\\zinc\\AGENTS.md"));
+        try std.testing.expect(!samePath("C:\\Users\\a\\AGENTS.md", "C:\\Users\\b\\AGENTS.md"));
+        try std.testing.expect(beneath("C:\\repo", "C:\\repo\\sub\\CLAUDE.md"));
+        try std.testing.expect(beneath("C:\\", "C:\\AGENTS.md"));
+        try std.testing.expect(!beneath("C:\\repo", "C:\\repo2\\CLAUDE.md"));
+    } else {
+        try std.testing.expect(!beneath("/tmp/root", "/tmp/root\\evil"));
+        try std.testing.expect(!samePath("/tmp/a\\b", "/tmp/a/b"));
+        try std.testing.expect(beneath("/tmp/repo", "/tmp/repo/sub/CLAUDE.md"));
+        try std.testing.expect(!beneath("/tmp/repo", "/tmp/repo2/CLAUDE.md"));
+    }
 }

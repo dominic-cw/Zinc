@@ -38,7 +38,19 @@ pub const Record = struct {
     ram_total: u64 = 0,
     ram_avail: u64 = 0,
     swap_used: u64 = 0,
-    vram_free: ?u64 = null,
+    vram_free: ?u64 = null, // free at start, before the trunk upload
+    vram_total: ?u64 = null,
+    vram_other: u64 = 0, // total less free at start, less our kernels: other processes (and the context)
+    placed_trunk_bytes: u64 = 0, // the startup plan actually achieved (placement.current)
+    placed_trunk_fits: bool = true,
+    trunk_off: u64 = 0, // trunk bytes left on the CPU at start (gpu_opt.pending.missing)
+    placed_mirror_cap: usize = 0,
+    placed_mtp_bytes: u64 = 0,
+    placed_experts_bytes: u64 = 0, // resident layers plus cache, VRAM
+    full_trunk_bytes: u64 = 0, // what the same plan puts on this card at its total VRAM
+    full_trunk_fits: bool = true,
+    full_mirror_cap: usize = 0,
+    full_mtp_bytes: u64 = 0,
     plan: []const u8 = "",
     experts: []const u8 = "", // ram (copied), locked, mapped, none
     experts_path: []const u8 = "",
@@ -75,6 +87,19 @@ pub fn judge(a: std.mem.Allocator, r: *Record, l: Limits, extra: []const []const
     var why: std.ArrayList([]const u8) = .empty;
     try why.appendSlice(a, extra);
     if (std.mem.eql(u8, r.experts, "mapped")) try why.append(a, "experts file-mapped, not in RAM");
+    // VRAM shortage from other processes, two cases only. A normal desktop (compositor,
+    // Discord, browser) holds ~1-2.7 GiB on an 8 GiB card and shrinks the mirror/MTP --
+    // that stays VALID; the header prints the figures so a reader can see it. INVALID:
+    // (a) the trunk did not fit, or part of it stayed off the GPU, while it fits at the
+    // card's total (a card too small on both plans is not this), or (b) other processes
+    // held more than 45% of the card: well past a desktop (2.5-2.7 of 8 GiB here, ~34%), a game-like
+    // footprint (4.4 GiB held, 3.3 GiB free, case 12-13) that contends for the card.
+    if (r.vram_total) |tot| if (tot > 0) {
+        const trunk_short = r.vram_other > 0 and (!r.placed_trunk_fits or r.trunk_off > 0) and r.full_trunk_fits;
+        const heavy = @as(f64, @floatFromInt(r.vram_other)) > 0.45 * @as(f64, @floatFromInt(tot));
+        if (trunk_short) try why.append(a, try std.fmt.allocPrint(a, "VRAM held by other processes ({d} MiB): trunk did not fit whole on the GPU though it fits at this card's total", .{r.vram_other >> 20}));
+        if (heavy) try why.append(a, try std.fmt.allocPrint(a, "VRAM held by other processes ({d} MiB) over 45% of this card's total", .{r.vram_other >> 20}));
+    };
     if (r.load_start > l.max_load) try why.append(a, try std.fmt.allocPrint(a, "load average {d:.1} > {d:.1}", .{ r.load_start, l.max_load }));
     if (r.anon_refaults_run > l.max_majflt) try why.append(a, try std.fmt.allocPrint(a, "{d} anonymous pages faulted back from swap while measuring > {d}", .{ r.anon_refaults_run, l.max_majflt }));
     if (r.swap_out_run > l.max_swap_pages) try why.append(a, try std.fmt.allocPrint(a, "{d} pages swapped out while measuring > {d}", .{ r.swap_out_run, l.max_swap_pages }));
@@ -221,6 +246,99 @@ test "validity rules" {
     try judge(a.allocator(), &r, .{}, &.{"short rep"});
     try std.testing.expect(!r.valid);
     try std.testing.expectEqual(@as(usize, 5), r.invalid.len);
+}
+
+test "VRAM held by other processes: a desktop stays valid, a game or a trunk shortfall does not" {
+    const hal = @import("../gpu/hal.zig");
+    const placement = @import("../engine/placement.zig");
+    const mem = @import("../mem/mem.zig");
+    // zero the ledger for the duration: FakeCard.free() subtracts vramHeld(), so an exact
+    // 8 GiB card's figures below are the card's, not whatever this process already holds
+    const saved_vram = mem.vram;
+    const saved_kern = mem.kernels.load(.monotonic);
+    defer {
+        mem.vram = saved_vram;
+        mem.kernels.store(saved_kern, .monotonic);
+    }
+    mem.vramReset();
+    try std.testing.expectEqual(@as(u64, 0), mem.vramHeld());
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const A = a.allocator();
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1024 * MiB;
+    const record = struct {
+        fn f(card: hal.FakeCard, w: placement.Want) Record {
+            const free = card.free();
+            const act = placement.plan(placement.qwen4, free, null, w);
+            const full = placement.plan(placement.qwen4, card.total, null, w);
+            return .{
+                .experts = "ram",
+                .load_start = 1,
+                .vram_total = card.total,
+                .vram_free = free,
+                .vram_other = card.outside,
+                .placed_trunk_bytes = act.trunk_bytes,
+                .placed_trunk_fits = act.trunk_fits,
+                .placed_mirror_cap = act.attn_cap,
+                .placed_mtp_bytes = act.mtp_bytes,
+                .placed_experts_bytes = act.xres_bytes + act.xcache_mb * MiB,
+                .full_trunk_bytes = full.trunk_bytes,
+                .full_trunk_fits = full.trunk_fits,
+                .full_mirror_cap = full.attn_cap,
+                .full_mtp_bytes = full.mtp_bytes,
+            };
+        }
+    }.f;
+    // a normal desktop: 1.2 GiB and 2.7 GiB held on an 8 GiB card shrink the placement
+    // (the expert cache the plan can hold, r.placed_experts_bytes) but stay VALID --
+    // 2.7 GiB is under the 45% line (3.6 GiB). (The mirror cap itself stays full at
+    // these figures on this card: placement caps it at the 32K working context.)
+    const w_mtp: placement.Want = .{ .mtp = true };
+    const full_experts = blk: {
+        const f = placement.plan(placement.qwen4, 8 * GiB, null, w_mtp);
+        break :blk f.xres_bytes + f.xcache_mb * MiB;
+    };
+    inline for (.{ @as(u64, 1229), @as(u64, 2765) }) |held_mib| {
+        const card: hal.FakeCard = .{ .total = 8 * GiB, .outside = held_mib * MiB };
+        var r = record(card, w_mtp);
+        try std.testing.expect(r.placed_experts_bytes < full_experts);
+        try std.testing.expect(r.placed_trunk_fits and r.full_trunk_fits);
+        try judge(A, &r, .{}, &.{});
+        try std.testing.expect(r.valid);
+    }
+    // a game: 4.7 GiB held (the 12-13 shape: 4.4 GiB held, 3.3 GiB free) is over 45%
+    {
+        const card: hal.FakeCard = .{ .total = 8 * GiB, .outside = 4700 * MiB };
+        var r = record(card, w_mtp);
+        try std.testing.expect(r.vram_other > 8 * GiB * 35 / 100);
+        try judge(A, &r, .{}, &.{});
+        try std.testing.expect(!r.valid);
+        try std.testing.expect(r.invalid.len == 1 and std.mem.indexOf(u8, r.invalid[0], "over 45% of this card's total") != null);
+    }
+    // clause (a) alone, under 45%: part of the trunk stayed off the GPU though it fits
+    // at the card's total (the plan's own sizes need no other process' bytes simulated)
+    {
+        const card: hal.FakeCard = .{ .total = 8 * GiB, .outside = 1200 * MiB };
+        var r = record(card, .{});
+        try std.testing.expect(r.placed_trunk_fits and r.full_trunk_fits);
+        r.trunk_off = 512 * MiB;
+        try judge(A, &r, .{}, &.{});
+        try std.testing.expect(!r.valid);
+        try std.testing.expect(r.invalid.len == 1 and std.mem.indexOf(u8, r.invalid[0], "trunk did not fit whole") != null);
+        // the same shortfall with nothing held by others is not this rule's business
+        r.vram_other = 0;
+        try judge(A, &r, .{}, &.{});
+        try std.testing.expect(r.valid);
+    }
+    // small card: 2 GiB total, nothing held by others, trunk fits on neither plan: valid
+    {
+        const card: hal.FakeCard = .{ .total = 2 * GiB, .outside = 0 };
+        var r = record(card, .{});
+        try std.testing.expect(!r.placed_trunk_fits and !r.full_trunk_fits);
+        try judge(A, &r, .{}, &.{});
+        try std.testing.expect(r.valid);
+    }
 }
 
 test "compare flags a drop beyond noise, not within it" {

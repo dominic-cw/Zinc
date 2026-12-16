@@ -243,7 +243,7 @@ pub const Cache = struct {
         c.puts += 1;
         c.account(e, 1);
         if (kind == .pinned) _ = c.pin(tokens);
-        while (c.held > c.budget and c.evict(e)) {}
+        while (c.held > c.budget and c.evict(e, true)) {} // put pressure: prune on spill
     }
 
     /// The entry ending exactly at the end of `tokens`, if held (marked used).
@@ -269,7 +269,7 @@ pub const Cache = struct {
     /// The pinned entry to the spill store, kept in memory (serve's stop: a restart reads it
     /// back). Saving a conversation that extends it later supersedes the file.
     pub fn spillPinned(c: *Cache) void {
-        for (c.entries.items) |e| if (e.kind == .pinned) c.spillOut(e);
+        for (c.entries.items) |e| if (e.kind == .pinned) c.spillOut(e, false);
     }
 
     fn addLen(c: *Cache, n: usize) !void {
@@ -289,8 +289,10 @@ pub const Cache = struct {
 
     /// Drop one entry other than `keep`: never restored first (periodic ones before the
     /// marked), then least recently used; never the pinned one. A worthwhile one goes to
-    /// disk on its way out. false: nothing left to drop.
-    fn evict(c: *Cache, keep: ?*Entry) bool {
+    /// disk on its way out. `prune` (a budget eviction under serving load, not an explicit
+    /// shrink/release): its spill prunes shorter files of the same tokens, so they do
+    /// not accumulate one per cadence step (serve-soak). false: nothing left to drop.
+    fn evict(c: *Cache, keep: ?*Entry, prune: bool) bool {
         var at: ?usize = null;
         for (c.entries.items, 0..) |e, i| if (e != keep) {
             const r = e.rank() orelse continue;
@@ -298,14 +300,14 @@ pub const Cache = struct {
             const br = b.rank().?;
             if (at == null or r < br or (r == br and e.used < b.used)) at = i;
         };
-        c.removeAt(at orelse return false);
+        c.removeAt(at orelse return false, prune);
         return true;
     }
 
     /// Entry `at` out: to disk if worth it, its pages and copies freed.
-    fn removeAt(c: *Cache, at: usize) void {
+    fn removeAt(c: *Cache, at: usize, prune: bool) void {
         const e = c.entries.swapRemove(at);
-        c.spillOut(e);
+        c.spillOut(e, prune);
         _ = c.by_key.remove(.{ .hash = e.hash, .len = e.len });
         c.account(e, -1);
         c.evictions += 1;
@@ -325,11 +327,11 @@ pub const Cache = struct {
             const br = b.rank().?;
             if (at == null or r < br or (r == br and e.used < b.used)) at = i;
         }
-        c.removeAt(at orelse return false);
+        c.removeAt(at orelse return false, true); // room for a request: a routine eviction
         return true;
     }
 
-    fn spillOut(c: *Cache, e: *Entry) void {
+    fn spillOut(c: *Cache, e: *Entry, prune_shorter: bool) void {
         const s = c.spill orelse return;
         if (!c.cost.reloadWins(e.len, e.bytes)) return;
         if (c.saver) |sv| {
@@ -339,13 +341,13 @@ pub const Cache = struct {
             // serve's stop, where no helper runs any more and the pinned spill must
             // still land, so fall through to the synchronous write below.
             if (!sv.isStopped()) {
-                const queued = sv.offerSpill(&e.snap, e.tokens, e.bytes);
+                const queued = sv.offerSpill(&e.snap, e.tokens, e.bytes, prune_shorter);
                 if (queued) c.spilled += 1;
                 return;
             }
         }
         const t0 = std.Io.Timestamp.now(s.io, .awake).nanoseconds;
-        const wrote = s.saveKeepWrote(&e.snap, e.tokens) catch return;
+        const wrote = (if (prune_shorter) s.saveSpillWrote(&e.snap, e.tokens) else s.saveKeepWrote(&e.snap, e.tokens)) catch return;
         const dt: u64 = @intCast(@max(1, std.Io.Timestamp.now(s.io, .awake).nanoseconds - t0));
         if (wrote) c.cost.noteDisk(e.bytes, dt); // a touch is no disk figure
         c.spilled += 1;
@@ -357,7 +359,7 @@ pub const Cache = struct {
     pub fn releaseIdle(c: *Cache) void {
         while (c.entries.items.len > 0) {
             if (c.saver) |sv| if (sv.full()) return;
-            if (!c.evict(null)) return;
+            if (!c.evict(null, false)) return; // an explicit release keeps every checkpoint
         }
     }
 
@@ -365,7 +367,7 @@ pub const Cache = struct {
     /// what is worth reading back; the pinned entry stays.
     pub fn shrinkTo(c: *Cache, budget: usize) void {
         c.budget = budget;
-        while (c.held > c.budget and c.evict(null)) {}
+        while (c.held > c.budget and c.evict(null, false)) {}
     }
 
     /// held: the copies plus every KV page, each once.

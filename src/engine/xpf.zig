@@ -219,7 +219,8 @@ pub const XPf = struct {
     seeds: []?[2]u32,
     res: []Ptr = &.{}, // model layer -> resident VRAM experts (XCache.res), 0 if not resident
     res_live: []const Ptr = &.{}, // live XCache.res slice, checked against xadapt eviction
-    res_elig: []bool = &.{}, // model layer eligible for GPU prefill (spansOf + rot_max)
+    res_elig: []bool = &.{}, // model layer eligible for GPU prefill once resident (resEligible)
+    res_gu4: []bool = &.{}, // model layer's gate_up is Q4 (else BP3)
     res_seeds: []?[2]u32 = &.{},
     res_stride: usize = 0,
     res_off: [4]usize = .{ 0, 0, 0, 0 },
@@ -257,6 +258,9 @@ pub const XPf = struct {
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
     k_res: [2]hal.Func = .{ null, null }, // k_xpf_gu_res[_tc], k_xpf_dn_res[_tc]
+    k_res_gu4: hal.Func = null, // k_xpf_gu4_res[_tc] (Vulkan)
+    tc120_pair: ?[2]hal.Func = null, // k_xpf_gu/dn_tc120 when tn=64 (both pairs or neither)
+    res_tc120_pair: ?[2]hal.Func = null,
     k_sum_120: ?hal.Func = null, // k_xpf_sum_120 (256-bit streaming sum)
     tn: usize = TN, // slots per work item (64 on sm_120/Vulkan TC, 32 otherwise)
     xpf_smem: u32 = 0, // dynamic smem for 3-stage sm_120 expert kernels
@@ -309,19 +313,22 @@ pub const XPf = struct {
         @memset(x.res, 0);
         x.res_elig = try gpa.alloc(bool, layers.len);
         @memset(x.res_elig, false);
+        x.res_gu4 = try gpa.alloc(bool, layers.len);
+        @memset(x.res_gu4, false);
         x.res_seeds = try gpa.alloc(?[2]u32, layers.len);
         @memset(x.res_seeds, null);
         const can_res = res != null and !hal.metal;
         var n: usize = 0;
         for (layers, x.lix, 0..) |l, *ix, li| {
             ix.* = -1;
-            if (layerEligible(l, E, H, I)) {
+            if (resEligible(l, E, H, I)) {
                 x.res_elig[li] = true;
+                x.res_gu4[li] = l.?.gu[0].kind == .q4;
                 if (can_res and li < res.?.ptrs.len and res.?.ptrs[li] != 0) {
                     x.res[li] = res.?.ptrs[li];
                     x.res_seeds[li] = if (l.?.rot) |r| .{ r.gu_seed, r.dn_seed } else null;
                     x.n_res += 1;
-                } else if (eg > 0) {
+                } else if (eg > 0 and layerEligible(l, E, H, I)) {
                     ix.* = @intCast(n);
                     n += 1;
                 }
@@ -332,14 +339,26 @@ pub const XPf = struct {
             return refuse("no layer's experts in the streamable formats");
         }
         const use_tc = gpu.hasTc() and !@import("gpu.zig").tc_off;
-        const use_tc120 = use_tc and gpu.mod120 != null;
+        var use_tc120 = use_tc and gpu.mod120 != null;
+        if (use_tc120) { // the 120 tiles need tn=64 (below); commit only when both streamed and resident pairs load
+            const gu = try gpu.func120("k_xpf_gu_tc120");
+            const dn = try gpu.func120("k_xpf_dn_tc120");
+            const nofn: hal.Func = null;
+            const gu_r = if (x.n_res > 0) try gpu.func120("k_xpf_gu_res_tc120") else nofn;
+            const dn_r = if (x.n_res > 0) try gpu.func120("k_xpf_dn_res_tc120") else nofn;
+            if (gu == null or dn == null or (x.n_res > 0 and (gu_r == null or dn_r == null))) {
+                use_tc120 = false;
+            } else {
+                x.tc120_pair = .{ gu.?, dn.? };
+                if (x.n_res > 0) x.res_tc120_pair = .{ gu_r.?, dn_r.? };
+            }
+        }
         if (x.n_res > 0) {
             x.res_live = res.?.ptrs;
             x.res_stride = res.?.stride;
             x.res_off = res.?.off;
             if (use_tc120) {
-                x.k_res[0] = (try gpu.func120("k_xpf_gu_res_tc120")) orelse (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
-                x.k_res[1] = (try gpu.func120("k_xpf_dn_res_tc120")) orelse (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
+                x.k_res = x.res_tc120_pair.?;
             } else if (use_tc) {
                 x.k_res[0] = (try gpu.func80("k_xpf_gu_res_tc80")) orelse try gpu.func("k_xpf_gu_res_tc");
                 x.k_res[1] = (try gpu.func80("k_xpf_dn_res_tc80")) orelse try gpu.func("k_xpf_dn_res_tc");
@@ -347,6 +366,7 @@ pub const XPf = struct {
                 x.k_res[0] = try gpu.func("k_xpf_gu_res");
                 x.k_res[1] = try gpu.func("k_xpf_dn_res");
             }
+            if (hal.vulkan()) x.k_res_gu4 = try gpu.func(if (use_tc) "k_xpf_gu4_res_tc" else "k_xpf_gu4_res");
         }
         if (n == 0) {
             x.min_r = 0;
@@ -403,17 +423,10 @@ pub const XPf = struct {
         }
         inline for (.{ "k_quant_x", "k_rot_quant_xn", "k_xpf_gu", "k_xc_act", "k_xc_act_rot", "k_xpf_dn", "k_xpf_sum" }, 0..) |name, i| x.k_[i] = try gpu.func(name);
         if (use_tc120) {
-            const gu120 = try gpu.func120("k_xpf_gu_tc120");
-            const dn120 = try gpu.func120("k_xpf_dn_tc120");
-            if (gu120 != null and dn120 != null) {
-                x.k_[2] = gu120.?;
-                x.k_[5] = dn120.?;
-                x.tn = 64;
-                x.xpf_smem = 47616;
-            } else {
-                x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
-                x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
-            }
+            x.k_[2] = x.tc120_pair.?[0];
+            x.k_[5] = x.tc120_pair.?[1];
+            x.tn = 64;
+            x.xpf_smem = 47616;
         } else if (use_tc) { // the tensor cores, same floats
             x.k_[2] = (try gpu.func80("k_xpf_gu_tc80")) orelse try gpu.func("k_xpf_gu_tc");
             x.k_[5] = (try gpu.func80("k_xpf_dn_tc80")) orelse try gpu.func("k_xpf_dn_tc");
@@ -628,6 +641,7 @@ pub const XPf = struct {
         x.gpa.free(x.lix);
         x.gpa.free(x.res);
         x.gpa.free(x.res_elig);
+        x.gpa.free(x.res_gu4);
         x.gpa.free(x.res_seeds);
         x.gpa.free(x.spans);
         x.gpa.free(x.seeds);
@@ -1210,7 +1224,7 @@ pub const XPf = struct {
             var cols: u32 = @intCast(H);
             var stride: u64 = x.res_stride;
             var p1 = [_]?*anyopaque{ &w, &sc, &wk, &pq, &ps, &ord, &kk, &out, &rows, &cols, &stride };
-            try gpu.launch(x.k_res[0], .{ rows / 64, nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p1);
+            try gpu.launch(if (x.res_gu4[li]) x.k_res_gu4 else x.k_res[0], .{ rows / 64, nw, 1 }, .{ 256, 1, 1 }, x.xpf_smem, &p1);
             var g = x.gu;
             var all = x.all;
             var a = x.aq;
@@ -1294,7 +1308,22 @@ fn refuse(why: []const u8) ?*XPf {
     return null;
 }
 
-/// Whether a model layer's experts can run on GPU prefill (streamed or resident).
+/// Whether a model layer's experts can run on GPU prefill from VRAM where the expert cache
+/// holds them all: the streamable formats, and on Vulkan Q4 gate_up too (k_xpf_gu4_res).
+pub fn resEligible(l: ?bpx.Layer, E: usize, H: usize, I: usize) bool {
+    if (layerEligible(l, E, H, I)) return true;
+    const ly = l orelse return false;
+    if (!hal.vulkan() or (ly.rot != null and (H > rot_max or I > rot_max))) return false;
+    if (ly.gu.len != E or ly.dn.len != E) return false;
+    for (ly.gu, ly.dn) |g, d| {
+        if (g.kind != .q4 or d.kind != .q4) return false;
+        if (g.rows != 2 * I or g.cols != H or g.n_groups != H / 128 or g.n_row_tiles != 2 * I / 8) return false;
+        if (d.rows != H or d.cols != I or d.n_groups != I / 128 or d.n_row_tiles != H / 8) return false;
+    }
+    return true;
+}
+
+/// Whether a model layer's experts can stream to GPU prefill (and so also run resident).
 pub fn layerEligible(l: ?bpx.Layer, E: usize, H: usize, I: usize) bool {
     const ly = l orelse return false;
     return spansOf(ly, E, H, I) != null and (ly.rot == null or (H <= rot_max and I <= rot_max));

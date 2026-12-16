@@ -893,7 +893,8 @@ void main() {
     uint dt = tid >> 3, dj4 = (tid & 7u) * 4u;
 
     // Load initial F32 state S[128][32] into F32 coopmat registers (s0, s1) and FP16 hi+lo sSh/sSl
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0, s1;
+    // (set before the conditional loads: AMD's Windows compiler crashes on an undefined matrix)
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f), s1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
     for (uint strip = 0u; strip < 4u; strip++) {
         barrier();
         uint r = strip * 32u + dt;

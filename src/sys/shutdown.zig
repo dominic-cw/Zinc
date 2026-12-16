@@ -199,10 +199,10 @@ fn setHandler(h: ?c.Sigaction.handler_fn) void {
 fn drain(rfd: c.fd_t) void {
     if (rfd < 0) return;
     var buf: [256]u8 = undefined;
-    // poll before reading so a blocking Windows socketpair never hangs once drained
-    var p = [_]c.pollfd{.{ .fd = rfd, .events = c.POLL.IN, .revents = 0 }};
-    while (c.poll(&p, 1, 0) > 0 and (p[0].revents & c.POLL.IN) != 0) {
-        if (c.read(rfd, &buf, buf.len) <= 0) break;
+    // poll first: on Windows the pair is blocking sockets, and a read on an empty one never returns
+    while (true) {
+        var p = [_]c.pollfd{.{ .fd = rfd, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&p, 1, 0) != 1 or c.read(rfd, &buf, buf.len) <= 0) return;
     }
 }
 
@@ -343,7 +343,7 @@ test "overdue only after a signal stop, near the watchdog (never after a quiet r
 }
 
 test "a bare wake and a quiet request do not force the watchdog exit" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork()
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // Windows: no fork
     // Forked child with a real watchdog (install() spawns none under is_test).
     const pid = c.fork();
     if (pid == 0) {

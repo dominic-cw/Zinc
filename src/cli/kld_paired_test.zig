@@ -506,3 +506,74 @@ test "review: --bf16-layer on a package is refused (no BF16 experts to run)" {
     defer _ = kld.setEnvPair("ZINC_PLE_CODEC=<unset>");
     defer _ = kld.setEnvPair("ZINC_KV=<unset>");
 }
+
+test "paired: ZINC_QCH=0 vs 1 scores the loaded head off and on; no head file: both score bare" {
+    // The QCH acceptance gate is this pair. A: identical to the no-head run (the
+    // quantized experts, scored bare); B: differs (the head moves the logits).
+    // On current main ZINC_QCH is refused here (read at load) and the loaded head
+    // ignores the switch either way, so both candidates score one model twice.
+    const io = t.io;
+    const gpa = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = engine.testdata.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = engine.testdata.model });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = engine.testdata.tokenizer });
+    try tmp.dir.createDirPath(io, "kl");
+    var txt: [96]u8 = undefined;
+    for (0..12) |i| @memcpy(txt[i * 8 ..][0..8], "abcdefgh");
+    try tmp.dir.writeFile(io, .{ .sub_path = "kl/code.txt", .data = &txt });
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ t.TmpDir.parent_dir_path, tmp.sub_path });
+    const p = struct {
+        fn f(al: std.mem.Allocator, d: []const u8, n: []const u8) []const u8 {
+            return std.fs.path.join(al, &.{ d, n }) catch unreachable;
+        }
+    }.f;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try t.expectEqual(0, try @import("quant.zig").run(io, gpa, a, &.{ "--model", dir, "--out", p(a, dir, "experts.q4x"), "--threads", "1" }, &out.writer));
+    const xb = try tmp.dir.readFileAlloc(io, "experts.q4x", a, .limited(1 << 26));
+    const H = 48;
+    const qa = try a.alloc(f32, H);
+    const qb = try a.alloc(f32, H);
+    @memset(qa, 0.5);
+    @memset(qb, 0.5);
+    const qbytes = try engine.qch_mod.encode(gpa, H, 1, false, engine.qch_mod.filePrint(xb), qa, qb);
+    defer gpa.free(qbytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "experts.q4x.qch", .data = qbytes });
+    const common = [_][]const u8{ "--threads", "1", "--gpu", "off", "--batch", "7" };
+    try t.expectEqual(0, try kld.run(io, gpa, a, &([_][]const u8{ "--model", dir, "--texts", p(a, dir, "kl"), "--save-topk", p(a, dir, "ref"), "--window", "40", "--topk", "16" } ++ common), &out.writer));
+    const run2 = struct {
+        fn f(al: std.mem.Allocator, io2: std.Io, g: std.mem.Allocator, args: []const []const u8, o: *std.Io.Writer.Allocating) !struct { rc: u8, body: []const u8 } {
+            o.clearRetainingCapacity();
+            const rc = try kld.run(io2, g, al, args, &o.writer);
+            return .{ .rc = rc, .body = o.written() };
+        }
+    }.f;
+    const rows = [_][]const u8{ "--rows", "40", "--resamples", "200" };
+    const Pooled = struct { pooled: struct { kl_a: f64, kl_b: f64, delta_kl: struct { mean: f64 } } };
+    // head beside the experts: A (ZINC_QCH=0) is the bare quantized model, B differs
+    var r = try run2(a, io, gpa, &([_][]const u8{ "--model", dir, "--experts", p(a, dir, "experts.q4x"), "--env-a", "ZINC_QCH=0", "--env-b", "ZINC_QCH=1", "--ref-topk", p(a, dir, "ref"), "--json", p(a, dir, "qch_pair.json") } ++ rows ++ common), &out);
+    try t.expectEqual(0, r.rc);
+    const v = try std.json.parseFromSliceLeaky(Pooled, a, try tmp.dir.readFileAlloc(io, "qch_pair.json", a, .limited(1 << 20)), .{ .ignore_unknown_fields = true });
+    try t.expect(@abs(v.pooled.kl_b - v.pooled.kl_a) > 1e-9);
+    _ = &r;
+    // the same pair at 0/0: A scores exactly the bare quantized experts (delta 0)
+    r = try run2(a, io, gpa, &([_][]const u8{ "--model", dir, "--experts", p(a, dir, "experts.q4x"), "--env-a", "ZINC_QCH=0", "--env-b", "ZINC_QCH=0", "--ref-topk", p(a, dir, "ref"), "--json", p(a, dir, "qch00.json") } ++ rows ++ common), &out);
+    try t.expectEqual(0, r.rc);
+    const v00 = try std.json.parseFromSliceLeaky(Pooled, a, try tmp.dir.readFileAlloc(io, "qch00.json", a, .limited(1 << 20)), .{ .ignore_unknown_fields = true });
+    try t.expectApproxEqAbs(v.pooled.kl_a, v00.pooled.kl_a, 1e-12);
+    try t.expectApproxEqAbs(@as(f64, 0), v00.pooled.delta_kl.mean, 1e-9);
+    _ = &r;
+    // no head file: both candidates bare, delta 0
+    try std.Io.Dir.cwd().deleteFile(io, p(a, dir, "experts.q4x.qch"));
+    r = try run2(a, io, gpa, &([_][]const u8{ "--model", dir, "--experts", p(a, dir, "experts.q4x"), "--env-a", "ZINC_QCH=0", "--env-b", "ZINC_QCH=1", "--ref-topk", p(a, dir, "ref"), "--json", p(a, dir, "qch_nohead.json") } ++ rows ++ common), &out);
+    try t.expectEqual(0, r.rc);
+    const vn = try std.json.parseFromSliceLeaky(Pooled, a, try tmp.dir.readFileAlloc(io, "qch_nohead.json", a, .limited(1 << 20)), .{ .ignore_unknown_fields = true });
+    try t.expectApproxEqAbs(@as(f64, 0), vn.pooled.delta_kl.mean, 1e-9);
+    try t.expectApproxEqAbs(vn.pooled.kl_a, v00.pooled.kl_a, 1e-12);
+    defer _ = kld.setEnvPair("ZINC_QCH=<unset>");
+}
