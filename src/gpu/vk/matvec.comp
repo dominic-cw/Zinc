@@ -8,11 +8,12 @@
 // two 16-bit weights of a word, dotted with a and b
 float half2dot(uint v, float a, float b) {
 #if E == 0
-    return bf(v & 0xffffu) * a + uintBitsToFloat(v & 0xffff0000u) * b;
+    precise float d = bf(v & 0xffffu) * a + uintBitsToFloat(v & 0xffff0000u) * b;
 #else
     vec2 h = unpackHalf2x16(v);
-    return h.x * a + h.y * b;
+    precise float d = h.x * a + h.y * b;
 #endif
+    return d;
 }
 
 float elem(ptr w, uint64_t i) {
@@ -27,7 +28,7 @@ float elem(ptr w, uint64_t i) {
 
 // partial dot of one row, threads t, t+n, ...
 float rowPart(ptr w, ptr x, uint row, uint cols, uint t, uint n) {
-    float acc = 0.f;
+    precise float acc = 0.f;
     uint64_t base = uint64_t(row) * cols;
 #if E != 2
     if ((cols & 7) == 0) {
@@ -59,7 +60,8 @@ uint64_t q8gRowBytes(uint cols, uint gl) { return (uint64_t(cols) + (cols >> gl)
 // int8 -> float, 4 at a time, dotted
 float dot4i8(int w, vec4 a) {
     vec4 f = vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
-    return f.x * a.x + f.y * a.y + f.z * a.z + f.w * a.w;
+    precise float d = f.x * a.x + f.y * a.y + f.z * a.z + f.w * a.w; // (no fused multiply-add: every matvec kernel sums alike)
+    return d;
 }
 
 
@@ -85,10 +87,10 @@ float rowPartQ8(ptr w, ptr x, uint row, uint cols, uint t, uint n) {
     I32x4 rv = I32x4(r);
     F16 sc = F16(r + cols);
     F32x4 xx = F32x4(x);
-    float acc = 0.f;
+    precise float acc = 0.f;
     for (uint j = t; j < cols / 16; j += n) {
         ivec4 v = rv.v[j];
-        float part = dot4i8(v.x, xx.v[4 * j]) + dot4i8(v.y, xx.v[4 * j + 1]) + dot4i8(v.z, xx.v[4 * j + 2]) + dot4i8(v.w, xx.v[4 * j + 3]);
+        precise float part = dot4i8(v.x, xx.v[4 * j]) + dot4i8(v.y, xx.v[4 * j + 1]) + dot4i8(v.z, xx.v[4 * j + 2]) + dot4i8(v.w, xx.v[4 * j + 3]);
         acc += float(sc.v[(j << 4) >> GL]) * part;
     }
     return acc;
@@ -127,7 +129,7 @@ void main() {
     if (row >= p.rows || t0 >= p.n) return;
     uint nt = min(NT, p.n - t0), cols = p.cols;
     uint64_t xt = p.x + uint64_t(t0) * cols * 4;
-    float acc[NT];
+    precise float acc[NT];
     for (int k = 0; k < NT; k++) acc[k] = 0.f;
 #if defined(Q8) || defined(Q8G)
 #ifdef Q8
@@ -213,7 +215,7 @@ float rowPartQ8Q8(uint row, uint t, uint n) {
     I32x4 rv = I32x4(r), a4 = I32x4(p.xq);
     F16 sc = F16(r + cols);
     F32 xs = F32(p.xs);
-    float acc = 0.f;
+    precise float acc = 0.f;
     for (uint j = t; j < cols / 16; j += n) {
         ivec4 v = rv.v[j], a = a4.v[j];
         int d = dp4a(v.x, a.x, 0);
@@ -255,7 +257,7 @@ void rowPartQ8Q8R2(uint row0, uint row1, uint t, uint n, out float a0, out float
     I32x4 rv0 = I32x4(r0), rv1 = I32x4(r1), a4 = I32x4(p.xq);
     F16 sc0 = F16(r0 + cols), sc1 = F16(r1 + cols);
     F32 xs = F32(p.xs);
-    float acc0 = 0.f, acc1 = 0.f;
+    precise float acc0 = 0.f, acc1 = 0.f;
     for (uint j = t; j < cols / 16; j += n) {
         ivec4 a = a4.v[j];
         ivec4 v0 = rv0.v[j], v1 = rv1.v[j];

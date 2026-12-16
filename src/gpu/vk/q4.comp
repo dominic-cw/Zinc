@@ -22,7 +22,7 @@ void rowPartPackedR2(uint row0, uint row1, uint t, uint n, out float a0, out flo
     I32x4 a4 = I32x4(p.xq);
     F16 sc0 = F16(r0 + sc_off), sc1 = F16(r1 + sc_off);
     F32 xs = F32(p.xs);
-    float acc0 = 0.f, acc1 = 0.f;
+    precise float acc0 = 0.f, acc1 = 0.f;
     for (uint j = t; j < cols / 16u; j += n) {
         ivec4 a = a4.v[j];
 #if defined(K_mv_warp_q4q8_r2) || defined(K_mv_block_q4q8_r2)

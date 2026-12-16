@@ -384,7 +384,7 @@ void main() {
     F32 streams = F32(p.streams + base * 4), key = F32(p.key + base * 4), value = F32(p.value);
     F32 key1p = F32(p.key1p + base * 4), query1p = F32(p.query1p + base * 4), conv1p = F32(p.conv1p + base * 4);
     F32 convw = F32(p.convw + base * 4 * uint64_t(p.K)), scratch = F32(p.scratch + base * 4), ring = F32(p.ring);
-    float ss = 0.f;
+    precise float ss = 0.f;
     for (uint i = TID.x; i < H; i += BDIM.x) ss += key.v[i] * key.v[i];
     float inv = inversesqrt(blockSum(ss) / H + p.eps);
     for (uint i = TID.x; i < H; i += BDIM.x) key.v[i] *= inv * key1p.v[i];
@@ -392,7 +392,7 @@ void main() {
     for (uint i = TID.x; i < H; i += BDIM.x) ss += streams.v[i] * streams.v[i];
     inv = inversesqrt(blockSum(ss) / H + p.eps);
     for (uint i = TID.x; i < H; i += BDIM.x) scratch.v[i] = streams.v[i] * inv * query1p.v[i];
-    float d = 0.f;
+    precise float d = 0.f;
     for (uint i = TID.x; i < H; i += BDIM.x) d += key.v[i] * scratch.v[i];
     float gate = blockSum(d) * inversesqrt(float(H));
     float mag = sqrt(max(abs(gate), 1e-6f));
@@ -405,7 +405,7 @@ void main() {
     for (uint i = TID.x; i < H; i += BDIM.x) scratch.v[i] = key.v[i] * inv * conv1p.v[i];
     for (uint i = TID.x; i < H; i += BDIM.x) {
         uint ch = s * H + i;
-        float acc = convw.v[i * p.K + p.K - 1] * scratch.v[i];
+        precise float acc = convw.v[i * p.K + p.K - 1] * scratch.v[i];
         for (uint k = 0; k + 1 < p.K; k++) {
             uint age = (p.K - 1 - k) * p.dil;
             uint slot = (pos + p.frames - age) % p.frames;
