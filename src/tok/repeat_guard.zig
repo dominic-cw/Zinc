@@ -1,11 +1,16 @@
-//! Zinc's repetition guard (token level): a reply is looping when some n-gram span
-//! repeats 3+ times, or the same paragraph is restated 3+ times. Wired into Session,
+//! Zinc's repetition guard (token level): a reply is looping when some n-gram span keeps
+//! repeating 3+ times for `short_cover` tokens, or the same paragraph is restated 3+ times. Wired into Session,
 //! chat and the HTTP layer (harness and /v1 turns) so a looping reply stops cleanly.
 //! A tool call's body is not watched (Skip), nor is a grammar-constrained reply (Session).
 const std = @import("std");
 const bpe = @import("bpe.zig");
 
 pub const max_span = 128;
+/// Tokens a short loop (3+ copies of a gram in the span) must run before it counts. A grid,
+/// a tile map or a table row is that repetitive for a few hundred tokens and is not a loop:
+/// three copies within the span alone cut a 24x10 map after 18 tokens (finish "length").
+/// 0 trips at the first 3 copies, as before. Tests set it; Guard.init reads it.
+pub var short_cover: usize = 1500;
 
 /// Note appended when a reply is stopped for looping (harness-only).
 pub const loop_note = "\n\n[Stopped: the reply was repeating itself.]";
@@ -30,9 +35,14 @@ pub const Guard = struct {
     /// Not watched: from `skip.open` through `skip.close`.
     skip: ?Skip = null,
     inside: bool = false,
+    /// short_cover at init: tokens the current short loop must run before it trips.
+    cover: usize = 0,
+    /// Tokens since the current short loop's first repeat (0: none), and since its last.
+    run: usize = 0,
+    gap: usize = 0,
 
     pub fn init(alloc: std.mem.Allocator, n: usize) !Guard {
-        var g: Guard = .{ .n = if (n == 0) 16 else n };
+        var g: Guard = .{ .n = if (n == 0) 16 else n, .cover = short_cover };
         try g.span.ensureTotalCapacity(alloc, max_span);
         return g;
     }
@@ -64,9 +74,29 @@ pub const Guard = struct {
                 // collision must not cut repetitive-but-distinct code/JSON
                 if (std.mem.eql(u32, g.span.items[i..][0..g.n], tail)) seen += 1;
             }
-            if (seen >= 3) return true;
+            if (seen >= 3) return g.loopRuns();
         } else try g.grams.put(alloc, h, {});
+        g.quiet();
         return false;
+    }
+
+    /// The tail gram has 3+ copies in the span: the short loop runs on (gaps under the
+    /// span count as part of it, so a loop with small variations still adds up); true once
+    /// it has run `cover` tokens.
+    fn loopRuns(g: *Guard) bool {
+        g.run += g.gap + 1;
+        g.gap = 0;
+        return g.run >= g.cover;
+    }
+
+    /// No 3 copies at this token: a short loop ends once a whole span passes without one.
+    fn quiet(g: *Guard) void {
+        if (g.run == 0) return;
+        g.gap += 1;
+        if (g.gap >= max_span) {
+            g.run = 0;
+            g.gap = 0;
+        }
     }
 
     fn hash(gram: []const u32) u64 {
@@ -114,6 +144,7 @@ test "span repeats three times trip the guard; ordinary text does not" {
     const a = std.testing.allocator;
     var g = try Guard.init(a, 4);
     defer g.deinit(a);
+    g.cover = 0; // the span rule alone (short_cover: its own test)
     const seq = [_]u32{ 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4 };
     var hit = false;
     for (seq) |t| hit = try g.feed(a, t);
@@ -132,6 +163,7 @@ test "hash is wrapping shift, not saturating: same windows still match, distinct
     const a = std.testing.allocator;
     var g = try Guard.init(a, 4);
     defer g.deinit(a);
+    g.cover = 0;
     const seq = [_]u32{ 0xffffffff, 0xfffffffe, 0xfffffffd, 0x12345678, 0xffffffff, 0xfffffffe, 0xfffffffd, 0x12345678, 0xffffffff, 0xfffffffe, 0xfffffffd, 0x12345678 };
     var hit = false;
     for (seq) |t| hit = try g.feed(a, t);
@@ -154,6 +186,7 @@ test "a tool call's body is not watched; the text after it is" {
     for (&obj, 0..) |*t, i| t.* = @intCast(i + 10);
     var g = try Guard.init(a, 0);
     defer g.deinit(a);
+    g.cover = 0;
     g.skip = .{ .open = open, .close = close };
     try std.testing.expect(!try g.feed(a, open));
     for (0..6) |_| for (obj) |t| try std.testing.expect(!try g.feed(a, t));
@@ -168,9 +201,68 @@ test "a tool call's body is not watched; the text after it is" {
     // a guard with no span to skip trips inside a tool call too
     var plain = try Guard.init(a, 0);
     defer plain.deinit(a);
+    plain.cover = 0;
     hit = false;
     for (0..6) |_| for (obj) |t| {
         hit = hit or try plain.feed(a, t);
     };
     try std.testing.expect(hit);
+}
+
+/// A village tile map's row as tokens: `w` tiles (tile 1 is grass, 2 a path) with a
+/// separator (3) between and a newline (4) at the end; `path` is where the path runs.
+fn mapRow(buf: []u32, w: usize, path: usize) []u32 {
+    var k: usize = 0;
+    for (0..w) |i| {
+        buf[k] = if (i == path) 2 else 1;
+        buf[k + 1] = if (i + 1 == w) 4 else 3;
+        k += 2;
+    }
+    return buf[0..k];
+}
+
+test "a tile map, grid or table is not a loop: three copies in the span need short_cover tokens" {
+    const a = std.testing.allocator;
+    var g = try Guard.init(a, 0);
+    defer g.deinit(a);
+    try std.testing.expectEqual(short_cover, g.cover);
+    // a 24x10 grass map with a path down one column, then another just like it: under
+    // the old rule the first row alone (18 tokens in) ended the reply with length
+    var buf: [48]u32 = undefined;
+    for (0..2) |_| for (0..10) |r| for (mapRow(&buf, 24, if (r < 5) 7 else 30)) |t| {
+        try std.testing.expect(!try g.feed(a, t));
+    };
+    // ordinary text after it, then a map again: each counts from its own start
+    for (0..200) |i| try std.testing.expect(!try g.feed(a, @intCast(1000 + i)));
+    for (0..10) |_| for (mapRow(&buf, 24, 99)) |t| try std.testing.expect(!try g.feed(a, t));
+}
+
+test "a reply that keeps looping is still cut, once it has run short_cover tokens" {
+    const a = std.testing.allocator;
+    const phrase = [_]u32{ 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 };
+    var g = try Guard.init(a, 0);
+    defer g.deinit(a);
+    var fed: usize = 0;
+    const hit = done: {
+        for (0..1000) |_| for (phrase) |t| {
+            fed += 1;
+            if (try g.feed(a, t)) break :done true;
+        };
+        break :done false;
+    };
+    try std.testing.expect(hit);
+    // its third copy starts the loop (token 41 of the reply); cut short_cover tokens on
+    try std.testing.expect(fed >= short_cover and fed < short_cover + 3 * phrase.len);
+
+    // a loop that varies a little (one token in each copy changes) still adds up
+    var v = try Guard.init(a, 0);
+    defer v.deinit(a);
+    var varied = false;
+    for (0..1000) |c| {
+        var copy = phrase ++ [_]u32{ 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59 };
+        copy[39] = @intCast(100 + c); // a counter at the end of each copy
+        for (copy) |t| varied = varied or try v.feed(a, t);
+        if (varied) break;
+    }
+    try std.testing.expect(varied);
 }

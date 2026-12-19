@@ -74,6 +74,7 @@ test "a grammar-constrained reply is never cut: six identical objects come back 
         defer alloc.free(ids);
         var g = try repeat_guard.Guard.init(alloc, 0);
         defer g.deinit(alloc);
+        g.cover = 0; // the span rule: ~150 tokens is under the short_cover a loop needs
         var hit = false;
         for (ids) |id| hit = hit or try g.feed(alloc, id);
         try testing.expect(hit);
@@ -98,6 +99,10 @@ fn toolTokenizer(alloc: std.mem.Allocator, open: u32, close: u32) !bpe.Tokenizer
 
 test "a tool call's repetitive body is not cut; plain text that loops still is" {
     const alloc = testing.allocator;
+    // the tiny model's loop, cut at its first 3 copies (the tokens a real loop must run: repeat_guard's tests)
+    const cover = repeat_guard.short_cover;
+    repeat_guard.short_cover = 0;
+    defer repeat_guard.short_cover = cover;
     var plain_tok = try @import("http_sched_test.zig").tokenizer(alloc);
     defer plain_tok.deinit();
     var ckpt = engine.Checkpoint.init(alloc);
