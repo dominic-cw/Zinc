@@ -1,6 +1,7 @@
 //! The repeat guard in the scheduler sees accepted draft tokens, as on the serial
 //! path: a drafted looping reply ends at the same produced count as without a drafter.
 const std = @import("std");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const testing = std.testing;
 const Slots = @import("slots.zig").Slots;
 const Scheduler = @import("scheduler.zig").Scheduler;
@@ -28,6 +29,10 @@ fn runOnce(rig: *sch.Rig, drafts: bool, plain: []const u32) !struct { got: []u32
 
 test "scheduler: the repeat guard sees accepted draft tokens (drafted loop ends as undrafted)" {
     const gpa = testing.allocator;
+    // the tiny model's loop, cut at its first 3 copies (the tokens a real loop must run: repeat_guard's tests)
+    const cover = repeat_guard.short_cover;
+    repeat_guard.short_cover = 0;
+    defer repeat_guard.short_cover = cover;
     var rig: sch.Rig = undefined;
     try rig.init(gpa, false);
     defer rig.deinit();

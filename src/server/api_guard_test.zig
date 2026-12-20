@@ -2,6 +2,7 @@
 //! and scheduler, buffered and streamed); one that does not loop comes back token for
 //! token as it would without the guard; every API path notes the rate the thinking cap reads.
 const std = @import("std");
+const repeat_guard = @import("../tok/repeat_guard.zig");
 const testing = std.testing;
 const http = @import("http.zig");
 const engine = @import("../engine/model.zig");
@@ -78,6 +79,10 @@ fn expectLoopEndsEarly(alloc: std.mem.Allocator, cfg: http.ServerConfig, buffere
 
 test "an API turn that loops ends early with length (serial session and scheduler)" {
     const alloc = testing.allocator;
+    // the tiny model's loop, cut at its first 3 copies (the tokens a real loop must run: repeat_guard's tests)
+    const cover = repeat_guard.short_cover;
+    repeat_guard.short_cover = 0;
+    defer repeat_guard.short_cover = cover;
     var tok = try sched_test.tokenizer(alloc);
     defer tok.deinit();
     var ckpt = engine.Checkpoint.init(alloc);
