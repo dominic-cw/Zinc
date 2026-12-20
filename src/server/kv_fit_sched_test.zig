@@ -36,7 +36,18 @@ var reads: usize = 0;
 var tight: u64 = 0;
 fn dropping() ?u64 {
     reads += 1;
-    return if (reads <= 2) std.math.maxInt(u64) - 1 else kv_room.margin + tight;
+    return if (reads <= 2) std.math.maxInt(u64) - 1 else kv_room.margin + left();
+}
+
+/// Free RAM that holds the KV up to `fit_pos` tokens of context (`per` bytes a token) once
+/// the reply decodes: as a machine reports it, the reply's own KV taking from it. 0: `tight`.
+var fit_pos: usize = 0;
+var fit_per: u64 = 0;
+var fit_slots: ?*Slots = null;
+fn left() u64 {
+    if (fit_pos == 0) return tight;
+    const pos = if (fit_slots.?.sessions[0]) |*x| x.st.pos else 0;
+    return (fit_pos -| pos) * fit_per;
 }
 
 /// The reply to `req` over a socket, as the client reads it.
@@ -99,7 +110,7 @@ test "kv fit: no max_tokens, a prompt past the fit less the horizon: answered, f
     try testing.expect(std.mem.indexOf(u8, got.items, "\"finish_reason\":\"length\"") != null);
 }
 
-test "kv fit: free RAM that drops while a reply decodes cuts it there (finish length)" {
+test "kv fit: free RAM that drops while a reply decodes and stays short cuts it there (finish length)" {
     var previous: libc.Sigaction = undefined;
     _ = libc.sigaction(.PIPE, &.{ .handler = .{ .handler = libc.SIG.IGN }, .mask = std.mem.zeroes(libc.sigset_t), .flags = 0 }, &previous);
     defer _ = libc.sigaction(.PIPE, &previous, null);
@@ -125,7 +136,14 @@ test "kv fit: free RAM that drops while a reply decodes cuts it there (finish le
 
     var slots = try Slots.init(alloc, &model, .{}, 1, std.math.maxInt(usize));
     defer slots.deinit();
-    const s = try Scheduler.create(alloc, testing.io, &slots, .{ .chunk = 64 });
+    const s = try Scheduler.create(alloc, testing.io, &slots, .{ .chunk = 64, .mem_wait_ms = 300 }); // it waits for room this long, then ends
+    defer fit_pos = 0;
+    fit_slots = &slots;
+    fit_per = per;
+    const p = try http.promptIds(alloc, &tok, .openai, "{\"messages\":[{\"role\":\"user\",\"content\":\"abcdefghijklmnopqrstuvwxy\"}]}", .{});
+    defer p.deinit(alloc);
+    fit_pos = p.ids.len + 12; // free RAM holds 12 reply tokens
+
     defer s.destroy();
     try s.start();
     const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 131, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
@@ -134,11 +152,75 @@ test "kv fit: free RAM that drops while a reply decodes cuts it there (finish le
     try ask(cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"abcdefghijklmnopqrstuvwxy\"}]}", &got);
     try testing.expectStringStartsWith(got.items, "HTTP/1.1 200");
     try testing.expect(reads > 2); // re-checked as it grew
+    try testing.expectEqual(@as(u64, 1), s.ram_waits); // paused for room first, not cut at once
+    try testing.expectEqual(@as(u64, 1), s.mem_timeouts);
     const at = std.mem.indexOf(u8, got.items, "\"completion_tokens\":") orelse return error.NoUsage;
     var it = std.mem.tokenizeAny(u8, got.items[at + "\"completion_tokens\":".len ..], ",}");
     const n = try std.fmt.parseInt(usize, it.next().?, 10);
-    try testing.expect(n >= 4 and n < 4 + 8 + 2); // cut where the KV stops fitting, not at 131
+    try testing.expect(n >= 4 and n <= 12 + 1); // cut where the KV stops fitting, not at 131
     try testing.expect(std.mem.indexOf(u8, got.items, "\"finish_reason\":\"length\"") != null);
+}
+
+/// Free RAM that is ample for the admission, short for the next `dip_reads` reads (the
+/// reply's re-checks), then ample again: another program's spike, a browser's screenshots.
+var dip_reads: usize = 0;
+fn dipAvail() ?u64 {
+    reads += 1;
+    return if (reads <= 2 or reads > 2 + dip_reads) std.math.maxInt(u64) - 1 else kv_room.margin + left();
+}
+
+test "kv fit: a reply cut short by a dip in free RAM runs on once room is back (issue: long agent turns ended with finish length)" {
+    var previous: libc.Sigaction = undefined;
+    _ = libc.sigaction(.PIPE, &.{ .handler = .{ .handler = libc.SIG.IGN }, .mask = std.mem.zeroes(libc.sigset_t), .flags = 0 }, &previous);
+    defer _ = libc.sigaction(.PIPE, &previous, null);
+    const alloc = testing.allocator;
+    var tok = try tokenizer(alloc);
+    defer tok.deinit();
+    var ckpt = engine.Checkpoint.init(alloc);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var model = try engine.Model.init(alloc, &ckpt, engine.testdata.config);
+    defer model.deinit();
+    const saved = .{ kv_room.avail, kv_room.reply_horizon, rb.current, scheduler.trim_views };
+    defer kv_room.avail, kv_room.reply_horizon, rb.current, scheduler.trim_views = saved;
+    rb.current = null; // no budget: free RAM alone
+    kv_room.reply_horizon = 32; // re-checked every 4 reply tokens
+    scheduler.trim_views = null;
+    const per = kv_room.tokenBytes(&model, .bf16) + kv_room.groupBytes(&model) / model.cfg.idx_group;
+    const p = try http.promptIds(alloc, &tok, .openai, "{\"messages\":[{\"role\":\"user\",\"content\":\"abcdefghijklmnopqrstuvwxy\"}]}", .{});
+    defer p.deinit(alloc);
+    fit_per = per;
+    fit_pos = p.ids.len + 3; // during the dip, 3 reply tokens of KV fit
+    defer fit_pos = 0;
+    var whole: usize = 0; // the reply with ample RAM throughout
+    for ([_]usize{ 0, 3 }) |dip| {
+        dip_reads = dip;
+        reads = 0;
+        kv_room.avail = dipAvail;
+        var slots = try Slots.init(alloc, &model, .{}, 1, std.math.maxInt(usize));
+        defer slots.deinit();
+        fit_slots = &slots;
+        const s = try Scheduler.create(alloc, testing.io, &slots, .{ .chunk = 64, .mem_wait_ms = 30_000 });
+        defer s.destroy();
+        try s.start();
+        const cfg: http.ServerConfig = .{ .io = testing.io, .slots = &slots, .scheduler = s, .tokenizer = &tok, .max_tokens = 40, .default_sample = .{ .temperature = 0, .given = 1 }, .queue_timeout_ms = 30_000 };
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(alloc);
+        try ask(cfg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"abcdefghijklmnopqrstuvwxy\"}]}", &got);
+        try testing.expectStringStartsWith(got.items, "HTTP/1.1 200");
+        const at = std.mem.indexOf(u8, got.items, "\"completion_tokens\":") orelse return error.NoUsage;
+        var it = std.mem.tokenizeAny(u8, got.items[at + "\"completion_tokens\":".len ..], ",}");
+        const n = try std.fmt.parseInt(usize, it.next().?, 10);
+        if (dip == 0) {
+            try testing.expectEqual(@as(u64, 0), s.ram_waits);
+            try testing.expect(n > 4 + 2 + 1); // longer than the dip's room
+            whole = n;
+        } else {
+            try testing.expectEqual(@as(u64, 1), s.ram_waits); // it waited out the dip
+            try testing.expectEqual(@as(u64, 0), s.mem_timeouts);
+            try testing.expectEqual(whole, n); // and ended where it would have without it
+        }
+    }
 }
 
 /// A machine whose free RAM the mapped weights hold until they are trimmed: tight from the

@@ -63,6 +63,7 @@ pub const Ticket = struct {
     budget: usize = 0,
     checked: usize = 0, // reply tokens RAM was last checked for (Scheduler.recheck)
     grant: usize = 0, // the admitted budget: set before `admitted`, read by run()
+    cap: usize = 0, // the reply's ceiling before free RAM: max_tokens, the context, VRAM-only's mirror
     next: u32 = 0, // the pending token (handed over, not yet fed)
     rd: ?*@import("decode.zig").Round = null, // its decode buffers
     t0: u64 = 0,
@@ -155,7 +156,9 @@ pub fn run(ctx: *anyopaque, s: *Session, alloc: std.mem.Allocator, prompt: []con
         // bufferedHook early-200s only once admitted: before that this ticket
         // may still be refused for memory (503/529 + Retry-After must stay real)
         http.noteAdmitted(t.admitted.load(.acquire));
-        if (s.granted == null and t.admitted.load(.acquire)) s.granted = t.grant; // think_budget's cap
+        // think_budget's cap: the ceiling, not a grant cut by a dip in free RAM at admission
+        // (the reply may grow past that grant once room comes back: Scheduler.setWindow)
+        if (s.granted == null and t.admitted.load(.acquire)) s.granted = t.cap;
         if (failure == null) {
             for (0..pings) |_| if (hook) |h| h.f(h.ctx) catch |e| {
                 failure = e;

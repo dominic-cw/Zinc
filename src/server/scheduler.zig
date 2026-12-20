@@ -95,6 +95,7 @@ pub const Scheduler = struct {
     mem_timeouts: u64 = 0, // and gave up
     mem_pauses: u64 = 0, // replies paused for a window younger requests held
     mem_cuts: u64 = 0, // replies cut beside requests in flight (for now: they may recover)
+    ram_waits: u64 = 0, // replies paused alone for free RAM (ramWait), not cut
     mem_overruns: u64 = 0, // oldest-paused windows granted past the share (e-pause-2)
     reclaimed: u64 = 0, // idle conversations and prefix entries dropped for room
     kv_high: usize = 0, // the most KV page bytes seen after a tick (pages.live_bytes)
@@ -641,6 +642,7 @@ pub const Scheduler = struct {
         ttft.add(.lookup, t_look);
         ttft.note(t.prompt.len - r.start, r.start, 0, "");
         var grant = @min(t.max_tokens, ss.max_context - t.prompt.len);
+        var cap = grant; // the ceiling free RAM may cut the grant below (for now: setWindow)
         if (t.spec) { // no switch to NVFP4, no refusal that forgets: a draft that does not fit is skipped
             // a draft BF16 cannot hold may start NVFP4 on an empty state (nothing to re-encode)
             const total = @min(ss.max_context, t.prompt.len);
@@ -661,7 +663,9 @@ pub const Scheduler = struct {
                 if (!s.reclaim(slot)) return e;
                 break :blk try ss.room(t.prompt.len, t.max_tokens); // with what the idle ones held
             };
-            if (attn_dev.vram_only) grant = s.vramRoom(ss, t.prompt.len, grant) catch |e| return e;
+            // VRAM-only: the mirror bounds the ceiling, not only today's grant
+            if (attn_dev.vram_only) cap = s.vramRoom(ss, t.prompt.len, cap) catch |e| return e;
+            grant = @min(grant, cap);
             if (kv_share.admit(s, t, slot, grant) == .wait) return error.MemoryWait;
         }
         const opts = s.drafts.options(slot, ss);
@@ -687,6 +691,7 @@ pub const Scheduler = struct {
         t.restore_ns = ss.restore_ns;
         t.budget = grant;
         t.grant = grant;
+        t.cap = @max(cap, grant);
         t.mem_alone = grant;
         t.checked = 1; // recheck at the first token: the prompt's KV is in the slots then
         t.t0 = now(s.io);
@@ -859,11 +864,37 @@ pub const Scheduler = struct {
         t.produced += 1;
         s.sessionOf(t.slot).tokens_generated += 1;
         s.tokens += 1;
-        if (t.produced >= t.checked and t.produced < t.mem_alone) s.recheck(t);
+        if (t.produced >= t.checked and t.produced < t.cap) s.recheck(t);
         if (t.produced < t.budget or t.mem_paused) return true;
+        if (t.budget < t.cap and !t.spec and ramMoves()) { // a cut for free RAM, not max_tokens: look again first
+            s.recheck(t);
+            if (t.produced < t.budget or t.mem_paused) return true;
+            s.ramWait(t); // still short alone: wait for room (resumeOne), --queue-timeout at most
+            return true;
+        }
         t.truncated = true;
         s.finish(t);
         return false;
+    }
+
+    /// Free RAM alone bounds replies (no --ram/--lite share): it comes back, so a reply short
+    /// of it may wait. A share is fixed: a reply past it is cut as before (e-pause covers peers).
+    fn ramMoves() bool {
+        return engine.ram_budget.current == null;
+    }
+
+    /// t reached the budget free RAM allowed it, alone: pause it rather than cut it. Free RAM
+    /// moves (other programs, the governor giving caches back, a browser closing a tab):
+    /// a dip at one check used to end the reply for good with finish "length", though its
+    /// KV grows ~20 KB a token. resumeOne lets it run on once room is back, and past
+    /// --queue-timeout ends it as before. Its client gets keep-alives meanwhile.
+    fn ramWait(s: *Scheduler, t: *Ticket) void {
+        const first = !t.mem_paused;
+        s.pauseFor(t);
+        if (first) {
+            s.ram_waits += 1;
+            if (!builtin.is_test) std.debug.print("zn serve: slot {d}'s reply paused at {d} tokens ({d} in context): its KV does not fit the free RAM ({d} MiB free); it runs on when there is room, or ends after {d} s\n", .{ t.slot, t.produced, t.prompt.len +| t.produced, (engine.kv_room.avail() orelse 0) >> 20, s.opts.mem_wait_ms / 1000 });
+        }
     }
 
     /// The reply passed what was last checked: free RAM moves while it grows, so check
@@ -879,7 +910,7 @@ pub const Scheduler = struct {
     /// fallback when nothing else can progress (lane e-pause-2).
     fn recheck(s: *Scheduler, t: *Ticket) void {
         s.makeRoomFor(t);
-        s.trimFor(s.sessionOf(t.slot), t.prompt.len +| t.mem_alone);
+        s.trimFor(s.sessionOf(t.slot), t.prompt.len +| t.cap);
         const n = kv_share.next(s, t, s.windowEnd(t));
         if (n == .reach and rShrinks(s, t, n)) return s.pauseFor(t);
         if (n == .held and kv_share.othersActive(s, t.slot)) return s.pauseFor(t); // any peer may free room; cut only alone
@@ -901,12 +932,12 @@ pub const Scheduler = struct {
     fn makeRoomFor(s: *Scheduler, t: *const Ticket) void {
         const sl = @import("slots.zig");
         const per = @max(1, sl.perConversation(s.model, 1) - sl.perConversation(s.model, 0));
-        _ = s.slots.makeRoom(t.slot, @min(t.mem_alone -| t.produced, @max(1, engine.kv_room.replyFloor())) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
+        _ = s.slots.makeRoom(t.slot, @min(t.cap -| t.produced, @max(1, engine.kv_room.replyFloor())) * per, t.prompt.len +| t.produced); // its history now, as release() judges it
     }
 
     /// Where t's next reply window ends (prompt and reply tokens), toward its budget alone.
     fn windowEnd(_: *Scheduler, t: *const Ticket) usize {
-        return t.prompt.len +| @min(t.mem_alone, t.produced +| @max(1, engine.kv_room.replyFloor()));
+        return t.prompt.len +| @min(t.cap, t.produced +| @max(1, engine.kv_room.replyFloor()));
     }
 
     /// After a check. `.reach`, today's count (alone): the budget follows it, and a cut
@@ -923,7 +954,9 @@ pub const Scheduler = struct {
             .reach => |r| {
                 // a reply never loses its alone budget to a peer's held KV: pause (the
                 // caller decides) rather than shrink; alone, today's count applies.
-                t.mem_alone = @max(t.produced, @min(t.mem_alone, r -| t.prompt.len));
+                // toward the ceiling, not the last count: room that came back after a dip
+                // in free RAM is the reply's again
+                t.mem_alone = @max(t.produced, @min(t.cap, r -| t.prompt.len));
                 t.budget = t.mem_alone;
                 t.checked = t.produced +| floor;
             },
@@ -1022,8 +1055,15 @@ pub const Scheduler = struct {
             }
         }
         s.ended +%= 1; // a waiting request may pass again
+        const since = t.mem_pause_since;
         s.setWindow(t, n);
         if (t.produced < t.budget) return false;
+        if (n == .reach and t.budget < t.cap and ramMoves()) { // short of free RAM alone: wait on (the timeout above ends it)
+            t.mem_paused = true;
+            t.mem_pause_since = since;
+            t.mem_epoch = s.ended; // looked at again in a second, not each tick
+            return false;
+        }
         t.truncated = true;
         s.finish(t);
         return true;
@@ -1056,6 +1096,8 @@ pub const Scheduler = struct {
         }
         if (t.guard) |*g| if (g.feed(s.gpa, tok) catch false) {
             t.looping = true;
+            // finish "length" to the client, like a cut for RAM or max_tokens: say which
+            if (!builtin.is_test) std.debug.print("zn serve: slot {d}'s reply was repeating itself: ended at {d} tokens, finish length\n", .{ t.slot, t.produced });
             s.finish(t);
             return false; // the looping token is not handed over
         };
@@ -1433,7 +1475,7 @@ pub const Scheduler = struct {
         defer alloc.free(pc);
         const w = s.lastWarm();
         const how = if (w.err) |e| @errorName(e) else if (w.how) |h| @tagName(h) else "none";
-        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"paused\":{d},\"cut\":{d},\"overruns\":{d},\"freed\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.mem_pauses, s.mem_cuts, s.mem_overruns, s.reclaimed, pc });
+        return std.fmt.allocPrint(alloc, "\"read_ahead\":{{\"runs\":{d},\"cut\":{d},\"tokens\":{d},\"skipped\":{d}}},\"batch\":{{\"steps\":{d},\"tokens\":{d},\"max_streams\":{d},\"device_batches\":{d},\"streams_without_vram\":{d},\"drafted\":{d},\"accepted\":{d},\"two_branch_rounds\":{d},\"drafts_without_room\":{d},\"mirror_rows\":{d},\"cpu_attention_rows\":{d}}},\"warm_prompt\":{{\"tokens\":{d},\"how\":\"{s}\",\"ms\":{d}}},\"kv_share\":{{\"waits\":{d},\"timeouts\":{d},\"paused\":{d},\"cut\":{d},\"overruns\":{d},\"freed\":{d},\"ram_waits\":{d}}},{s}", .{ s.spec_runs, s.spec_cut, s.spec_tokens, s.spec_skipped, s.steps, s.tokens, s.max_batch, if (s.bd) |b| b.steps else 0, if (s.bd) |b| b.on_host else 0, s.drafted, s.accepted, s.trees, s.undrafted, if (s.bd) |b| b.mirror_rows else 0, if (s.bd) |b| b.cpu_rows else 0, w.tokens, how, w.ms, s.mem_waits, s.mem_timeouts, s.mem_pauses, s.mem_cuts, s.mem_overruns, s.reclaimed, s.ram_waits, pc });
     }
 };
 

@@ -154,7 +154,17 @@ pub fn check(model: *const Model, st: *const State, total: usize) !Choice {
 /// maxInt when free RAM is unknown. A reply is cut there (finish "length").
 pub fn reach(model: *const Model, st: *const State, total: usize, as: Choice) usize {
     if (st.kv_f32) return std.math.maxInt(usize);
-    const n = need(model, st, total);
+    return reachFrom(need(model, st, total), as);
+}
+
+/// reach for a reply as it decodes: no prefill follows, so the gathered K/V prefill may
+/// stage (gatherRam, up to 512 MiB past the working context) is not counted against it.
+pub fn reachDecode(model: *const Model, st: *const State, total: usize) usize {
+    if (st.kv_f32) return std.math.maxInt(usize);
+    return reachFrom(needFor(model, st, total, false), .keep);
+}
+
+fn reachFrom(n: Need, as: Choice) usize {
     const free = n.avail orelse return std.math.maxInt(usize);
     const sw = as == .nvfp4 and n.codec == .bf16;
     const freed: u64 = if (sw) @as(u64, n.held) * (n.bf16_tok -| n.nv_tok) else 0;
@@ -174,10 +184,15 @@ pub fn heldTok(model: *const Model, codec: KvCodec) u64 {
 
 /// What check() weighs for st growing to `total` tokens.
 fn need(model: *const Model, st: *const State, total: usize) Need {
+    return needFor(model, st, total, true);
+}
+
+fn needFor(model: *const Model, st: *const State, total: usize, prefill: bool) Need {
     const nv_ok = model.cfg.head_dim % nvfp4.blk == 0;
     // the warm start's experts copy will still take its share, and past the working context
     // prefill's gathered K/V its pageable staging
-    var free = if (avail()) |a| (a -| @import("warm.zig").pendingBytes() -| gatherRam(model, st, total)) -| margin else null;
+    const gather = if (prefill) gatherRam(model, st, total) else 0;
+    var free = if (avail()) |a| (a -| @import("warm.zig").pendingBytes() -| gather) -| margin else null;
     if (shareRoom(model, st)) |r| free = if (free) |f| @min(f, r) else r;
     return .{
         .held = st.pos,

@@ -129,7 +129,7 @@ pub fn next(s: *Scheduler, t: *const Ticket, want: usize) Next {
     defer st.charge = 0;
     const total = t.prompt.len +| t.mem_alone;
     if (settle(s, t.slot, t, want)) st.charge = 0;
-    const r = kv_room.reach(s.model, st, total, .keep);
+    const r = kv_room.reachDecode(s.model, st, total); // mid-reply: no prefill staging
     return if (st.charge == 0) .{ .reach = r } else .{ .held = r };
 }
 
