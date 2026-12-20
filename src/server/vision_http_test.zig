@@ -79,26 +79,24 @@ const tok_json =
     \\ "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"hi":3},"merges":[]}}
 ;
 
-/// One connection: the request written from a thread (it is larger than the socket buffer).
+/// One connection: the request written from a thread (it is larger than the socket buffer),
+/// which then reads the reply. One thread for both: on Windows (the loopback socketpair
+/// shim) a blocking recv beside a blocking send on the same socket can stall the send, and
+/// the server's poll then sees nothing for its 30 s (408) with the request half sent.
 fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![]u8 {
     var fds: [2]libc.fd_t = undefined;
     if (libc.socketpair(libc.AF.UNIX, libc.SOCK.STREAM, 0, &fds) != 0) return error.Socket;
     defer _ = libc.close(fds[1]);
-    const W = struct {
-        fn run(fd: libc.fd_t, bytes: []const u8) void {
+    var reply: std.ArrayList(u8) = .empty;
+    errdefer reply.deinit(a);
+    const C = struct {
+        fn run(fd: libc.fd_t, bytes: []const u8, out: *std.ArrayList(u8), al: std.mem.Allocator) void {
             var off: usize = 0;
             while (off < bytes.len) {
                 const n = libc.write(fd, bytes[off..].ptr, bytes.len - off);
-                if (n <= 0) return;
+                if (n <= 0) break;
                 off += @intCast(n);
             }
-        }
-    };
-    const t = try std.Thread.spawn(.{}, W.run, .{ fds[1], in });
-    var reply: std.ArrayList(u8) = .empty;
-    errdefer reply.deinit(a);
-    const R = struct {
-        fn run(fd: libc.fd_t, out: *std.ArrayList(u8), al: std.mem.Allocator) void {
             var buf: [4096]u8 = undefined;
             while (true) {
                 const n = libc.read(fd, &buf, buf.len);
@@ -107,10 +105,9 @@ fn exchange(a: std.mem.Allocator, cfg: http.ServerConfig, in: []const u8) ![]u8 
             }
         }
     };
-    const r = try std.Thread.spawn(.{}, R.run, .{ fds[1], &reply, a });
+    const t = try std.Thread.spawn(.{}, C.run, .{ fds[1], in, &reply, a });
     http.connection(a, cfg, fds[0]); // closes fds[0]
     t.join();
-    r.join();
     return reply.toOwnedSlice(a);
 }
 
