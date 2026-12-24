@@ -82,6 +82,7 @@ pub const Scheduler = struct {
     drafted: u64 = 0,
     accepted: u64 = 0,
     trees: u64 = 0, // rounds with a second branch
+    copies: u64 = 0, // rounds whose drafts were copied from text already seen (spec_copy)
     undrafted: u64 = 0, // rounds whose drafts had no room to be verified
     // read-ahead (drafts, docs/29): set by a real request's submit, ends the drafts running
     preempt: std.atomic.Value(bool) = .init(false),
@@ -109,7 +110,8 @@ pub const Scheduler = struct {
         const s = try gpa.create(Scheduler);
         errdefer gpa.destroy(s);
         const set = slots.settings;
-        const depth = @max(if (set.speculative) |o| o.max_draft else 0, set.lookup_depth);
+        const own = @max(if (set.speculative) |o| o.max_draft else 0, set.lookup_depth);
+        const depth = if (own > 0) @max(own, @import("../engine/spec_copy.zig").Copy.depth()) else 0;
         const per = n * (depth + 1); // rows of a round
         var sc = try batch.Scratch.init(gpa, m, per);
         errdefer sc.deinit();

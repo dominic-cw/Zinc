@@ -1140,6 +1140,46 @@ test "scheduler: adaptive rounds alone pick drafts by expert cost (spec_sel), as
     }
 }
 
+test "scheduler: drafts copied from text already seen, as plain greedy" {
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |on_gpu| {
+        var rig: Rig = undefined;
+        rig.init(gpa, on_gpu) catch |e| {
+            if (e == error.SkipZigTest) continue;
+            return e;
+        };
+        defer rig.deinit();
+        defer devstep.gpu_attn = false;
+        devstep.gpu_attn = on_gpu;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var set = rig.settings();
+        set.output = try engine.RestrictedOutput.init(arena.allocator(), &.{ 11, 12 }); // two words: it repeats itself
+        const max = 160;
+        var x = try Session.init(gpa, &rig.model, null);
+        defer x.deinit();
+        x.st.gpu = rig.gpu;
+        x.st.dev = rig.dev;
+        x.st.trunk = rig.dev;
+        x.output = set.output;
+        const want = try x.generate(gpa, long[0..14], max, null, .{});
+        defer gpa.free(want);
+        var none: PromptProbe = .{};
+        set.speculative = .{ .drafter = none.drafter(), .max_draft = 3, .adapt = true };
+        var slots = try Slots.init(gpa, &rig.model, set, 2, std.math.maxInt(usize));
+        defer slots.deinit();
+        const s = try Scheduler.create(gpa, testing.io, &slots, .{ .chunk = 5 });
+        defer s.destroy();
+        if (s.bd) |*b| b.margin = 0;
+        try s.start();
+        var one = [_]Client{.{ .prompt = long[0..14], .max = max }};
+        defer one[0].got.deinit(gpa);
+        try runAll(s, &rig.model, &one);
+        try testing.expectEqualSlices(u32, want, one[0].got.items);
+        try testing.expect(s.copies > 0);
+    }
+}
+
 test "scheduler: tokens a second for 1, 2, 4 streams (ZINC_BENCH_BATCH=1)" {
     if (libc.getenv("ZINC_BENCH_BATCH") == null) return error.SkipZigTest;
     const gpa = testing.allocator;

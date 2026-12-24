@@ -136,9 +136,19 @@ pub const Index = struct {
     /// history must be the indexed sequence, with all appends and truncations
     /// already applied to this drafter. out may be empty.
     pub fn propose(self: *const Index, history: []const u32, out: []u32) usize {
+        if (out.len == 0) return 0;
+        const prior = self.find(history) orelse return 0;
+        const count = @min(out.len, history.len - prior);
+        @memcpy(out[0..count], self.tokens.items[prior..][0..count]);
+        return count;
+    }
+
+    /// Where the longest match of history's last tokens ends (the latest of equals): what
+    /// followed it starts there. history as for propose.
+    pub fn find(self: *const Index, history: []const u32) ?usize {
         const end = history.len;
         std.debug.assert(end == self.tokens.items.len);
-        if (out.len == 0 or end <= self.min_match) return 0;
+        if (end <= self.min_match) return null;
 
         var length = @min(end - 1, self.max_match);
         const row = self.rowStart(end);
@@ -149,15 +159,11 @@ pub const Index = struct {
             var prior: usize = self.previous.items[row + column];
             while (prior != 0) {
                 // Hash collisions share a chain. Check tokens before drafting.
-                if (std.mem.eql(u32, history[prior - length .. prior], suffix)) {
-                    const count = @min(out.len, end - prior);
-                    @memcpy(out[0..count], self.tokens.items[prior..][0..count]);
-                    return count;
-                }
+                if (std.mem.eql(u32, history[prior - length .. prior], suffix)) return prior;
                 prior = self.previous.items[self.rowStart(prior) + column];
             }
         }
-        return 0;
+        return null;
     }
 };
 

@@ -85,6 +85,7 @@ pub const hclient = @import("cli/hclient.zig");
 pub const chat_remote = @import("cli/chat/remote.zig");
 pub const chat_repl = @import("cli/chat/repl.zig");
 pub const spec_ngram = @import("engine/spec_ngram.zig");
+pub const spec_copy = @import("engine/spec_copy.zig");
 pub const gen = @import("cli/gen.zig");
 pub const cli_io = @import("cli/cli_io.zig");
 pub const serve_cmd = @import("cli/serve.zig");

@@ -67,6 +67,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_HOST_VERIFY` | Verify speculative drafts on the host path (A/B). |
 | `ZINC_SPEC_MIN_ACCEPT` | Plain steps while the share of accepted drafts is below this (e.g. `0.5`); default off. Only with `ZINC_SPEC_FIXED=1`. |
 | `ZINC_SPEC_FIXED` | `1`: always draft `--spec N` (MTP default 2) with the acceptance gate, instead of the adaptive depth (`spec.Depth`: per-position acceptance and measured round times, 0 when plain steps win; MTP up to `--spec N`, else 4). |
+| `ZINC_SPEC_COPY` | `N` (0..15, default 7): the most tokens a round of `serve` copies from text already seen (the prompt, the reply so far) after a match of 8 tokens, where that beats the drafter by its measured acceptance; a request alone, with the adaptive depth. `0`: off. |
 | `ZINC_SPEC_EVICT` | `0`: verify every draft, as before. Default (with the adaptive depth): `spec_pick` keeps the prefixes of both branches with the most tokens per ms, each draft priced by the distinct CPU experts it is guessed to add (a token's last routing; resident and cached experts free). |
 | `ZINC_SPEC_PRIOR` | `1`: the adaptive depth starts each position's MTP acceptance at the head's measured chat rates (`spec.mtp_prior`: 0.69 / 0.65 / 0.63 / 0.58) instead of 0.5. `gen` only; off by default. |
 | `ZINC_SPEC_CONF` | `0`: the MTP head reports no draft confidences (`spec_pick` then uses each position's mean acceptance). |

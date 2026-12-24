@@ -16,6 +16,7 @@ const Ticket = lane.Ticket;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Gpu = engine.Gpu;
 const spec_sel = @import("../engine/spec_sel.zig");
+const Copy = @import("../engine/spec_copy.zig").Copy;
 
 /// A request's decode buffers and drafting state.
 pub const Round = struct {
@@ -43,6 +44,8 @@ pub const Round = struct {
     distinct: ?usize = null, // CPU experts the round read
     conf: [32]f32 = undefined, // the first drafter's confidences (Drafter.confidence)
     n_conf: usize = 0,
+    copy: ?Copy = null, // drafts copied from text already seen (a round alone)
+    copied: usize = 0, // this round's
     // this tick
     len: usize = 1,
     k: usize = 0,
@@ -55,7 +58,8 @@ pub const Round = struct {
     rw: []const f32 = &.{},
 
     pub fn init(gpa: std.mem.Allocator, m: *const engine.Model, opts: ?spec.Options, stream_fed: bool) !*Round {
-        const cap = if (opts) |o| o.max_draft else 0;
+        const copies = if (opts) |o| (if (o.adapt) Copy.depth() else 0) else 0;
+        const cap = if (opts) |o| @max(o.max_draft, copies) else 0;
         const W = m.cfg.hidden_size * m.cfg.hc_count;
         const V = m.cfg.vocab_size;
         const r = try gpa.create(Round);
@@ -63,11 +67,14 @@ pub const Round = struct {
         const u = try gpa.alloc(u32, words(cap));
         errdefer gpa.free(u);
         const f = try gpa.alloc(f32, 2 * (cap + 1) * (V + if (stream_fed) W else 0));
-        r.* = .{ .opts = opts, .cap = cap, .toks = u[0 .. cap + 2], .alt = u[cap + 2 ..][0..cap], .own = u[2 * cap + 2 ..][0..cap], .nodes = u[3 * cap + 2 ..], .logits = f[0 .. 2 * (cap + 1) * V], .rows = f[2 * (cap + 1) * V ..] };
+        errdefer gpa.free(f);
+        const copy: ?Copy = if (copies > 0) try Copy.init(gpa) else null;
+        r.* = .{ .opts = opts, .cap = cap, .toks = u[0 .. cap + 2], .alt = u[cap + 2 ..][0..cap], .own = u[2 * cap + 2 ..][0..cap], .nodes = u[3 * cap + 2 ..], .logits = f[0 .. 2 * (cap + 1) * V], .rows = f[2 * (cap + 1) * V ..], .copy = copy };
         return r;
     }
 
     pub fn deinit(r: *Round, gpa: std.mem.Allocator) void {
+        if (r.copy) |*c| c.deinit();
         if (r.snap) |*sn| sn.deinit();
         if (r.gdn_rd) |*g| g.deinit();
         gpa.free(r.toks.ptr[0..words(r.cap)]);
@@ -210,14 +217,18 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
     r.sel = null;
     r.distinct = null;
     r.n_conf = 0;
+    r.drafted = 0;
+    r.draft_ns = 0;
+    r.copied = 0;
     r.toks[0] = t.next;
     const o = r.opts orelse return;
     const room = t.budget - t.produced; // the pending token is handed over already
     const ss = s.sessionOf(t.slot);
     // a rejected token's PLE ring slot must not overwrite a kept one's (as Session)
     const most = if (s.bd != null) @import("../engine/verify_dev.zig").Verify.maxTokens(&ss.st) - 1 else r.cap;
-    const out = r.toks[1..][0..@min(r.cap, room -| 1, most)];
-    if (out.len == 0) return;
+    const wide = r.toks[1..][0..@min(r.cap, room -| 1, most)];
+    if (wide.len == 0) return;
+    const out = wide[0..@min(wide.len, o.max_draft)];
     const paused = r.paused > 0;
     r.paused -|= 1;
     const V = s.model.cfg.vocab_size;
@@ -232,6 +243,18 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
         r.len = n + 1;
         return;
     }
+    if (alone and o.adapt) if (r.copy) |*c| {
+        ss.spec_depth.atContext(ss.st.pos);
+        if (o.prior) |pr| ss.spec_depth.seed(pr);
+        const n = c.propose(ss.history.items, wide[0..@min(wide.len, Copy.depth())], &ss.spec_depth, ss.spec_depth.bestRate(out.len));
+        if (n > 0) { // seen tokens: valid IDs, and no drafter's to score
+            r.adapted = true;
+            r.copied = n;
+            r.k = n;
+            r.len = n + 1;
+            return;
+        }
+    };
     const saved = s.drafts.enter(t.slot);
     defer s.drafts.leave(t.slot, saved);
     if (!paused) {
@@ -240,6 +263,7 @@ fn propose(s: *Scheduler, t: *Ticket, alone: bool) !void {
         if (r.adapted) ss.spec_depth.atContext(ss.st.pos);
         if (o.prior) |pr| ss.spec_depth.seed(pr);
         const want = if (r.adapted) ss.spec_depth.pick(out.len) else out.len;
+        if (want > 0) if (o.drafter.catchUp) |f| f(o.drafter.ctx);
         const t0 = Gpu.now();
         if (want > 0) r.proposed = o.drafter.propose(o.drafter.ctx, ss.history.items, out[0..want]);
         r.draft_ns = Gpu.now() - t0;
@@ -613,10 +637,17 @@ fn finish(s: *Scheduler, t: *Ticket) !void {
     if (r.opts) |o| {
         const saved = s.drafts.enter(t.slot);
         defer s.drafts.leave(t.slot, saved);
-        if (o.drafter.accept) |accept| accept(o.drafter.ctx, path[0..consumed], rows[0 .. consumed * W]);
+        const take = if (r.copied > 0) o.drafter.acceptLate orelse o.drafter.accept else o.drafter.accept;
+        if (take) |accept| accept(o.drafter.ctx, path[0..consumed], rows[0 .. consumed * W]);
         recycle(s, r, o);
         // (the head's feed counts in the round's time)
         if (r.adapted and !r.batched) ss.spec_depth.timed(r.len + if (r.alt_n > 0) r.alt_n + 1 else 0, Gpu.now() - r.t0, r.draft_ns, r.proposed, r.distinct);
+        if (r.copied > 0) {
+            r.copy.?.observe(consumed - 1, r.copied);
+            s.copies += 1;
+            s.drafted += r.copied;
+            s.accepted += consumed - 1;
+        }
         if (r.drafted > 0) {
             const own = leading(r.own[0..@min(r.drafted, r.k)], path[1..consumed]);
             if (o.drafter.observe) |ob| ob(o.drafter.ctx, own, r.drafted);

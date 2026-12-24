@@ -19,6 +19,11 @@ pub const Drafter = struct {
     /// The last proposal's confidences (each draft's probability under the drafter), one
     /// a draft; the count written (spec_pick cuts low ones).
     confidence: ?*const fn (ctx: *anyopaque, out: []f32) usize = null,
+    /// In accept's place for a round this drafter did not draft (copied drafts, spec_copy):
+    /// its work may wait for the next proposal.
+    acceptLate: ?*const fn (ctx: *anyopaque, tokens: []const u32, streams: []const f32) void = null,
+    /// Before propose: work acceptLate put off, timed apart from the drafts.
+    catchUp: ?*const fn (ctx: *anyopaque) void = null,
     /// After a round: each verified node and the model's top token after it (recycling).
     rows: ?*const fn (ctx: *anyopaque, nodes: []const u32, top: []const u32) void = null,
 };
@@ -89,6 +94,7 @@ pub const Depth = struct {
     /// proposal's, not a draft's.
     fixed_draft: bool = false,
     probe: bool = false, // the last pick went one deeper
+    line: Line = .{}, // recent rounds' ms by rows (lineMs)
     cal: [bins]f64 = @splat(0.5), // acceptance by draft confidence (tenths), and its weight
     cal_n: [bins]f64 = @splat(0),
     fit_rd: f64 = 0, // decayed sums: ms deviation x distinct deviation, distinct deviation^2
@@ -166,6 +172,7 @@ pub const Depth = struct {
         d.seen[rows] +|= 1;
         if (d.seen[rows] <= 1) return;
         const ms = @as(f64, @floatFromInt(ns)) / 1e6;
+        if (rows > 1) d.line.add(@floatFromInt(rows), ms);
         if (distinct) |n| {
             const x: f64 = @floatFromInt(n);
             if (d.seen[rows] > 2 and d.dist[rows] >= 0) {
@@ -212,8 +219,40 @@ pub const Depth = struct {
         return @max(all / 4, all - d.expertMs() * d.distAt(n));
     }
 
+    /// (a stall, as a reply's first draft or a page fault, moves it no more than a slow round)
     fn ema(x: *f64, v: f64) void {
-        x.* = if (x.* == 0) v else x.* + 0.2 * (v - x.*);
+        x.* = if (x.* == 0) v else x.* + 0.2 * (@min(v, 1.5 * x.*) - x.*);
+    }
+
+    /// Recent rounds of two rows and more as a line in their rows: decayed sums.
+    const Line = struct {
+        w: f64 = 0,
+        x: f64 = 0,
+        y: f64 = 0,
+        xx: f64 = 0,
+        xy: f64 = 0,
+
+        fn add(l: *Line, rows: f64, ms: f64) void {
+            const v = if (l.w > 4) @min(ms, 1.5 * l.at(rows)) else ms;
+            inline for (.{ "w", "x", "y", "xx", "xy" }, .{ 1, rows, v, rows * rows, rows * v }) |f, a| @field(l, f) = 0.97 * @field(l, f) + a;
+        }
+
+        /// A few rounds' worth of a usual row's cost steadies the slope where sizes hardly vary.
+        fn at(l: *const Line, rows: f64) f64 {
+            const mx = l.x / l.w;
+            const my = l.y / l.w;
+            const slope = (l.xy - l.w * mx * my + 8 * row_ms) / (l.xx - l.w * mx * mx + 8);
+            return my + std.math.clamp(slope, 1, 8) * (rows - mx);
+        }
+
+        const row_ms = 2.8;
+    };
+
+    /// ms of a round of n rows from all recent rounds: unlike a size's own mean, one that
+    /// was slow for a while is not avoided for good. Few rounds yet: roundMs.
+    pub fn lineMs(d: *const Depth, n: usize) f64 {
+        if (n < 2 or d.line.w < 4) return d.roundMs(n);
+        return d.line.at(@floatFromInt(n));
     }
 
     pub fn roundMs(d: *const Depth, n: usize) f64 {
@@ -228,6 +267,16 @@ pub const Depth = struct {
 
     fn absDiff(a: usize, b: usize) usize {
         return if (a > b) a - b else b - a;
+    }
+
+    /// The best tokens a ms of plain steps and of up to `most` of the drafter's drafts.
+    pub fn bestRate(d: *const Depth, most: usize) f64 {
+        var best: f64 = 1 / d.roundMs(1);
+        for (1..@min(most, max) + 1) |i| {
+            const draft = if (d.fixed_draft) d.draft_ms else @as(f64, @floatFromInt(i)) * d.draft_ms;
+            best = @max(best, cost.chainTokens(&d.p, i) / (d.roundMs(i + 1) + draft));
+        }
+        return best;
     }
 
     pub fn pick(d: *Depth, most: usize) usize {
@@ -524,6 +573,11 @@ pub const MtpDrafter = struct {
     sib_n: usize = 0,
     sib_at: usize = 0,
     sib_hidden: []f32 = &.{}, // the head's streams after the first draft's entry
+    /// Entries (streams, token) of copied rounds (acceptLate), fed together before the head
+    /// next drafts: a run of them costs it one batch, not a step a token.
+    late_h: std.ArrayList(f32) = .empty,
+    late_t: std.ArrayList(u32) = .empty,
+    const late_max = 128;
 
     pub fn init(alloc: std.mem.Allocator, mtp: *Mtp) !MtpDrafter {
         const w = mtp.state.streams.len;
@@ -536,10 +590,29 @@ pub const MtpDrafter = struct {
     pub fn deinit(self: *MtpDrafter, alloc: std.mem.Allocator) void {
         alloc.free(self.hidden.ptr[0 .. 3 * self.hidden.len]);
         self.seen.deinit(self.alloc);
+        self.late_h.deinit(self.alloc);
+        self.late_t.deinit(self.alloc);
+    }
+
+    /// Feed what acceptLate put off.
+    fn settle(self: *MtpDrafter) !void {
+        if (self.late_t.items.len == 0) return;
+        defer self.dropLate();
+        try self.mtp.feedBatch(self.late_h.items, self.late_t.items);
+    }
+
+    fn dropLate(self: *MtpDrafter) void {
+        self.late_h.clearRetainingCapacity();
+        self.late_t.clearRetainingCapacity();
     }
 
     pub fn drafter(self: *MtpDrafter) Drafter {
-        return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark, .confidence = confidence };
+        return .{ .ctx = self, .propose = propose, .prompt = prompt, .accept = accept, .mark = mark, .confidence = confidence, .acceptLate = acceptLate, .catchUp = catchUp };
+    }
+
+    fn catchUp(ctx: *anyopaque) void {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        self.settle() catch self.stop();
     }
 
     fn confidence(ctx: *anyopaque, out: []f32) usize {
@@ -588,6 +661,7 @@ pub const MtpDrafter = struct {
         self.fed = false;
         const same = kept and self.ready and n <= self.seen.items.len and std.mem.eql(u32, prefix, self.seen.items[0..n]);
         if (same and n == self.seen.items.len) return;
+        if (same) self.settle() catch return self.stop() else self.dropLate();
         if (same and n == self.mark_len and n > self.base) {
             m.truncate(n - 1 - self.base) catch unreachable;
             self.seen.shrinkRetainingCapacity(n);
@@ -619,6 +693,10 @@ pub const MtpDrafter = struct {
             m.truncate(m.state.pos - 1) catch unreachable; // a proposal without accept
             self.fed = false;
         }
+        self.settle() catch {
+            self.stop();
+            return 0;
+        };
         const pos = m.state.pos;
         var path: f32 = 1;
         self.n_conf = 0;
@@ -688,6 +766,7 @@ pub const MtpDrafter = struct {
         const w = self.hidden.len;
         if (!self.ready or tokens.len == 0) return;
         self.seen.ensureUnusedCapacity(self.alloc, tokens.len) catch return self.stop();
+        self.settle() catch return self.stop();
         // the first token pairs with `hidden`, unless the cache starts here
         if (self.seen.items.len > self.base and !self.fed) m.feed(self.hidden, tokens[0], m.state.pos) catch return self.stop();
         m.feedBatch(streams[0 .. (tokens.len - 1) * w], tokens[1..]) catch return self.stop();
@@ -698,7 +777,30 @@ pub const MtpDrafter = struct {
         self.drafted = false;
     }
 
+    fn acceptLate(ctx: *anyopaque, tokens: []const u32, streams: []const f32) void {
+        const self: *MtpDrafter = @ptrCast(@alignCast(ctx));
+        // (the head has its entry for these already, or no first one: as accept)
+        if (self.fed or self.drafted or tokens.len == 0 or tokens.len > late_max or self.seen.items.len <= self.base) return accept(ctx, tokens, streams);
+        if (!self.ready) return;
+        self.seen.ensureUnusedCapacity(self.alloc, tokens.len) catch return self.stop();
+        self.putOff(tokens, streams) catch return self.stop();
+        self.seen.appendSliceAssumeCapacity(tokens);
+        self.mtp.roundDone(false);
+    }
+
+    fn putOff(self: *MtpDrafter, tokens: []const u32, streams: []const f32) !void {
+        const w = self.hidden.len;
+        if (self.late_t.items.len + tokens.len > late_max) try self.settle();
+        try self.late_h.ensureTotalCapacity(self.alloc, late_max * w);
+        try self.late_t.ensureTotalCapacity(self.alloc, late_max);
+        self.late_h.appendSliceAssumeCapacity(self.hidden);
+        self.late_h.appendSliceAssumeCapacity(streams[0 .. (tokens.len - 1) * w]);
+        self.late_t.appendSliceAssumeCapacity(tokens);
+        @memcpy(self.hidden, streams[(tokens.len - 1) * w ..][0..w]);
+    }
+
     fn stop(self: *MtpDrafter) void {
+        self.dropLate();
         self.ready = false; // out of memory: no drafts until the next prompt rebuilds
     }
 };
@@ -813,6 +915,22 @@ test "MTP drafter: after rounds that accept 0..k drafts, it drafts as a teacher-
     }
     for (accepted_counts) |n| try std.testing.expect(n > 0);
     try std.testing.expectEqual(history.items.len - 1, heads[0].state.pos);
+
+    // rounds whose drafts were copied: neither head drafts, one is fed at once, one later
+    for (0..6) |r| {
+        var tokens: [5]u32 = undefined;
+        const n = 1 + (r * 2) % 5;
+        for (tokens[0..n], 0..) |*t, i| t.* = @intCast((last + 7 * i) % V);
+        try model.decodeBatchStreams(&st, tokens[0..n], logits[0 .. n * V], rows[0 .. n * W]);
+        da.acceptLate.?(da.ctx, tokens[0..n], rows[0 .. n * W]);
+        for (tokens[0..n]) |t| {
+            _ = try model.step(&ref, t, false);
+            db.accept.?(db.ctx, &.{t}, ref.streams);
+        }
+        try history.appendSlice(gpa, tokens[0..n]);
+        last = @intCast((last + 31) % V);
+    }
+    try std.testing.expect(heads[0].state.pos < heads[1].state.pos);
 
     // min_p: nothing passes 2, everything passes the smallest float; the cache is the same
     var cut: [4]u32 = undefined;
