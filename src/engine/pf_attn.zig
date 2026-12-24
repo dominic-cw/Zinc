@@ -17,6 +17,7 @@ const Config = @import("config.zig").Config;
 const AttnState = @import("attn.zig").AttnState;
 const State = @import("state.zig").State;
 const Rows = @import("../kv/pages.zig").Rows;
+const Pool = @import("pool.zig").Pool;
 const diag = @import("diag.zig");
 const mem = @import("../mem/mem.zig");
 const Ptr = hal.DevPtr;
@@ -50,6 +51,7 @@ pub const PfAttn = struct {
     nv4_cap: usize = 0,
     kv_stage: Ptr = 0, // compact K+V staging for GPU kvprep -> host AttnState download
     kv_stage_cap: usize = 0,
+    kv_ring: hal.HostRing = .{}, // kv_stage copied down whole, for its pages (Vulkan)
     tab: Ptr = 0, // [n][rot] cos | sin, for qprep/kvprep/idxprep
     nrm: Ptr = 0, // norm weights: [q hd | k hd | idx_q D | idx_k D]
     idx_d: u32 = 0,
@@ -371,6 +373,7 @@ pub const PfAttn = struct {
         x.gpa.free(x.gsel);
         for (x.kv) |p| B.free(p);
         B.free(x.nv4_buf);
+        if (x.kv_ring.host_ptr != null) B.freeHostRing(&x.kv_ring);
         B.free(x.kv_stage);
         B.free(x.qd);
         B.free(x.sd);
@@ -571,9 +574,40 @@ pub const PfAttn = struct {
         try B.upload(x.tab, std.mem.sliceAsBytes(tab[0 .. n * x.rot]), x.gpu.stream);
     }
 
+    /// n rows from `src` into r's pages from row `base` on, a page a task.
+    const Put = struct {
+        r: *Rows,
+        base: usize,
+        n: usize,
+        src: [*]const u8,
+        fn all(pool: ?*Pool, r: *Rows, base: usize, n: usize, src: [*]const u8) void {
+            var p: Put = .{ .r = r, .base = base, .n = n, .src = src };
+            const tasks = ((base + n - 1) >> r.shift) - (base >> r.shift) + 1;
+            if (pool) |pl| pl.run(tasks, &p, page) else for (0..tasks) |i| page(&p, i);
+        }
+        fn page(ctx: *anyopaque, i: usize) void {
+            const p: *Put = @ptrCast(@alignCast(ctx));
+            const pg = (p.base >> p.r.shift) + i;
+            const lo = @max(p.base, pg << p.r.shift);
+            const hi = @min(p.base + p.n, (pg + 1) << p.r.shift);
+            const rb = p.r.row_bytes;
+            @memcpy(p.r.rowMut(lo).ptr[0 .. (hi - lo) * rb], p.src[(lo - p.base) * rb ..][0 .. (hi - lo) * rb]);
+        }
+    };
+
+    fn ensureRing(x: *PfAttn, need: usize) bool {
+        if (x.kv_ring.host_ptr != null and x.kv_ring.bytes >= need) return true;
+        if (x.kv_ring.host_ptr != null) B.freeHostRing(&x.kv_ring);
+        x.kv_ring = .{};
+        x.kv_ring = B.allocHostRing(need) catch return false;
+        return true;
+    }
+
     fn ensureKvStage(x: *PfAttn, need: usize) bool {
         if (x.kv_stage_cap >= need and x.kv_stage != 0) return true;
         B.free(x.kv_stage);
+        if (x.kv_ring.host_ptr != null) B.freeHostRing(&x.kv_ring);
+        x.kv_ring = .{};
         x.kv_stage = 0;
         x.kv_stage_cap = 0;
         x.kv_stage = B.allocFor(.prefill, need) catch return false;
@@ -637,7 +671,7 @@ pub const PfAttn = struct {
     /// Download compact K/V bytes staged by kvPrep into host AttnState rows p0..p0+n.
     /// Atomic from the caller's view: rows are claimed only after room for all of them
     /// exists, so a failed put (OOM) leaves AttnState exactly as it was (PR75 review).
-    pub fn kvFetchHost(x: *PfAttn, li: usize, as: *AttnState, alloc: std.mem.Allocator, p0: usize, n: usize) !void {
+    pub fn kvFetchHost(x: *PfAttn, li: usize, as: *AttnState, alloc: std.mem.Allocator, pool: ?*Pool, p0: usize, n: usize) !void {
         try x.gpu.segEnd();
         try B.syncStream(x.gpu.stream);
         const ix: usize = @intCast(x.lix[li]);
@@ -664,7 +698,15 @@ pub const PfAttn = struct {
             }
         }
         const kv_base: usize = if (x.nv4) p0 else rk.len - n;
-        for ([_]*Rows{ rk, rv }, [_]Ptr{ x.kv_stage, x.kv_stage + n * rb }) |r, src_base| {
+        // one copy down, then the pages from it: a page a download was a round trip each, the
+        // GPU idle for all of them
+        const one = hal.vulkan() and !hal.metal and x.ensureRing(2 * n * rb);
+        if (one) {
+            try B.copy(x.kv_ring.dev_ptr, x.kv_stage, 2 * n * rb, x.gpu.stream);
+            try B.syncStream(x.gpu.stream);
+            const from = @as([*]const u8, @ptrCast(x.kv_ring.host_ptr.?));
+            for ([_]*Rows{ rk, rv }, [_][*]const u8{ from, from + n * rb }) |r, src| Put.all(pool, r, kv_base, n, src);
+        } else for ([_]*Rows{ rk, rv }, [_]Ptr{ x.kv_stage, x.kv_stage + n * rb }) |r, src_base| {
             var t: usize = 0;
             while (t < n) {
                 const row_i = kv_base + t;

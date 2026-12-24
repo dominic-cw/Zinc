@@ -593,7 +593,7 @@ pub fn runFrom(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in
                         pp.mark(.attn);
                         try gpu.mmDev(a.o, n, b.o, b.y);
                         pp.mark(.attn_mm);
-                        try pfa.?.kvFetchHost(li, &ls.attn.?, st.allocator, p0, n);
+                        try pfa.?.kvFetchHost(li, &ls.attn.?, st.allocator, st.pool, p0, n);
                         try pfs.?.fetchGroupsHost(li, &ls.attn.?, st.allocator, p0, n, b.pi, st, ginfo, ch.iq[0 .. n * idn]);
                         st.pos = p0 + n - 1;
                         st.ropeAt(st.pos3(st.pos), st.cos, st.sin);

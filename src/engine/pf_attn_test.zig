@@ -578,7 +578,7 @@ test "kvFetchHost: a failed row put leaves AttnState unchanged (no partial commi
     try x.setTab(&tab16, 16);
     _ = try x.kvPrep(0, &as, 255, 6, dk, dv, &norm);
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
-    const r = x.kvFetchHost(0, &as, failing.allocator(), 255, 6);
+    const r = x.kvFetchHost(0, &as, failing.allocator(), null, 255, 6);
     try testing.expectError(error.OutOfMemory, r);
     try testing.expectEqual(@as(usize, 255), as.k.len);
     try testing.expectEqual(@as(usize, 255), as.v.len);
