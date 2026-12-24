@@ -52,7 +52,7 @@ fn check(gpu: *Gpu, a: std.mem.Allocator, rnd: std.Random, up: Up, rows: usize, 
     }
     try gpu.get(want, Y);
     const got = try a.alloc(f32, n_max * rows);
-    for ([_]usize{ 2, 3, 9, n_max }) |n| {
+    for (2..n_max + 1) |n| { // (every count has a loop of its own)
         try gpu.mmDev(m, n, X, Y);
         try gpu.get(got[0 .. n * rows], Y);
         try testing.expectEqualSlices(f32, want[0 .. n * rows], got[0 .. n * rows]);
