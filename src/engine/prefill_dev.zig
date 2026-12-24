@@ -785,9 +785,20 @@ fn restoreFailed(gpu: anytype, m: *const Model) void {
     std.debug.print("zn: prefill: the lm_head could not go back to VRAM\n", .{});
 }
 
+/// Whether plePart runs wholly on the device for layer li (its kernels and buffers made).
+pub fn pleOnDev(c: anytype, d: *Dev, p: anytype, ps: anytype, li: usize) bool {
+    if (hal.metal or p.kernel > 16 or d.k_ple_pf_off or c.ple_embed_dim > c.hidden_size) return false;
+    if (d.gpu.find(p.key) == null or d.gpu.find(p.value) == null) return false;
+    if (d.k_ple_pf == null) for ([_][:0]const u8{ "k_ple_norms_n", "k_ple_conv_n", "k_ple_ring_n" }) |k| {
+        _ = d.gpu.func(k) catch return false;
+    };
+    _ = d.pleLayer(c, p, ps, li) catch return false;
+    return true;
+}
+
 /// prefill.plePart on the GPU: streams stay in VRAM (no 434 MB/chunk PCIe roundtrip);
 /// only the gathered embeddings and the tiny conv ring cross PCIe. Falls back to CPU if needed.
-fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, li: usize, ch: *prefill.Chunk, chunk: []const u32) !void {
+pub fn plePart(c: anytype, st: *State, d: *Dev, b: *Bufs, p: anytype, ps: anytype, li: usize, ch: *prefill.Chunk, chunk: []const u32) !void {
     const H = c.hidden_size;
     const H4 = H * c.hc_count;
     const E = c.ple_embed_dim;

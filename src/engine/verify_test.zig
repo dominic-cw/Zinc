@@ -133,10 +133,16 @@ test "a cut-back round, or a tree's kept branch, leaves the state of a round of 
     const toks = [_]u32{ 17, 250, 99, 4 };
     const alt = [_]u32{ 17, 201, 202 }; // a second branch from the same root
     // start positions on every offset in an index group, so cuts straddle a group's close;
-    // a chain, and a two-branch tree keeping either branch
+    // a chain, and a two-branch tree keeping either branch (modes 1, 2). A tree's PLE step
+    // runs on the host, a chain's on the device where it can: the last bits differ, so the
+    // trees are held to a chain with the host step, and mode 3 is that chain cut back
+    const round_dev = @import("round_dev.zig");
+    const ple_was = round_dev.ple_gpu;
+    defer round_dev.ple_gpu = ple_was;
     defer gdn_round.snap = null;
-    for ([_]bool{ false, true }) |old| for (0..gsz) |o| for (0..3) |mode| for ([_]KvCodec{ .bf16, .nvfp4 }) |codec| {
+    for ([_]bool{ false, true }) |old| for (0..gsz) |o| for (0..4) |mode| for ([_]KvCodec{ .bf16, .nvfp4 }) |codec| {
         gdn_round.snap = old;
+        round_dev.ple_gpu = if (mode == 0) ple_was else false;
         for ([_]usize{ 1, 2, 3 }) |kept| {
             var devs: [2]*devstep.Dev = undefined;
             var sts: [2]model_zig.State = undefined;
@@ -166,7 +172,7 @@ test "a cut-back round, or a tree's kept branch, leaves the state of a round of 
             // a: three tokens (or two branches of three), cut to `kept`; b: only the kept ones
             const nodes = toks[0..3].* ++ alt;
             const path: []const u32 = if (mode == 2) &alt else toks[0..3];
-            if (mode == 0) {
+            if (mode == 0 or mode == 3) {
                 try verify_dev.run(m, &sts[0], devs[0], toks[0..3], &.{3}, logits[0 .. 3 * V], rows);
             } else try verify_dev.run(m, &sts[0], devs[0], &nodes, &.{ 3, 3 }, logits[0 .. 6 * V], rows);
             try verify_dev.keep(m, &sts[0], devs[0], if (mode == 2) 1 else 0, path, kept);

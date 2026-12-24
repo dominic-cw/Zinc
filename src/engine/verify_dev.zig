@@ -52,6 +52,7 @@ pub const Verify = struct {
     tree: ?u64 = null, // the round ran without copies (gdn_tree): its tree word
     slen: usize = 0, // floats of a GDN layer's state and conv history
     hlen: usize = 0,
+    ple_dev: bool = false, // this round's PLE rows are in the device rings (pleLand)
     scratch: bool = false, // the pass needs scratch state (gdn_tree.scratchFloats)
 
     fn init(d: *Dev, m: *const Model, st: *const State, cap: usize) !*Verify {
@@ -162,6 +163,7 @@ pub const Verify = struct {
         // a GPU PLE step may hold this state's rings in VRAM: the copies below read the host
         try d.plePull(@constCast(st));
         v.p0 = st.pos;
+        v.ple_dev = false;
         v.tree = tree;
         if (tree == null) try v.stateBufs(d, true) else if (v.scratch) try v.stateBufs(d, false);
         for (st.layers, v.gdn, v.ple, d.gdn) |*ls, g, *p, gd| {
@@ -204,6 +206,35 @@ pub const Verify = struct {
             const slot = (x.next + j) % frames;
             @memcpy(x.nodes[(o + j) * H4 ..][0..H4], ps.ring[slot * H4 ..][0..H4]);
         }
+    }
+
+    /// plePath for a one-path round on the device (prefill_dev.plePart); false when it cannot
+    /// run there. The host's ring stays the round's start until pleLand has the new rows, so
+    /// a round that fails part way leaves the host state as it was.
+    pub fn plePathDev(v: *Verify, c: anytype, st: *State, d: *Dev, b: anytype, p: anytype, li: usize, tokens: []const u32) !bool {
+        const ps = &st.layers[li].ple.?;
+        const prefill_dev = @import("prefill_dev.zig");
+        if (!prefill_dev.pleOnDev(c, d, p, ps, li)) return false;
+        try prefill_dev.plePart(c, st, d, b, p, ps, li, &v.ch, tokens);
+        d.pleInvalidate(st);
+        ps.next = v.ple[li].?.next;
+        v.ple_dev = true;
+        return true;
+    }
+
+    /// The rings a device PLE step wrote this round, once the round's launches are done:
+    /// each node's row into nodes, where plePath leaves it for keep.
+    pub fn pleLand(v: *Verify, d: *Dev, st: *State, n: usize) !void {
+        if (!v.ple_dev) return;
+        v.ple_dev = false;
+        const H4 = st.streams.len;
+        for (st.layers, v.ple, d.pledev) |*ls, p, pd| if (p) |x| {
+            const ps = &ls.ple.?;
+            try d.gpu.get(ps.ring, pd.?.ring);
+            const frames = ps.ring.len / H4;
+            for (0..n) |j| @memcpy(x.nodes[j * H4 ..][0..H4], ps.ring[(x.next + j) % frames * H4 ..][0..H4]);
+            ps.next = (x.next + n) % frames;
+        };
     }
 
     /// Layer li's GDN state back to the round's start (the next branch, or a cut back).

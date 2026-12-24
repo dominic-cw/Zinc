@@ -157,9 +157,12 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
                 try prefill_dev.finishPending(d, b, c, n, pj);
                 pending = null;
             }
-            try gpu.getWithPinned(ch.streams[0 .. n * H4], b.streams, v.pinned[0].host_ptr != null);
-            for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
-            try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+            // one path: the projections and core on the device, no stream round trip and no wait
+            if (!(segs.len == 1 and pleRoundGpu() and st.trace == null and st.weight_probe == null and try v.plePathDev(c, st, d, b, p, li, tokens))) {
+                try gpu.getWithPinned(ch.streams[0 .. n * H4], b.streams, v.pinned[0].host_ptr != null);
+                for (0..segs.len) |si| try v.plePath(c, st, p, li, si, tokens);
+                try gpu.put(b.streams, ch.streams[0 .. n * H4]);
+            }
         }
         try prefill_dev.preAdd(d, b, c, &layer.attn_hc, d.attn_norm[li], n, true, pending);
         pending = null;
@@ -240,6 +243,7 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     // not optional either way: the async downloads below must stay behind the
     // buffered launches (the get used to provide it; without it they overtake).
     if (streams != null) try gpu.getWithPinned(ch.streams[0 .. n * H4], b.streams, v.pinned[0].host_ptr != null) else try gpu.segEnd();
+    try v.pleLand(d, st, n);
     if (d.greedy_rounds) {
         try hal.Backend.download(std.mem.sliceAsBytes(v.host_ids[0..n]), v.ids, gpu.stream);
     } else try hal.Backend.download(std.mem.sliceAsBytes(logits[0 .. n * V]), v.logits, gpu.stream);
@@ -250,6 +254,16 @@ pub fn run(d: *Dev, m: *const Model, st: *State, tokens: []const u32, segs: []co
     }
     st.pos = if (ga == null) p0 + n else p0; // the CPU core appended its rows
 }
+
+/// A one-path round's PLE step on the device: no wait for its streams, no round trip
+/// (Vulkan; ZINC_PLE_ROUND_GPU=0: on the host, 1: on any backend that can).
+fn pleRoundGpu() bool {
+    if (ple_gpu == null) ple_gpu = if (std.c.getenv("ZINC_PLE_ROUND_GPU")) |e| !std.mem.eql(u8, std.mem.span(e), "0") else hal.vulkan();
+    return ple_gpu.?;
+}
+
+/// pleRoundGpu's answer (null: not asked yet); tests set it.
+pub var ple_gpu: ?bool = null;
 
 /// Blocks a row in k_argmax's first stage (at most 32).
 pub const argmax_split = 32;
