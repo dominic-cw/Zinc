@@ -330,7 +330,7 @@ test "rows: counters and probes, runtime is RssAnon less the anonymous ones" {
     probe.set(.ple, P.ple);
     var buf: [max_rows]Row = undefined;
     const rs = rows(&buf, .{ .trunk = 2048 }, .{ .rss_anon = 100 << 20 });
-    try std.testing.expectEqual(@as(usize, 1 + 10 + 9 + 1), rs.len);
+    try std.testing.expectEqual(@as(usize, 1 + 11 + 9 + 1), rs.len);
     try std.testing.expectEqualStrings("trunk", rs[1].name);
     try std.testing.expectEqual(@as(?u64, 1000), rs[1].held);
     try std.testing.expectEqual(@as(?u64, 2048), rs[1].plan);
