@@ -20,16 +20,35 @@ void main() {
 // out = x * w / rms(x) for the whole of x (mtp.zig chained draft norm): exact rounding to match math.rmsNorm bit for bit.
 #ifdef K_k_rms_w
 PC { ptr x, w, out_; uint n; float eps; } p;
-shared float s_inv;
+// The squares are made side by side; one invocation adds them, in the host's order.
+shared float s_inv, s_sum;
+shared float s_sq[2048];
 void main() {
     F32 xx = F32(p.x), ww = F32(p.w), oo = F32(p.out_);
-    if (TID.x == 0u) {
-        precise float ss = 0.f;
-        for (uint i = 0u; i < p.n; i++) {
-            precise float v = xx.v[i];
+    if (TID.x == 0u) s_sum = 0.f;
+    for (uint c = 0u; c < p.n; c += 2048u) {
+        uint m = min(2048u, p.n - c);
+        for (uint i = TID.x; i < m; i += BDIM.x) {
+            precise float v = xx.v[c + i];
             precise float sq = v * v;
-            ss = ss + sq;
+            s_sq[i] = sq;
         }
+        barrier();
+        if (TID.x == 0u) {
+            precise float ss = s_sum;
+            uint i = 0u;
+            for (; i + 16u <= m; i += 16u) { // sixteen loads in flight, then the adds
+                float t[16];
+                [[unroll]] for (uint j = 0u; j < 16u; j++) t[j] = s_sq[i + j];
+                [[unroll]] for (uint j = 0u; j < 16u; j++) ss = ss + t[j];
+            }
+            for (; i < m; i++) ss = ss + s_sq[i];
+            s_sum = ss;
+        }
+        barrier();
+    }
+    if (TID.x == 0u) {
+        float ss = s_sum;
         precise float mean = divRn(ss, float(p.n)) + p.eps;
         s_inv = divRn(1.f, sqrtRn(mean));
     }

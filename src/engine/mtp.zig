@@ -142,6 +142,7 @@ pub const Mtp = struct {
         gpu.weights = .mtp; // the ledger's account (mem.zig)
         defer gpu.weights = was;
         const keep = engine.placement.keepBytes(); // the operator's VRAM for other programs
+        if (self.vocab != null and headQ4(self.decoder.lm_head)) gpu.uploadQ4(self.decoder.lm_head) catch return;
         _ = engine.offload.upload(gpu, &self.decoder, .{ .q8 = true, .acct = .mtp, .reserve = (512 << 20) + keep }) catch return;
         for ([_]Mat{ self.fc_embedding, self.fc_hidden }) |m| {
             if (gpu.find(m) != null or gpu.freeVram() < m.data.len + (64 << 20) + keep) continue;
@@ -293,6 +294,7 @@ pub const Mtp = struct {
 
     /// Draft over `ids` only (ascending, kept by the caller): their lm_head rows as int8 (as
     /// the GPU holds the full one), 1/8 of its reads at 32K ids.
+    /// (4-bit rows in VRAM as the trunk's are: headQ4.)
     pub fn setVocab(self: *Mtp, ids: []const u32) !void {
         const m = try compactRows(self.state.allocator, self.state.pool, self.main_head, ids);
         errdefer self.state.allocator.free(m.data);
@@ -301,7 +303,7 @@ pub const Mtp = struct {
             const was = g.weights;
             g.weights = .mtp;
             defer g.weights = was;
-            try g.upload(m);
+            if (headQ4(m)) try g.uploadQ4(m) else try g.upload(m);
         }
         self.decoder.lm_head = m;
         self.vocab = ids;
@@ -631,6 +633,13 @@ pub const Mtp = struct {
         return out;
     }
 };
+
+/// Whether a draft vocabulary's rows go up as 4-bit where the trunk's do: they only choose
+/// drafts, the verifier decides. ZINC_MTP_HEAD_Q4=0: int8.
+fn headQ4(m: Mat) bool {
+    if (!@import("../gpu/hal.zig").vulkan() or !@import("gpu_prec.zig").trunk_q4 or m.enc != .q8r64) return false;
+    return if (libc.getenv("ZINC_MTP_HEAD_Q4")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+}
 
 /// Rows `ids` of lm as q8r64 (f32 when cols is not whole 64s); the caller frees .data.
 pub fn compactRows(gpa: std.mem.Allocator, pool: ?*engine.Pool, lm: Mat, ids: []const u32) !Mat {
