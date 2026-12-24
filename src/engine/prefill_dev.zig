@@ -166,6 +166,7 @@ pub fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usiz
         s.streams = b.streams + at * hc * row;
         s.inj = b.inj + at * hc * 4;
         s.x = b.x + at * row;
+        s.y = b.y + at * row; // (inject reads it there; a pending one is b.y's too)
         const pj: ?PendingInj = if (pending) |q| .{
             .y = q.y + at * row,
             .shy = if (q.shy != 0) q.shy + at * row else 0,
