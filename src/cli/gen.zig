@@ -154,6 +154,8 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     st.gpu = gpu;
     model.preload(gpu);
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
+    var ple_moved = try load.pleVram(gpa, io, pool, &model, gpu, out);
+    defer ple_moved.deinit();
     defer if (dev) |d| d.deinit();
     st.dev = dev;
     st.trunk = dev;

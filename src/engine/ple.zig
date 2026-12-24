@@ -78,6 +78,7 @@ pub fn release(p: *Ple) void {
 /// tables that way, else copied from the mapping (whose pages then drop).
 pub fn fetchRaw(p: *const Ple, r: usize, out: []u8) void {
     if (p.direct) |d| if (cacheOf(p) != null and d.fetch(r, out)) return;
+    if (p.tables.len != 0 and p.tables[0].uncached) return rowq.copyUncached(out, rowBytes(p, r));
     @memcpy(out, rowBytes(p, r));
     dropRow(p, r);
 }

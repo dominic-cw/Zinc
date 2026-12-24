@@ -179,10 +179,20 @@ typedef struct { void *host_ptr; uint64_t dev_ptr; size_t bytes; } Ring;
 bool zinc_vk_host_ring_alloc(size_t bytes, Ring *r) {
     lock(&mu);
     void *map = NULL;
-    uint64_t p = alloc_locked(bytes, true, &map);
+    uint64_t p = alloc_locked(bytes, AT_HOST, &map);
     unlock(&mu);
     if (!p) return false;
     memset(map, 0, bytes);
+    r->host_ptr = map, r->dev_ptr = p, r->bytes = bytes;
+    return true;
+}
+/* VRAM the CPU can address (uncached: read it a cache line at a time); not cleared */
+bool zinc_vk_bar_alloc(size_t bytes, Ring *r) {
+    lock(&mu);
+    void *map = NULL;
+    uint64_t p = alloc_locked(bytes, AT_BAR, &map);
+    unlock(&mu);
+    if (!p) return false;
     r->host_ptr = map, r->dev_ptr = p, r->bytes = bytes;
     return true;
 }

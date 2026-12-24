@@ -68,6 +68,7 @@ extern "c" fn zinc_vk_stream_wait_event(s: Stream, e: Event) bool;
 extern "c" fn zinc_vk_host_register(p: *const anyopaque, n: usize) bool;
 extern "c" fn zinc_vk_host_unregister(p: *const anyopaque) void;
 extern "c" fn zinc_vk_host_ring_alloc(n: usize, out: *hal.HostRing) bool;
+extern "c" fn zinc_vk_bar_alloc(n: usize, out: *hal.HostRing) bool;
 extern "c" fn zinc_vk_host_ring_free(r: *hal.HostRing) void;
 extern "c" fn zinc_vk_load(e: [*]const Entry, n: usize) Module;
 extern "c" fn zinc_vk_unload_module(m: Module) void;
@@ -191,6 +192,11 @@ pub const Backend = struct {
     pub fn allocHostRing(bytes: usize) !hal.HostRing {
         var r = hal.HostRing{};
         return if (zinc_vk_host_ring_alloc(bytes, &r)) r else error.GpuHostRingFailed;
+    }
+    /// VRAM the CPU can address; freeHostRing frees it.
+    pub fn allocBar(bytes: usize) !hal.HostRing {
+        var r = hal.HostRing{};
+        return if (zinc_vk_bar_alloc(bytes, &r)) r else error.GpuOom;
     }
     pub fn freeHostRing(ring: *hal.HostRing) void {
         zinc_vk_host_ring_free(ring);

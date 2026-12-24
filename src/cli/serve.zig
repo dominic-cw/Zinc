@@ -384,6 +384,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, args: [
     engine.xcache.keep_empty = adapt_on;
     @import("../engine/xfreq.zig").variant = variant; // the last session's counts seed the cache
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
+    var ple_moved = try load.pleVram(gpa, io, pool, &model, gpu, out);
+    defer ple_moved.deinit();
     // Windows keeps what the load touched (the mapped files' pages read for the VRAM copies,
     // the load's own buffers) in this process's working set, where it does not count as
     // available memory: ~16-20 GB with Qwen4-35B-A3B's experts all resident, so kv_room cut

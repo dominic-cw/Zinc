@@ -751,6 +751,19 @@ const Dispatch = struct {
         if (ring.host_ptr != null) mem.ram.getPtr(.staging).give(ring.bytes);
         if (vulkan()) Vk.freeHostRing(ring) else Cuda.freeHostRing(ring);
     }
+    /// VRAM the CPU can address too, uncached there and not cleared (Vulkan only), counted in
+    /// account `a` until freeBar.
+    pub fn allocBar(a: mem.Vram, bytes: usize) !HostRing {
+        if (metal or !vulkan()) return error.Unsupported;
+        if (ctxDead()) return error.GpuDead;
+        const r = try Vk.allocBar(bytes);
+        ledger.note(r.dev_ptr, a, bytes);
+        return r;
+    }
+    pub fn freeBar(ring: *HostRing) void {
+        ledger.drop(ring.dev_ptr);
+        Vk.freeHostRing(ring);
+    }
     /// PTX for CUDA; Vulkan loads its embedded SPIR-V and ignores it.
     pub fn loadPtx(ptx: [*:0]const u8) !Module {
         return if (vulkan()) Vk.loadModule() else Cuda.loadPtx(ptx);

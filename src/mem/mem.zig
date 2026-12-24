@@ -8,7 +8,7 @@ const builtin = @import("builtin");
 pub const Pool = enum { vram, ram };
 
 /// VRAM accounts (the HAL's tags). mtp: the drafters (the MTP head, its experts, DFlash2).
-pub const Vram = enum(u8) { trunk, mtp, vision, mirror, experts, step, streams, prefill, scratch, untagged };
+pub const Vram = enum(u8) { trunk, mtp, vision, mirror, experts, step, streams, prefill, scratch, ple, untagged };
 
 /// RAM accounts. experts and ple are read from their owners (probes); the rest are counters.
 /// trunk and staging are not anonymous: file pages, pinned pages.

@@ -375,6 +375,12 @@ was shared with other agents' builds, so three runs (load 5-7) are given:
     but far more on the zstd-compressed checkpoint, where a 4 KiB fault decompresses a whole
     extent. So these are lower bounds for a checkpoint-backed table.
 
+**Landed, off by default: `ZINC_PLE_VRAM=1` (Vulkan).** The whole row-encoded table moves at startup
+to VRAM the CPU can address (`ple_vram.zig`), where 24 GiB stay free after it: no row waits on the
+drive. Unified memory, a 34K prompt, five runs each: prefill 1,060-1,160 -> 1,296-1,305 tok/s; decode
+73-75 tok/s in all five, where the mapped file fell to 23-26 in two (a prompt state being saved to the
+same drive). Short prompts: no change. 10.9 GiB, 8 s more to start.
+
 **Landed: `ZINC_PLE_ROUND_AHEAD=1`; on by default on Windows, off elsewhere.**
 - `ple.prefetchRound` posts every node's rows before the round's first layer. Each branch is
   a path from the round's start.

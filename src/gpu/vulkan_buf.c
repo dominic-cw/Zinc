@@ -24,7 +24,11 @@ static Buf *find_by_map(const void *p, size_t n) {
     return NULL;
 }
 
-static bool make_buf(uint64_t bytes, bool host, Buf *o) {
+/* where a buffer lives: VRAM, RAM the GPU reads, or VRAM the CPU can address too */
+enum { AT_DEV = 0, AT_HOST = 1, AT_BAR = 2 };
+
+static bool make_buf(uint64_t bytes, int at, Buf *o) {
+    bool host = at != AT_DEV;
     memset(o, 0, sizeof *o);
     bytes = (bytes + 255) & ~(uint64_t)255;
     uint32_t fams[2] = { qfam, xfer_fam };
@@ -33,8 +37,9 @@ static bool make_buf(uint64_t bytes, bool host, Buf *o) {
     if (vkCreateBuffer(dev, &bi, NULL, &o->buf) != 0) return false;
     VkMemoryRequirements rq;
     vkGetBufferMemoryRequirements(dev, o->buf, &rq);
-    uint32_t t = host ? pick_type(rq.memoryTypeBits, MEM_HOST_VISIBLE | MEM_HOST_COHERENT, MEM_HOST_CACHED)
-                      : pick_type(rq.memoryTypeBits, MEM_DEVICE_LOCAL, 0);
+    uint32_t t = at == AT_HOST ? pick_type(rq.memoryTypeBits, MEM_HOST_VISIBLE | MEM_HOST_COHERENT, MEM_HOST_CACHED)
+               : at == AT_BAR ? pick_type(rq.memoryTypeBits, MEM_DEVICE_LOCAL | MEM_HOST_VISIBLE | MEM_HOST_COHERENT, 0)
+                              : pick_type(rq.memoryTypeBits, MEM_DEVICE_LOCAL, 0);
     VkMemoryAllocateFlagsInfo fl = { ST_MEMORY_ALLOCATE_FLAGS_INFO, NULL, ALLOC_DEVICE_ADDRESS, 0 };
     VkMemoryAllocateInfo ai = { ST_MEMORY_ALLOCATE_INFO, &fl, rq.size, t };
     if (t == UINT32_MAX || vkAllocateMemory(dev, &ai, NULL, &o->mem) != 0) {
@@ -77,9 +82,9 @@ static void add_buf(Buf b) {
     used_bytes += b.size;
 }
 
-static uint64_t alloc_locked(size_t bytes, bool host, void **map) {
+static uint64_t alloc_locked(size_t bytes, int at, void **map) {
     Buf b;
-    if (!dev || !bytes || !make_buf(bytes, host, &b)) return 0;
+    if (!dev || !bytes || !make_buf(bytes, at, &b)) return 0;
     add_buf(b);
     if (map) *map = b.map;
     return b.addr;
@@ -87,7 +92,7 @@ static uint64_t alloc_locked(size_t bytes, bool host, void **map) {
 
 uint64_t zinc_vk_buf_alloc(size_t bytes) {
     lock(&mu);
-    uint64_t p = alloc_locked(bytes, false, NULL);
+    uint64_t p = alloc_locked(bytes, AT_DEV, NULL);
     unlock(&mu);
     return p;
 }

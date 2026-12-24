@@ -262,6 +262,7 @@ pub const Table = struct {
     cols: usize,
     data: []const u8,
     hot: []const u8 = &.{}, // side rows of marked rows, BF16 (shared by a file's shards)
+    uncached: bool = false, // data and hot lie in VRAM the CPU maps (ple_vram.zig): copyUncached
     hot_id: u64 = 0, // ple_hot.hash of the hot row ids (the file header's hot_hash)
 
     pub fn init(codec: Codec, rows: usize, cols: usize, data: []const u8) error{BadTable}!Table {
@@ -291,7 +292,12 @@ pub const Table = struct {
     /// Decode a stored row (rowRaw's bytes, or a copy) into out.
     pub fn decode(t: Table, raw: []const u8, out: []f32) void {
         const h = t.hotRow(raw) orelse return decodeRow(t.codec, raw, out);
-        for (out, 0..) |*o, k| o.* = @bitCast(@as(u32, std.mem.readInt(u16, h[2 * k ..][0..2], .little)) << 16);
+        var buf: [4096]u8 align(16) = undefined;
+        const b = if (t.uncached and h.len <= buf.len) blk: {
+            copyUncached(buf[0..h.len], h);
+            break :blk buf[0..h.len];
+        } else h;
+        for (out, 0..) |*o, k| o.* = @bitCast(@as(u32, std.mem.readInt(u16, b[2 * k ..][0..2], .little)) << 16);
     }
 
     /// Start reading row r in now (it is needed soon).
@@ -304,6 +310,37 @@ pub const Table = struct {
         advise(t.data, .random);
     }
 };
+
+/// Copy from memory the CPU does not cache (mapped VRAM) with streaming loads, which take a
+/// whole line at once where plain ones fetch it again for every load.
+pub fn copyUncached(dst: []u8, src: []const u8) void {
+    const cpu = @import("builtin").cpu;
+    const max = 4096;
+    if (comptime !(cpu.arch == .x86_64 and cpu.has(.x86, .avx2))) return @memcpy(dst, src);
+    if (src.len > max) return @memcpy(dst, src);
+    var line: [max + 128]u8 align(32) = undefined;
+    const lo = @intFromPtr(src.ptr) & ~@as(usize, 63); // (the rest of a line is mapped too)
+    const n = @intFromPtr(src.ptr) + src.len - lo;
+    var i: usize = 0;
+    while (i < n) : (i += 32) {
+        const v = asm ("vmovntdqa (%[p]), %[v]"
+            : [v] "=x" (-> @Vector(32, u8)),
+            : [p] "r" (lo + i),
+            : .{ .memory = true });
+        line[i..][0..32].* = v;
+    }
+    @memcpy(dst, line[@intFromPtr(src.ptr) - lo ..][0..src.len]);
+}
+
+test "copyUncached: any start and length" {
+    var a: [4096 + 256]u8 align(64) = undefined;
+    for (&a, 0..) |*x, i| x.* = @truncate(i *% 31 +% i / 256);
+    var o: [4096]u8 = undefined;
+    for ([_]usize{ 0, 1, 31, 32, 63, 64, 72 }) |at| for ([_]usize{ 0, 1, 63, 64, 72, 256, 4096 }) |n| {
+        copyUncached(o[0..n], a[at..][0..n]);
+        try std.testing.expectEqualSlices(u8, a[at..][0..n], o[0..n]);
+    };
+}
 
 fn advise(bytes: []const u8, how: enum { willneed, random }) void {
     if (@import("builtin").os.tag != .linux or bytes.len == 0) return;

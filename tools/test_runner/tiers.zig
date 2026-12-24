@@ -22,6 +22,7 @@ const gpu = [_][]const u8{
     "engine.defer_test.",
     "engine.handoff_test.",
     "engine.ple_gpu_test.",
+    "engine.ple_vram_test.",
     "engine.pf_attn_test.",
     "engine.prefill_vram_test.",
     "engine.pf_xcache_test.",
