@@ -79,10 +79,33 @@ static const Entry *lookup(const Module *m, const char *name) {
     return NULL;
 }
 
+/* ZINC_VK_SPV=dir: dir/<name>.spv in place of the built-in kernel (kernel work without a
+   rebuild); a file that is not there leaves the built-in one */
+static const Entry *from_dir(const Entry *e) {
+    const char *dir = getenv("ZINC_VK_SPV");
+    if (!dir || !*dir) return e;
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s.spv", dir, e->name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return e;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *b = n > 0 && n % 4 == 0 ? malloc((size_t)n) : NULL;
+    Entry *o = b ? malloc(sizeof *o) : NULL; /* (kept: a developer's switch) */
+    bool ok = o && fread(b, 1, (size_t)n, f) == (size_t)n;
+    fclose(f);
+    if (!ok) return free(b), free(o), e;
+    *o = (Entry){ e->name, b, (size_t)n };
+    fprintf(stderr, "zn: Vulkan kernel %s from %s\n", e->name, path);
+    return o;
+}
+
 void *zinc_vk_get_func(void *mp, const char *name) {
     Module *m = mp;
     const Entry *e = m ? lookup(m, name) : NULL;
     if (!e) return NULL;
+    e = from_dir(e);
     uint32_t *w = malloc(e->len + 4);
     memcpy(w, e->spv, e->len);
     Func *f = calloc(1, sizeof *f);
@@ -215,6 +238,7 @@ static void trace(Func *f) {
 enum { PROF_MAX = 1 << 17 };
 static VkQueryPool prof_qp;
 static const char **prof_name;
+static VkCommandBuffer *prof_cb; /* each dispatch's command buffer: gaps inside one, and between two */
 static uint32_t prof_n;
 static int prof_on = -1; /* -1: undecided, 0: off, 1: recording */
 static bool prof_shapes, prof_early;
@@ -245,6 +269,23 @@ static void prof_print(void) {
         if (r == nr && nr < 512) rows[nr++].name = prof_name[i];
         if (r < nr) rows[r].ns += ns, rows[r].n++;
         total += ns;
+    }
+    /* the queue's idle time before each dispatch: [0] inside a command buffer, [1] at the next one's
+       start; by length (under 20 us, 100 us, 500 us, 2 ms, longer: the host's turns) */
+    double gap[2][5] = { { 0 } };
+    uint64_t gn[2][5] = { { 0 } };
+    int nlong = 0;
+    for (uint32_t i = 1; i < prof_n; i++) {
+        double us = (double)(int64_t)(t[2 * i] - t[2 * i - 1]) * per * 1e-3;
+        int k = prof_cb[i] != prof_cb[i - 1], b = us < 20 ? 0 : us < 100 ? 1 : us < 500 ? 2 : us < 2000 ? 3 : 4;
+        if (us > 0) gap[k][b] += us * 1e-3, gn[k][b]++;
+        if (us >= 1000 && nlong++ < 24) /* where in the round, and when */
+            fprintf(stderr, "zn vk prof long gap: %.2f ms at %.1f ms, dispatch %u: %s -> %s\n", us * 1e-3, (double)(int64_t)(t[2 * i] - t[0]) * per * 1e-6, i, prof_name[i - 1], prof_name[i]);
+    }
+    for (int k = 0; k < 2; k++) {
+        fprintf(stderr, "zn vk prof gaps: %s", k ? "between buffers" : "inside a buffer");
+        for (int b = 0; b < 5; b++) fprintf(stderr, " | %s %.1f ms %llu", (const char *[]){ "<20us", "<100us", "<500us", "<2ms", "more" }[b], gap[k][b], (unsigned long long)gn[k][b]);
+        fprintf(stderr, "\n");
     }
     qsort(rows, (size_t)nr, sizeof *rows, prof_cmp);
     fprintf(stderr, "zn vk prof: %u dispatches, %.1f ms of GPU time in them\n", prof_n, total * 1e-6);
@@ -286,8 +327,9 @@ static void prof_init(void) {
             prof_shapes = !strcmp(getenv("ZINC_VK_PROF"), "2");
             VkQueryPoolCreateInfo qi = { ST_QUERY_POOL_CREATE_INFO, NULL, 0, QUERY_TIMESTAMP, PROF_MAX * 2, 0 };
             prof_name = calloc(PROF_MAX, sizeof *prof_name);
+            prof_cb = calloc(PROF_MAX, sizeof *prof_cb);
             if (getenv("ZINC_VK_PROF_SKIP")) prof_skip = atol(getenv("ZINC_VK_PROF_SKIP")), prof_early = true;
-            if (prof_name && vkCreateQueryPool(dev, &qi, NULL, &prof_qp) == 0) prof_on = 1, atexit(prof_print); else fprintf(stderr, "zn vk prof: no query pool\n");
+            if (prof_name && prof_cb && vkCreateQueryPool(dev, &qi, NULL, &prof_qp) == 0) prof_on = 1, atexit(prof_print); else fprintf(stderr, "zn vk prof: no query pool\n");
         }
     }
 }
@@ -303,6 +345,7 @@ static void prof_mark(VkCommandBuffer cb, const char *name, bool end) {
         vkCmdWriteTimestamp(cb, STAGE_BOTTOM, prof_qp, prof_n * 2);
     } else {
         vkCmdWriteTimestamp(cb, STAGE_BOTTOM, prof_qp, prof_n * 2 + 1);
+        prof_cb[prof_n] = cb;
         prof_name[prof_n++] = name;
     }
 }
