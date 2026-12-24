@@ -7,6 +7,7 @@ pub const Mat = struct {
     rows: usize,
     cols: usize,
     data: []const u8,
+    uncached: bool = false, // data lies in VRAM the CPU maps (ple_vram.moveEmbed): row copies it out first
 
     /// q8r64: per row `cols` int8, `cols/64` f16 scales, zero-padded to 16 bytes (the GPU's
     /// int8 layout, `gpu.quantRowQ8`); from ZIR packages.
@@ -63,7 +64,13 @@ pub const Mat = struct {
     pub fn row(self: Mat, r: usize, out: []f32) void {
         std.debug.assert(r < self.rows and out.len == self.cols);
         const stride = self.rowBytes();
-        decode(self.enc, self.data[r * stride ..][0..stride], out);
+        const raw = self.data[r * stride ..][0..stride];
+        var buf: [4096]u8 align(64) = undefined;
+        if (self.uncached and stride <= buf.len) {
+            @import("../quant/rowq.zig").copyUncached(buf[0..stride], raw);
+            return decode(self.enc, buf[0..stride], out);
+        }
+        decode(self.enc, raw, out);
     }
 };
 

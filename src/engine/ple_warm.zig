@@ -96,7 +96,7 @@ pub const Warm = struct {
             if (stage == 0) {
                 if (chunk == 0) continue; // embedToGpu already reads chunk 0 immediately
                 const e = w.m.embed;
-                if (w.tokens[i] < e.rows) {
+                if (!e.uncached and w.tokens[i] < e.rows) {
                     const rb = e.rowBytes();
                     const row = e.data[w.tokens[i] * rb ..][0..rb];
                     std.mem.doNotOptimizeAway(row[0] ^ row[rb - 1]);

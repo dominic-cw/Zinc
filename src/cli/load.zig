@@ -543,9 +543,11 @@ pub fn trunkReleased(out: *std.Io.Writer, m: *const engine.Model) !void {
 /// The PLE tables moved to mapped VRAM (ple_vram.zig), until deinit (before the GPU's).
 pub const PleVram = struct {
     held: std.ArrayList(engine.ple_vram.Held) = .empty,
+    embed: ?engine.ple_vram.Embed = null, // the token embedding rows, moved with them
     gpa: std.mem.Allocator,
 
     pub fn deinit(v: *PleVram) void {
+        if (v.embed) |*e| e.deinit();
         for (v.held.items) |*h| h.deinit();
         v.held.deinit(v.gpa);
     }
@@ -572,6 +574,11 @@ pub fn pleVram(gpa: std.mem.Allocator, io: std.Io, pool: *engine.Pool, m: *engin
         const s = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1e9;
         try out.print("zn: PLE rows in VRAM: {d:.2} GiB in {d:.1} s\n", .{ @as(f64, @floatFromInt(h.bytes)) / (1 << 30), s });
     };
+    v.embed = engine.ple_vram.moveEmbed(pool, m, g.freeVram()) catch |e| blk: {
+        try out.print("zn: token embeddings stay in the file ({s} moving them to VRAM)\n", .{@errorName(e)});
+        break :blk null;
+    };
+    if (v.embed) |e| try out.print("zn: token embeddings in VRAM: {d:.2} GiB\n", .{@as(f64, @floatFromInt(e.was.data.len)) / (1 << 30)});
     try out.flush();
     return v;
 }

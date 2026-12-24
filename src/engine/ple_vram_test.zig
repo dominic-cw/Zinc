@@ -65,3 +65,34 @@ test "PLE table in mapped VRAM: the same rows, and the host's back after" {
     }
     try testing.expect(p.tables.ptr == &ts and p.cache != null and ple.cacheOf(&p) != null);
 }
+
+test "token embeddings in mapped VRAM: the same rows, and the file's back after" {
+    const gpu = Gpu.init(testing.allocator, 0) catch return error.SkipZigTest;
+    defer gpu.deinit();
+    if (hal.metal or !hal.vulkan()) return error.SkipZigTest;
+    const engine = @import("model.zig");
+    const gpa = testing.allocator;
+    var ckpt = engine.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(engine.testdata.model);
+    var m = try engine.Model.init(gpa, &ckpt, engine.testdata.config);
+    defer m.deinit();
+    const was = m.embed;
+    if (was.data.ptr == m.lm_head.data.ptr) return error.SkipZigTest;
+    try testing.expect(try ple_vram.moveEmbed(null, &m, ple_vram.spare) == null); // no room
+    var e = (try ple_vram.moveEmbed(null, &m, std.math.maxInt(u64))).?;
+    {
+        defer e.deinit();
+        try testing.expect(m.embed.uncached and m.embed.data.ptr != was.data.ptr);
+        const a = try gpa.alloc(f32, was.cols);
+        defer gpa.free(a);
+        const b = try gpa.alloc(f32, was.cols);
+        defer gpa.free(b);
+        for (0..was.rows) |r| {
+            was.row(r, a);
+            m.embed.row(r, b);
+            try testing.expectEqualSlices(f32, a, b);
+        }
+    }
+    try testing.expect(!m.embed.uncached and m.embed.data.ptr == was.data.ptr);
+}

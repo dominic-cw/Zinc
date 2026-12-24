@@ -93,6 +93,34 @@ pub fn move(gpa: std.mem.Allocator, io: std.Io, pool: ?*Pool, c: *const Config, 
     return h;
 }
 
+/// A model's token embedding table in the same mapped VRAM, until deinit: from the file, a
+/// token not lately read waits on the drive, in the round and again in the draft head.
+pub const Embed = struct {
+    m: *@import("model.zig").Model,
+    was: @import("mat.zig").Mat,
+    ring: hal.HostRing,
+
+    /// Every copy of m.embed (a draft head's) must be gone.
+    pub fn deinit(e: *Embed) void {
+        e.m.embed = e.was;
+        B.freeBar(&e.ring);
+    }
+};
+
+/// Null: no room, or rows too wide to copy out; m is as it was. ZINC_EMBED_VRAM=0: never.
+pub fn moveEmbed(pool: ?*Pool, m: *@import("model.zig").Model, free_vram: u64) !?Embed {
+    if (std.c.getenv("ZINC_EMBED_VRAM")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return null;
+    const was = m.embed;
+    const n = was.rows * was.rowBytes();
+    if (was.uncached or was.data.ptr == m.lm_head.data.ptr or was.rowBytes() > 4096 or n > block_max or free_vram < n + spare) return null;
+    const r = try B.allocBar(.ple, n);
+    const to = @as([*]u8, @ptrCast(r.host_ptr.?))[0..n];
+    copy(pool, to, was.data[0..n]);
+    m.embed.data = to;
+    m.embed.uncached = true;
+    return .{ .m = m, .was = was, .ring = r };
+}
+
 fn block(h: *Held, n: usize) ![]u8 {
     var r = try B.allocBar(.ple, n);
     errdefer B.freeBar(&r);
