@@ -282,7 +282,8 @@ pub fn prefetch(c: *const Config, p: *const Ple, ps: *const PleState, token: u32
     }
 }
 
-/// ZINC_PLE_ROUND_AHEAD=1 (or this, true): verify rounds read their rows ahead (docs/36 §8).
+/// ZINC_PLE_ROUND_AHEAD=1/0 (or this): verify rounds read their rows ahead (docs/36 §8). On by
+/// default on Windows, where the layer's own reads often left the GPU idle 5-8 ms a round.
 pub var round_ahead: ?bool = null;
 
 /// Start reading a verify round's rows on p's read-ahead threads, before its first layer:
@@ -290,7 +291,7 @@ pub var round_ahead: ?bool = null;
 /// Without the switch or the threads, the PLE layer reads them as before. The rows past
 /// ple_ahead.max_rows are left to it too.
 pub fn prefetchRound(c: *const Config, p: *const Ple, ps: *const PleState, tokens: []const u32, segs: []const usize) void {
-    if (round_ahead == null) round_ahead = if (std.c.getenv("ZINC_PLE_ROUND_AHEAD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (round_ahead == null) round_ahead = if (std.c.getenv("ZINC_PLE_ROUND_AHEAD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else @import("builtin").os.tag == .windows;
     if (!round_ahead.?) return;
     const a = p.ahead orelse return;
     if (a.p != p or cacheOf(p) == null) return;

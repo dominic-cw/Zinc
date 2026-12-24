@@ -375,7 +375,7 @@ was shared with other agents' builds, so three runs (load 5-7) are given:
     but far more on the zstd-compressed checkpoint, where a 4 KiB fault decompresses a whole
     extent. So these are lower bounds for a checkpoint-backed table.
 
-**Landed, default off: `ZINC_PLE_ROUND_AHEAD=1`.**
+**Landed: `ZINC_PLE_ROUND_AHEAD=1`; on by default on Windows, off elsewhere.**
 - `ple.prefetchRound` posts every node's rows before the round's first layer. Each branch is
   a path from the round's start.
 - `Ahead` now takes posts of up to 256 rows (16 tokens).
