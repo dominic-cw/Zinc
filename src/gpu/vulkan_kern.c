@@ -274,18 +274,33 @@ static void prof_print(void) {
        start; by length (under 20 us, 100 us, 500 us, 2 ms, longer: the host's turns) */
     double gap[2][5] = { { 0 } };
     uint64_t gn[2][5] = { { 0 } };
-    int nlong = 0;
+    struct gap_pair { const char *a, *b; double ms; unsigned n; } pairs[128];
+    int npair = 0;
+    int nlong = 0, maxlong = getenv("ZINC_VK_PROF_GAPS") ? atoi(getenv("ZINC_VK_PROF_GAPS")) : 24;
     for (uint32_t i = 1; i < prof_n; i++) {
         double us = (double)(int64_t)(t[2 * i] - t[2 * i - 1]) * per * 1e-3;
         int k = prof_cb[i] != prof_cb[i - 1], b = us < 20 ? 0 : us < 100 ? 1 : us < 500 ? 2 : us < 2000 ? 3 : 4;
         if (us > 0) gap[k][b] += us * 1e-3, gn[k][b]++;
-        if (us >= 1000 && nlong++ < 24) /* where in the round, and when */
+        if (k && us >= 20) { /* which pairs of kernels the waits between buffers fall on */
+            int q = 0;
+            while (q < npair && (pairs[q].a != prof_name[i - 1] || pairs[q].b != prof_name[i])) q++;
+            if (q == npair && npair < 128) pairs[npair++] = (struct gap_pair){ prof_name[i - 1], prof_name[i], 0, 0 };
+            if (q < npair) pairs[q].ms += us * 1e-3, pairs[q].n++;
+        }
+        if (us >= 1000 && nlong++ < maxlong) /* where in the round, and when */
             fprintf(stderr, "zn vk prof long gap: %.2f ms at %.1f ms, dispatch %u: %s -> %s\n", us * 1e-3, (double)(int64_t)(t[2 * i] - t[0]) * per * 1e-6, i, prof_name[i - 1], prof_name[i]);
     }
     for (int k = 0; k < 2; k++) {
         fprintf(stderr, "zn vk prof gaps: %s", k ? "between buffers" : "inside a buffer");
         for (int b = 0; b < 5; b++) fprintf(stderr, " | %s %.1f ms %llu", (const char *[]){ "<20us", "<100us", "<500us", "<2ms", "more" }[b], gap[k][b], (unsigned long long)gn[k][b]);
         fprintf(stderr, "\n");
+    }
+    for (int j = 0; j < 16; j++) { /* the 16 costliest pairs */
+        int m = -1;
+        for (int q = 0; q < npair; q++) if (pairs[q].n && (m < 0 || pairs[q].ms > pairs[m].ms)) m = q;
+        if (m < 0) break;
+        fprintf(stderr, "zn vk prof wait: %7.1f ms %5u x %s -> %s\n", pairs[m].ms, pairs[m].n, pairs[m].a, pairs[m].b);
+        pairs[m].n = 0;
     }
     qsort(rows, (size_t)nr, sizeof *rows, prof_cmp);
     fprintf(stderr, "zn vk prof: %u dispatches, %.1f ms of GPU time in them\n", prof_n, total * 1e-6);

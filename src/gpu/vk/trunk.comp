@@ -819,3 +819,15 @@ void main() {
     }
 }
 #endif
+
+// mm_q8q8_tck's parts ([parts][count]) added up, in their order.
+#ifdef K_k_ksum
+PC { ptr part, y; uint count, parts; } p;
+void main() {
+    uint i = GIDX;
+    if (i >= p.count) return;
+    float s = F32(p.part).v[i];
+    for (uint k = 1u; k < p.parts; k++) s += F32(p.part + uint64_t(k) * p.count * 4ul).v[i];
+    F32(p.y).v[i] = s;
+}
+#endif

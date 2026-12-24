@@ -156,6 +156,7 @@ pub const Gpu = struct {
     k_gemm_tc64: ?hal.Func = null, // mm_q8q8_tc64 (Vulkan 64x64 small-row tile)
     k_q4_tc: ?[2]hal.Func = null, // Vulkan direct q4 coop: mm_q4q8_tc, mm_q4q8_tc64
     k_q6_tc: ?[2]hal.Func = null, // Vulkan direct q6 coop: mm_q6q8_tc, mm_q6q8_tc64
+    k_tck: ?[2]hal.Func = null, // Vulkan: mm_q8q8_tck, k_ksum
     k_tcf: ?[4]hal.Func = null, // Vulkan: mm_q8q8_tcf, mm_q4q8_tcf, mm_bf16_tcf, k_f16_rows (null: none here)
     coop: bool = false, // Vulkan: int8 cooperative matrices (mm_q8q8_tc)
     k_gemm80: ?[2]hal.Func = null, // mm_q8q8_tc80/tc120, mm_q8q8_tc80s/tc120s
@@ -2059,6 +2060,19 @@ pub const Gpu = struct {
                     const idx: usize = @intFromBool(bm == 64);
                     return self.launch(k[idx], .{ (rows + bm - 1) / bm * ((nn + 127) / 128), 1, 1 }, .{ 256, 1, 1 }, self.k_gemm80_smem[idx], &pg);
                 }
+                if (m.rows >= 128 and m.rows <= 256 and m.cols >= 4096 and n <= 512 and y != self.q6y and self.tcf(m.cols) != null) {
+                    if (self.k_tck == null) self.k_tck = .{ try self.func("mm_q8q8_tck"), try self.func("k_ksum") };
+                    var part: u32 = 32; // 1,024 columns
+                    var parts: u32 = (cols / 32 + part - 1) / part;
+                    try self.ensureQ6(0, parts * n * m.rows * 4);
+                    var pp = self.q6y;
+                    var pk = [_]?*anyopaque{ &pw, &pq, &ps, &pp, &rows, &cols, &nn, &part };
+                    tcf_calls += 1;
+                    try self.launch(self.k_tck.?[0], .{ (rows + 127) / 128, (nn + 63) / 64, parts }, .{ 256, 1, 1 }, 0, &pk);
+                    var count: u32 = rows * nn;
+                    var pa = [_]?*anyopaque{ &pp, &py, &count, &parts };
+                    return self.launch(self.k_tck.?[1], .{ (count + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &pa);
+                }
                 if (m.rows >= 128) if (self.tcf(m.cols)) |k| return self.launchTcf(k[0], w.dev, m.rows, m.cols, n, y);
                 if (self.k_gemm_tc == null) self.k_gemm_tc = try self.func("mm_q8q8_tc");
                 if (hal.vulkan()) {
@@ -3065,6 +3079,7 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
         const want = ptxParams(ptx, twin_name) orelse ptxParams(ptx80, twin_name) orelse
             (if (std.mem.endsWith(u8, twin_name, "_tc")) ptxParams(ptx, twin_name[0 .. twin_name.len - 3]) else null) orelse
             (if (std.mem.endsWith(u8, twin_name, "_tc64")) ptxParams(ptx, twin_name[0 .. twin_name.len - 5]) else null) orelse
+            (if (std.mem.eql(u8, name, "mm_q8q8_tck") or std.mem.eql(u8, name, "k_ksum")) continue else null) orelse // (Vulkan only)
             (if (std.mem.endsWith(u8, twin_name, "_r2")) ptxParams(ptx, twin_name[0 .. twin_name.len - 3]) else null) orelse
             return error.NoPtxTwin;
         var sz: [24]u8 = undefined;

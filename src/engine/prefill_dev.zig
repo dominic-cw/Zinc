@@ -142,7 +142,41 @@ pub fn pre(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, 
 
 pub const PendingInj = struct { y: Ptr, shy: Ptr = 0, scale: Ptr = 0 };
 
+/// Tokens a slice of a chunk's hyper-connections (0: the chunk whole); ZINC_HC_SLICE, 256 on Vulkan. The
+/// experts want a big chunk, these steps a small one: the norms, the gate and the int8 copy
+/// are used up inside a slice, so every slice writes the same few MB again and they stay in
+/// the GPU's cache. The tokens do not meet here.
+pub var hc_slice: usize = 0;
+
+pub fn hcSliceFromEnv() usize {
+    const v = libc.getenv("ZINC_HC_SLICE") orelse return if (hal.vulkan()) 256 else 0;
+    return (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0) / 64 * 64;
+}
+
 pub fn preAdd(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool, pending: ?PendingInj) !void {
+    const S = hc_slice;
+    if (S == 0 or n < S + S / 2) return preAddAll(d, b, c, h, norm, n, with_inject, pending);
+    const row = @as(usize, c.hidden_size) * 4;
+    const hc: usize = c.hc_count;
+    var at: usize = 0;
+    while (at < n) {
+        const left = n - at;
+        const k = if (left < S + S / 2) left else S; // (no short last slice)
+        var s = b.*; // normed, rank and gate: the same rows every slice
+        s.streams = b.streams + at * hc * row;
+        s.inj = b.inj + at * hc * 4;
+        s.x = b.x + at * row;
+        const pj: ?PendingInj = if (pending) |q| .{
+            .y = q.y + at * row,
+            .shy = if (q.shy != 0) q.shy + at * row else 0,
+            .scale = if (q.scale != 0) q.scale + at * 4 else 0,
+        } else null;
+        try preAddAll(d, &s, c, h, norm, k, with_inject, pj);
+        at += k;
+    }
+}
+
+fn preAddAll(d: *Dev, b: *Bufs, c: anytype, h: *const Hyper, norm: Ptr, n: usize, with_inject: bool, pending: ?PendingInj) !void {
     const gpu = d.gpu;
     var H: u32 = @intCast(c.hidden_size);
     var hc: u32 = @intCast(c.hc_count);
@@ -353,6 +387,9 @@ pub fn runFrom(m: *const Model, st: *State, d: *Dev, tokens: []const u32, per_in
     const was = rt.prefill;
     rt.prefill = true;
     defer rt.prefill = was;
+    const slice_was = hc_slice;
+    hc_slice = if (st.taps != null) 0 else hcSliceFromEnv(); // (taps read the chunk's norms and gate)
+    defer hc_slice = slice_was;
     const c = &m.cfg;
     const H = c.hidden_size;
     const H4 = H * c.hc_count;

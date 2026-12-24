@@ -23,8 +23,21 @@ PC { ptr w, sc, work, xq, xs, order; uint k; ptr out_; uint rows, cols; uint64_t
 #elif defined(K_k_xpf_dn_res_tcf)
 PC { ptr w, sc, work, xq, xs, out_; uint rows, cols; uint64_t est; } p;
 #define XPF
+#elif defined(K_mm_q8q8_tck)
+// mm_q8q8_tcf over a part of the columns a workgroup (BID.z, `part` 32-column steps each):
+// few rows and tokens but long rows would leave most of the GPU idle. k_ksum adds the parts.
+PC { ptr w, xq, xs, y; uint rows, cols, n, part; } p;
 #else
 PC { ptr w, xq, xs, y; uint rows, cols, n; } p;
+#endif
+#ifdef K_mm_q8q8_tck
+#define K0 (BID.z * p.part)
+#define K1 min(p.cols / 32u, K0 + p.part)
+#define YAT(t) (uint64_t(BID.z) * p.n + (t))
+#else
+#define K0 0u
+#define K1 (p.cols / 32u)
+#define YAT(t) uint64_t(t)
 #endif
 #define S 20u // words a row: 32 f16 and 8 of padding
 shared uint sA[2 * 128 * S], sB[2 * 64 * S];
@@ -80,7 +93,7 @@ void tokenScales() {
 #endif
     float m = 0.f;
     if (live)
-        for (uint g = tid & 3u; g < ng; g += 4u) m = max(m, abs(F32(p.xs + (uint64_t(t) * ng + g) * 4ul).v[0]));
+        for (uint g = K0 / 2u + (tid & 3u); g < K1 / 2u; g += 4u) m = max(m, abs(F32(p.xs + (uint64_t(t) * ng + g) * 4ul).v[0]));
     m = subgroupClusteredMax(m, 4u);
     int e = 0;
     if (m > 0.f && m <= 3.4e38f) frexp(m, e);
@@ -195,11 +208,11 @@ void main() {
     [[unroll]] for (int i = 0; i < 2; i++)
         [[unroll]] for (int j = 0; j < 2; j++) c[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.f);
     tokenScales();
-    uint k1 = p.cols / 32u; // (even: cols % 64 == 0)
-    stash(fetch(0u), 0u);
-    Stage n1 = fetch(1u), n2;
+    uint k0 = K0, k1 = K1; // (even: cols % 64 == 0)
+    stash(fetch(k0), 0u);
+    Stage n1 = fetch(k0 + 1u), n2;
     barrier();
-    for (uint ks = 0u; ks < k1; ks += 2u) {
+    for (uint ks = k0; ks < k1; ks += 2u) {
         if (ks + 2u < k1) n2 = fetch(ks + 2u);
         mulStep(0u);
         stash(n1, 1u);
@@ -222,7 +235,7 @@ void main() {
                 if (tt < it.z) F32(p.out_ + (uint64_t(it.y + tt) * p.rows + row) * 4ul).v[0] = uintBitsToFloat(sA[base + e]) * sT[tt];
 #else
                 uint t = t0 + tt;
-                if (row < p.rows && t < p.n) F32(p.y + (uint64_t(t) * p.rows + row) * 4ul).v[0] = uintBitsToFloat(sA[base + e]) * sT[tt];
+                if (row < p.rows && t < p.n) F32(p.y + (YAT(t) * p.rows + row) * 4ul).v[0] = uintBitsToFloat(sA[base + e]) * sT[tt];
 #endif
             }
             subgroupMemoryBarrierShared();
