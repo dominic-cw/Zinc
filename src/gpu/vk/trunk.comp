@@ -831,3 +831,25 @@ void main() {
     F32(p.y).v[i] = s;
 }
 #endif
+
+// After k_argmax_fin on one row: its id, then a softmax's sum over the row with that
+// token's term 1, in GDIM.x parts (the host adds them: 1 / sum is its probability).
+#ifdef K_k_topconf
+PC { ptr x, ids, out_; uint V; } p;
+shared float part[32];
+void main() {
+    F32 r = F32(p.x);
+    uint id = U32(p.ids).v[0];
+    float top = r.v[id], s = 0.f;
+    for (uint j = GIDX; j < p.V; j += GDIM.x * BDIM.x) s += exp(r.v[j] - top);
+    s = warpSum(s);
+    if ((TID.x & 31u) == 0u) part[TID.x / 32u] = s;
+    barrier();
+    if (TID.x == 0u) {
+        float t = 0.f;
+        for (uint k = 0u; k < BDIM.x / 32u; k++) t += part[k];
+        F32(p.out_).v[1u + BID.x] = t;
+        if (BID.x == 0u) U32(p.out_).v[0] = id;
+    }
+}
+#endif

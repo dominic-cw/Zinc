@@ -554,6 +554,13 @@ pub const MtpDrafter = struct {
     fn next(self: *MtpDrafter, hidden: ?[]const f32, token: u32, pos: usize, i: usize) !u32 {
         const m = self.mtp;
         const want_conf = self.conf_on and i < self.conf.len;
+        // (a sibling branch reads the first draft's whole row)
+        if (want_conf and self.sib_len == 0 and m.topOn() and (hidden != null or m.chainOn())) {
+            const r = try m.draftTop(hidden, token, pos);
+            self.conf[i] = r.conf;
+            self.n_conf = i + 1;
+            return r.id;
+        }
         if (hidden == null and m.chainOn()) {
             const r = try m.draftChain(token, pos, want_conf);
             if (want_conf) {
@@ -702,7 +709,7 @@ const Mtp = @import("mtp.zig").Mtp;
 const sampler = @import("../tok/sampler.zig");
 
 /// softmax(lg)[j] for j the argmax: 1 / sum of exp(l - lg[j]).
-fn topProb(lg: []const f32, j: usize) f32 {
+pub fn topProb(lg: []const f32, j: usize) f32 {
     const V = @Vector(16, f32);
     const top = lg[j];
     var acc: V = @splat(0);

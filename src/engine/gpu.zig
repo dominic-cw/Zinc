@@ -3084,7 +3084,7 @@ test "every Vulkan kernel has its PTX twin's parameter sizes" {
         const want = ptxParams(ptx, twin_name) orelse ptxParams(ptx80, twin_name) orelse
             (if (std.mem.endsWith(u8, twin_name, "_tc")) ptxParams(ptx, twin_name[0 .. twin_name.len - 3]) else null) orelse
             (if (std.mem.endsWith(u8, twin_name, "_tc64")) ptxParams(ptx, twin_name[0 .. twin_name.len - 5]) else null) orelse
-            (if (std.mem.eql(u8, name, "mm_q8q8_tck") or std.mem.eql(u8, name, "k_ksum")) continue else null) orelse // (Vulkan only)
+            (if (std.mem.eql(u8, name, "mm_q8q8_tck") or std.mem.eql(u8, name, "k_ksum") or std.mem.eql(u8, name, "k_topconf")) continue else null) orelse // (Vulkan only)
             (if (std.mem.endsWith(u8, twin_name, "_r2")) ptxParams(ptx, twin_name[0 .. twin_name.len - 3]) else null) orelse
             return error.NoPtxTwin;
         var sz: [24]u8 = undefined;

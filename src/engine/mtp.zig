@@ -526,6 +526,26 @@ pub const Mtp = struct {
         return .{ .id = if (self.vocab) |v| v[i] else i, .index = i };
     }
 
+    /// A draft and its probability, both made on the device: 33 floats down, not the row
+    /// (state.logits stays as it was). hidden null: the last draft's streams, as draftChain.
+    pub const TopDraft = struct { id: u32, conf: f32 };
+    pub fn topOn(self: *const Mtp) bool {
+        const hal = @import("../gpu/hal.zig");
+        const S = struct {
+            var on: ?bool = null;
+        };
+        if (S.on == null) S.on = if (libc.getenv("ZINC_MTP_TOP")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        return S.on.? and hal.vulkan() and self.dev != null and self.lr == null and !self.state.ptrace and self.dev.?.host_xl.len > @import("round_dev.zig").argmax_split;
+    }
+    pub fn draftTop(self: *Mtp, state_hidden: ?[]const f32, token: u32, pos: usize) !TopDraft {
+        const d = self.dev.?;
+        d.conf_step = true;
+        defer d.conf_step = false;
+        _ = try self.appendAt(state_hidden, token, pos, true, true);
+        const i = self.last_id;
+        return .{ .id = if (self.vocab) |v| v[i] else i, .conf = d.step_conf };
+    }
+
     /// The low-rank head of rank r over the head's lm_head rows (after setVocab).
     pub fn useLowRank(self: *Mtp, r: usize, iters: usize) !void {
         if (self.lr != null) return;
@@ -1097,6 +1117,20 @@ test "chained MTP drafts on the GPU match the host chain, draft by draft" {
     try testing.expectEqual(heads[0].state.pos, heads[1].state.pos);
     try Chain.run(&heads, hid[2], 77, 6, true);
     try Chain.run(&heads, hid[1], 99, 5, false); // the id-only (k_argmax) chain
+    if (heads[1].topOn()) { // the pick and its probability from the device, first draft and chained
+        const at = heads[0].state.pos;
+        var t: u32 = 13;
+        for (0..6) |n| {
+            const la = try heads[0].draftLogits(if (n == 0) hid[2] else try heads[0].hidden(), t, at + n);
+            const r = try heads[1].draftTop(if (n == 0) hid[2] else null, t, at + n);
+            const j = sampler.argmax(la);
+            try testing.expectEqual(j, r.id);
+            try testing.expectApproxEqAbs(@import("spec.zig").topProb(la, j), r.conf, 1e-5);
+            try testing.expectEqualSlices(f32, try heads[0].hidden(), try heads[1].hidden());
+            t = r.id;
+        }
+        for (&heads) |*h| try h.truncate(at + 1);
+    }
 
     // trips: the host chain brings back streams and logits; the chained one only logits
     const p0 = heads[0].state.pos;
