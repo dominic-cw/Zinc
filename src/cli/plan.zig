@@ -28,6 +28,7 @@ pub fn sizesOf(model: *const engine.Model, experts_file: u64) placement.Sizes {
         .mirror_tok_nv4 = if (m.ok() and c.head_dim % @import("../kv/nvfp4.zig").blk == 0) n_attn * (2 * m.nkv * @import("../kv/nvfp4.zig").rowBytes(m.hd) + 4 * m.D / m.gsz) else 0,
         .mirror_align = 8 * m.gsz,
         .mtp_dense = int8 / @max(1, model.layers.len) + 2 * c.hidden_size * c.hidden_size + draftRows(c),
+        .mtp_experts = engine.mtp_x.gpuBytes(c), // placement reserves them only when the head is asked for
         .mtp_tok = m.tokBytes(),
         .mtp_tok_i8 = if (c.head_dim % @import("../kv/int8kv.zig").blk == 0) 2 * m.nkv * @import("../kv/int8kv.zig").rowBytes(m.hd) + 4 * m.D / m.gsz else 0,
         .mtp_tok_nv4 = if (c.head_dim % @import("../kv/nvfp4.zig").blk == 0) 2 * m.nkv * @import("../kv/nvfp4.zig").rowBytes(m.hd) + 4 * m.D / m.gsz else 0,
@@ -229,6 +230,7 @@ test "the tiny model's sizes follow the allocators" {
     try std.testing.expectEqual(@as(u64, 2 * (4 * 2 * 32 + 4 * 16 / 4)), z.mirror_tok);
     try std.testing.expectEqual(slots.perConversation(&model, 100), 100 * z.conv_tok + z.conv_fixed);
     try std.testing.expectEqual(@as(usize, c.num_experts), z.experts);
+    try std.testing.expectEqual(engine.mtp_x.gpuBytes(c), z.mtp_experts); // else the head's experts stay on the host
 }
 
 test "plan: --help returns 0 and a bad --kv names the flag" {
