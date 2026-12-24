@@ -156,6 +156,9 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     const dev = gpu_opt.devstep(gpa, gpu, &model, out);
     var ple_moved = try load.pleVram(gpa, io, pool, &model, gpu, out);
     defer ple_moved.deinit();
+    // as serve does: what the load touched counts as used RAM on Windows until given back,
+    // and kv_room then refuses even a short reply on a 32 GB machine
+    if (@import("builtin").os.tag == .windows) @import("../sys/win_mem.zig").trimWorkingSet();
     defer if (dev) |d| d.deinit();
     st.dev = dev;
     st.trunk = dev;
@@ -287,6 +290,7 @@ fn runWith(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8, out: *s
     const produced = session.generateStream(arena, ids, max_tokens, im_end, .{}, &pr, Printer.onToken) catch |e| {
         if (e == error.ContextTooLargeForMemory) {
             try out.print("zn gen: {s}\n", .{@import("../server/friendly_err.zig").kvRefusedText(session.last_fit, .harness, &engine.kv_room.refusal_buf)});
+            try out.flush(); // (main does not)
             return 1;
         }
         return e;
