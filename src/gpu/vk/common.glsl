@@ -3,6 +3,7 @@
 // a workgroup (size from specialization constants 0-2); a warp is 32 lanes of a subgroup
 // (the HAL asks for 32-lane subgroups, else they are 64 and reductions use clusters of 32).
 // (each .comp starts with #version 460, then includes this)
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_8bit_storage : require
