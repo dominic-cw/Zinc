@@ -674,6 +674,23 @@ pub const PfAttn = struct {
     pub fn kvFetchHost(x: *PfAttn, li: usize, as: *AttnState, alloc: std.mem.Allocator, pool: ?*Pool, p0: usize, n: usize) !void {
         try x.gpu.segEnd();
         try B.syncStream(x.gpu.stream);
+        return x.kvLand(li, as, alloc, pool, p0, n, false);
+    }
+
+    /// kvPrep's K/V bytes on their way to the host, with room for `more` bytes behind them
+    /// (returned): no wait. kvLand(sent) stores them once the stream is past the copy, before
+    /// the next kvSend. Null: no ring; kvFetchHost then.
+    pub fn kvSend(x: *PfAttn, n: usize, row_bytes: usize, more: usize) !?struct { dev: Ptr, host: [*]const u8 } {
+        const kv = 2 * n * row_bytes;
+        if (!hal.vulkan() or hal.metal) return null;
+        if (x.kv_ring.host_ptr == null or x.kv_ring.bytes < kv + more) try B.syncStream(x.gpu.stream); // (the old ring goes)
+        if (!x.ensureRing(kv + more)) return null;
+        try x.gpu.segEnd();
+        try B.copy(x.kv_ring.dev_ptr, x.kv_stage, kv, x.gpu.stream);
+        return .{ .dev = x.kv_ring.dev_ptr + kv, .host = @as([*]const u8, @ptrCast(x.kv_ring.host_ptr.?)) + kv };
+    }
+
+    pub fn kvLand(x: *PfAttn, li: usize, as: *AttnState, alloc: std.mem.Allocator, pool: ?*Pool, p0: usize, n: usize, sent: bool) !void {
         const ix: usize = @intCast(x.lix[li]);
         const rk: *Rows = if (x.nv4) &as.k4 else &as.k;
         const rv: *Rows = if (x.nv4) &as.v4 else &as.v;
@@ -700,10 +717,12 @@ pub const PfAttn = struct {
         const kv_base: usize = if (x.nv4) p0 else rk.len - n;
         // one copy down, then the pages from it: a page a download was a round trip each, the
         // GPU idle for all of them
-        const one = hal.vulkan() and !hal.metal and x.ensureRing(2 * n * rb);
+        const one = sent or (hal.vulkan() and !hal.metal and x.ensureRing(2 * n * rb));
         if (one) {
-            try B.copy(x.kv_ring.dev_ptr, x.kv_stage, 2 * n * rb, x.gpu.stream);
-            try B.syncStream(x.gpu.stream);
+            if (!sent) {
+                try B.copy(x.kv_ring.dev_ptr, x.kv_stage, 2 * n * rb, x.gpu.stream);
+                try B.syncStream(x.gpu.stream);
+            }
             const from = @as([*]const u8, @ptrCast(x.kv_ring.host_ptr.?));
             for ([_]*Rows{ rk, rv }, [_][*]const u8{ from, from + n * rb }) |r, src| Put.all(pool, r, kv_base, n, src);
         } else for ([_]*Rows{ rk, rv }, [_]Ptr{ x.kv_stage, x.kv_stage + n * rb }) |r, src_base| {
@@ -716,7 +735,7 @@ pub const PfAttn = struct {
                 t += cnt;
             }
         }
-        try B.syncStream(x.gpu.stream);
+        if (!sent) try B.syncStream(x.gpu.stream);
         @memcpy(x.last[2 * ix * rb ..][0..rb], rk.row(kv_base + n - 1));
         @memcpy(x.last[(2 * ix + 1) * rb ..][0..rb], rv.row(kv_base + n - 1));
     }

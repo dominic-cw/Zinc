@@ -290,6 +290,49 @@ pub const PfSel = struct {
     }
 
     /// Download compact new group keys (~32 KB for 4K tok) and any trailing tail (<gsz tokens) into host AttnState.
+    /// What fetchGroupsHost brings down, copied to `to` instead (no wait): the new groups'
+    /// keys, then the open group's rows of pi. groupsLand stores them.
+    pub fn sendBytes(x: *const PfSel, n: usize, info: GpuPrepInfo) usize {
+        const start = info.t_cur + info.n_full * x.gsz;
+        return ((info.n_full + @intFromBool(info.completed_tail)) + (n -| start) * (x.ih + 1)) * x.D * 4;
+    }
+    pub fn groupsSend(x: *PfSel, li: usize, n: usize, pi: Ptr, info: GpuPrepInfo, to: Ptr) !void {
+        const ix: usize = @intCast(x.lix[li]);
+        const rb = x.D * 4;
+        const keys = (info.n_full + @intFromBool(info.completed_tail)) * rb;
+        try x.gpu.segEnd();
+        if (keys > 0) try B.copy(to, x.keys[ix] + (info.g_base - @intFromBool(info.completed_tail)) * rb, keys, x.gpu.stream);
+        const start = info.t_cur + info.n_full * x.gsz;
+        if (start < n) try B.copy(to + keys, pi + start * (x.ih + 1) * rb, (n - start) * (x.ih + 1) * rb, x.gpu.stream);
+    }
+    /// The host's half of fetchGroupsHost, from groupsSend's bytes.
+    pub fn groupsLand(x: *PfSel, li: usize, as: *AttnState, alloc: std.mem.Allocator, p0: usize, n: usize, st: *const State, info: GpuPrepInfo, from: [*]const u8) !void {
+        const ix: usize = @intCast(x.lix[li]);
+        const rb = x.D * 4;
+        const n_new = info.n_full + @intFromBool(info.completed_tail);
+        if (n_new > 0) {
+            const base = info.g_base - @intFromBool(info.completed_tail);
+            try as.groups.reserve(alloc, (base + n_new + as.groups.pageRows() - 1) >> as.groups.shift);
+            errdefer as.groups.truncate(base);
+            for (0..n_new) |_| _ = try as.groups.put(alloc, as.groups.len);
+            for (0..n_new) |g| @memcpy(as.groups.rowMut(base + g).ptr[0..rb], from[g * rb ..][0..rb]);
+            @memcpy(std.mem.sliceAsBytes(x.last[ix * x.D ..][0..x.D]), as.groups.row(as.groups.len - 1));
+        }
+        if (info.completed_tail) {
+            @memset(as.tail, 0.0);
+            as.tail_n = 0;
+        }
+        const start = info.t_cur + info.n_full * x.gsz;
+        if (start < n) {
+            const open: [*]align(1) const f32 = @ptrCast(from + n_new * rb);
+            if (as.tail_n == 0) as.tail_pos3 = st.pos3(p0 + start);
+            for (0..n - start) |t| {
+                for (as.tail, open[(t * (x.ih + 1) + x.ih) * x.D ..][0..x.D]) |*dst, v| dst.* += v;
+                as.tail_n += 1;
+            }
+        }
+    }
+
     pub fn fetchGroupsHost(
         x: *PfSel,
         li: usize,

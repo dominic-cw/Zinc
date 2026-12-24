@@ -283,7 +283,7 @@ static void prof_print(void) {
         if (us > 0) gap[k][b] += us * 1e-3, gn[k][b]++;
         if (k && us >= 20) { /* which pairs of kernels the waits between buffers fall on */
             int q = 0;
-            while (q < npair && (pairs[q].a != prof_name[i - 1] || pairs[q].b != prof_name[i])) q++;
+            while (q < npair && (strcmp(pairs[q].a, prof_name[i - 1]) || strcmp(pairs[q].b, prof_name[i]))) q++;
             if (q == npair && npair < 128) pairs[npair++] = (struct gap_pair){ prof_name[i - 1], prof_name[i], 0, 0 };
             if (q < npair) pairs[q].ms += us * 1e-3, pairs[q].n++;
         }

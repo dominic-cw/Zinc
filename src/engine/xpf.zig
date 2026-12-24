@@ -254,6 +254,11 @@ pub const XPf = struct {
     tab: Ptr = 0, // [work uint4 * wmax | order | inv | wts]
     all: Ptr = 0, // a u32 count no slot reaches (k_xc_act's)
     host: []u32,
+    // Vulkan, resident layers: the picks and weights come down here while the shared expert
+    // runs (routeAhead, routeLand); ev_rt is recorded behind the copy, ev_go behind a launch
+    rt_ring: hal.HostRing = .{},
+    ev_rt: hal.Event = null,
+    ev_go: hal.Event = null,
     wmax: usize,
     wstart: []u32, // a launch's first work item of each piece
     k_: [7]hal.Func = undefined, // quant_x, rot_quant_xn, xpf_gu, xc_act, xc_act_rot, xpf_dn, xpf_sum
@@ -630,8 +635,43 @@ pub const XPf = struct {
         if (B.hostRegister(r)) x.reg = r;
     }
 
+    /// k_route_n's picks and weights ([n][k] each) on their way to the host, and an event
+    /// behind them: later launches run meanwhile. False: no ring, the caller gets them itself.
+    pub fn routeAhead(x: *XPf, n: usize, rsel: Ptr, rw: Ptr) !bool {
+        const bytes = n * x.k * 4;
+        if (x.rt_ring.host_ptr == null or x.rt_ring.bytes < 2 * bytes) {
+            try B.syncStream(x.gpu.stream); // (a copy into the old one is over)
+            if (x.rt_ring.host_ptr != null) B.freeHostRing(&x.rt_ring);
+            x.rt_ring = .{};
+            x.rt_ring = B.allocHostRing(2 * @max(n, x.cap) * x.k * 4) catch return false;
+        }
+        if (x.ev_rt == null) x.ev_rt = B.createEvent();
+        if (x.ev_go == null) x.ev_go = B.createEvent();
+        if (x.ev_rt == null or x.ev_go == null) return false;
+        try x.gpu.segEnd();
+        try B.copy(x.rt_ring.dev_ptr, rsel, bytes, x.gpu.stream);
+        try B.copy(x.rt_ring.dev_ptr + bytes, rw, bytes, x.gpu.stream);
+        try B.recordEvent(x.ev_rt, x.gpu.stream);
+        return true;
+    }
+
+    /// routeAhead's rows, once they are down (everything launched before them is done too).
+    pub fn routeLand(x: *XPf, sel: []u32, wts: []f32) !void {
+        try x.gpu.segEnd();
+        try B.recordEvent(x.ev_go, x.gpu.stream); // (what was launched since starts now)
+        try B.syncEvent(x.ev_rt);
+        const bytes = sel.len * 4;
+        const from = @as([*]const u8, @ptrCast(x.rt_ring.host_ptr.?));
+        @memcpy(std.mem.sliceAsBytes(sel), from[0..bytes]);
+        @memcpy(std.mem.sliceAsBytes(wts), from[bytes..][0..bytes]);
+        x.gpu.trips += 1;
+    }
+
     pub fn deinit(x: *XPf) void {
         x.release();
+        if (x.rt_ring.host_ptr != null) B.freeHostRing(&x.rt_ring);
+        if (x.ev_rt != null) B.destroyEvent(x.ev_rt);
+        if (x.ev_go != null) B.destroyEvent(x.ev_go);
         if (x.stager) |s| s.deinit();
         if (x.copy != null) {
             B.syncStream(x.copy) catch {};

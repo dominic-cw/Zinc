@@ -1802,6 +1802,11 @@ pub const Gpu = struct {
         return null;
     }
 
+    /// The next multiply is on the last one's x, unchanged since: its int8 copy stands.
+    pub fn sameRows(self: *Gpu) void {
+        self.bq_pre = self.bq_of[0] != 0;
+    }
+
     /// Whether bq holds x's ([n][cols]) int8 copy for this multiply (mmDevEach, rowsQ);
     /// either way the next multiply asks again.
     fn takeKeep(self: *Gpu, x: hal.DevPtr, cols: usize, n: usize) bool {
