@@ -169,7 +169,7 @@ pub fn chatTurn(alloc: std.mem.Allocator, cfg: http.ServerConfig, req: Request, 
     // sampling by turn mode: harness fills unset fields from generation_config over
     // the Qwen defaults (presence 0 with tools); an API turn keeps the client's own.
     const feats = turn_mode.features(.{ .mode = req.mode, .tools = req.tools_opt });
-    gp.sample = http.applySample(gp.sample, cfg.default_sample, prompt.thinking, true, feats);
+    gp.sample = think_req.withPresence(http.applySample(gp.sample, cfg.default_sample, prompt.thinking, true, feats), gp.sample.given, tok, root, prompt.thinking, feats.zinc_defaults, think_req.envPresence());
     var stop_buf: [stops.max_stops][]const u8 = undefined;
     gp.stops = try stops.parse(root, &stop_buf);
     if (try ctx_limit.budget(root, prompt.ids.len, http.contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);

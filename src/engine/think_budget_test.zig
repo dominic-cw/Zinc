@@ -161,3 +161,40 @@ test "under one shared cap the thinking leaves room: an answer always follows" {
     // thinking, bridge, </think>, then answer tokens
     try testing.expect(r.ids.items.len > b.thought + bridge.len + 1);
 }
+
+test "past the cap's bridge the thinking's presence penalty is off" {
+    const gpa = testing.allocator;
+    var ckpt = model_zig.Checkpoint.init(gpa);
+    defer ckpt.deinit();
+    try ckpt.addSafetensors(testdata.model);
+    var model = try model_zig.Model.init(gpa, &ckpt, testdata.config);
+    defer model.deinit();
+    const prompt = [_]u32{ 11, 22, 33, 44, 55, 66, 77 };
+    const bridge = [_]u32{ 5, 6 };
+    const limit = 8;
+    var probe = try Session.init(gpa, &model, null);
+    defer probe.deinit();
+    const free = try probe.generate(gpa, &prompt, 60, null, .{ .presence_penalty = 100 });
+    defer gpa.free(free);
+    var end: u32 = 7; // never picked, so only the cap closes the thinking
+    while (std.mem.indexOfScalar(u32, free, end) != null) end += 1;
+
+    var s = try Session.init(gpa, &model, null);
+    defer s.deinit();
+    var b: Budget = .{ .limit = limit, .end = end, .bridge = &bridge };
+    s.think = &b;
+    var r: Rec = .{};
+    defer r.ids.deinit(gpa);
+    _ = try s.generateStream(gpa, &prompt, 40, null, .{ .think = .{ .presence = 100, .end = end } }, &r, Rec.on);
+    try testing.expect(b.cut);
+    try testing.expectEqualSlices(u32, free[0..limit], r.ids.items[0..limit]); // penalised thinking
+    // the answer: plain greedy after the prompt, the thinking and the bridge
+    const at = limit + bridge.len + 1;
+    const full = try std.mem.concat(gpa, u32, &.{ &prompt, r.ids.items[0..at] });
+    defer gpa.free(full);
+    var fresh = try Session.init(gpa, &model, null);
+    defer fresh.deinit();
+    const tail = try fresh.generate(gpa, full, r.ids.items.len - at, null, .{});
+    defer gpa.free(tail);
+    try testing.expectEqualSlices(u32, tail, r.ids.items[at..]);
+}

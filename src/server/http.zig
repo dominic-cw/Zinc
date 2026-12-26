@@ -1048,7 +1048,7 @@ fn paramError(root: ?std.json.ObjectMap) ?anyerror {
     // the rest of the sampling fields are silently ignored when mistyped, then
     // served with defaults: reject instead (a client that meant to set them
     // would never know its value was dropped)
-    for ([_][]const u8{ "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty" }) |k| {
+    for ([_][]const u8{ "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", think_req.presence_field }) |k| {
         if (obj.get(k)) |v| if (v != .null and v != .integer and v != .float) return error.InvalidSampling;
     }
     if (obj.get("top_k")) |v| if (v != .null and !(v == .integer and v.integer >= 0)) return error.InvalidSampling;
@@ -1973,7 +1973,7 @@ fn handleRequestWithSocket(alloc: std.mem.Allocator, cfg: ServerConfig, req: []c
             thinking = prompt.thinking;
             // /v1: a client sending any sampling field gets no injected defaults;
             // one sending none gets default_sample over the mode defaults
-            gp.sample = applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats);
+            gp.sample = think_req.withPresence(applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats), gp.sample.given, tok, req_root, prompt.thinking, feats.zinc_defaults, think_req.envPresence());
             var vis = try withImages(alloc, cfg, tok, &prompt);
             defer if (vis) |*o| o.deinit(alloc);
             if (try ctx_limit.budget(req_root, prompt.ids.len, contextSize(cfg))) |b| gp.max_tokens = @min(gp.max_tokens, b);
@@ -3149,7 +3149,7 @@ fn serveRequestInner(alloc: std.mem.Allocator, cfg: ServerConfig, req_in: []cons
             return;
         }
         var gp = genParams(req_root, cfg.max_tokens, cfg.default_sample);
-        gp.sample = applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats);
+        gp.sample = think_req.withPresence(applySample(gp.sample, cfg.default_sample, prompt.thinking, request_tools != null, feats), gp.sample.given, tok, req_root, prompt.thinking, feats.zinc_defaults, think_req.envPresence());
         if (room) |b| gp.max_tokens = @min(gp.max_tokens, b);
         var stop_buf: [stops.max_stops][]const u8 = undefined;
         if (req_root) |r| gp.stops = stops.parse(r, &stop_buf) catch |err| {

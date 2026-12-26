@@ -8,6 +8,7 @@ const bpe = @import("../tok/bpe.zig");
 const think_level = @import("../tok/think_level.zig");
 const think_budget = @import("../engine/think_budget.zig");
 const turn_mode = @import("turn_mode.zig");
+const sampler = @import("../tok/sampler.zig");
 
 /// Seconds of thinking an API turn with no budget or effort gets, at the measured rate;
 /// 0: no time cap. 90 since the 12-12 eval A/B (tool calls 24/30 and coding 28/30 with and
@@ -30,6 +31,36 @@ pub fn timeCapped(limit: usize, t: TimeCap) usize {
     const n: usize = @intCast(@as(u64, t.seconds) * t.rate_x10 / 10);
     return @min(limit, n);
 }
+
+/// ZINC_THINK_PRESENCE: the presence penalty while thinking of requests that do not say; null: unset.
+pub fn envPresence() ?f32 {
+    return parsePresence(std.mem.span(std.c.getenv("ZINC_THINK_PRESENCE") orelse return null));
+}
+
+fn parsePresence(s: []const u8) ?f32 {
+    const v = std.fmt.parseFloat(f32, s) catch return null;
+    return if (std.math.isFinite(v)) std.math.clamp(v, -2, 2) else null;
+}
+
+/// `p` with a presence penalty for the thinking alone (SampleParams.think): the request's
+/// `thinking_presence_penalty`, else `default` (envPresence). As with the other defaults, a
+/// client that sent its own sampling (`given`) does not get `default`, or on a harness turn
+/// (`fills`: unset fields take defaults) only when it sent presence_penalty itself.
+pub fn withPresence(p: sampler.SampleParams, given: u32, tok: *const bpe.Tokenizer, root: ?std.json.ObjectMap, thinking: bool, fills: bool, default: ?f32) sampler.SampleParams {
+    if (!thinking) return p;
+    const own: ?f32 = if (root) |r| if (r.get(presence_field)) |v| switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    } else null else null;
+    const kept = if (fills) given & sampler.SampleParams.given_presence != 0 else given != 0;
+    const x = own orelse (if (kept) null else default) orelse return p;
+    var out = p;
+    out.think = .{ .presence = std.math.clamp(x, -2, 2), .end = tok.special_to_id.get("</think>") orelse return p };
+    return out;
+}
+
+pub const presence_field = "thinking_presence_penalty";
 
 /// Null when the prompt does not open a <think> or there is no request object. The
 /// request's max_tokens still caps thinking and answer together.
@@ -61,6 +92,37 @@ test "a request's level becomes a budget; no thinking, no budget" {
     try std.testing.expectEqual(tok.special_to_id.get("</think>").?, b.end);
     try std.testing.expect(b.bridge.len > 0);
     try std.testing.expect((try budget(arena.allocator(), &tok, v.value.object, false)) == null);
+}
+
+test "the thinking's presence penalty: the request's, else the default unless the client samples itself" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tok = try @import("../cli/chat/chat_test.zig").tinyTokenizer(arena.allocator());
+    const end = tok.special_to_id.get("</think>").?;
+    const S = sampler.SampleParams;
+    const p: S = .{ .temperature = 1 };
+    const v = try std.json.parseFromSlice(std.json.Value, a, "{\"thinking_presence_penalty\":3}", .{});
+    defer v.deinit();
+    const own = v.value.object;
+    // nothing asked, nothing set: unchanged
+    try std.testing.expect(withPresence(p, 0, &tok, null, true, false, null).think == null);
+    // the default, for the thinking only
+    const d = withPresence(p, 0, &tok, null, true, false, 0.5);
+    try std.testing.expectEqual(S.Think{ .presence = 0.5, .end = end }, d.think.?);
+    try std.testing.expectEqual(@as(f32, 0), d.presence_penalty);
+    try std.testing.expect(withPresence(p, 0, &tok, null, false, false, 0.5).think == null); // no thinking
+    // a client with its own sampling: no default on an API turn; a harness turn fills it
+    // unless presence itself was sent
+    try std.testing.expect(withPresence(p, S.given_temperature, &tok, null, true, false, 0.5).think == null);
+    try std.testing.expect(withPresence(p, S.given_temperature, &tok, null, true, true, 0.5).think != null);
+    try std.testing.expect(withPresence(p, S.given_presence, &tok, null, true, true, 0.5).think == null);
+    // the request's own field always holds, clamped as presence_penalty is
+    try std.testing.expectEqual(@as(f32, 2), withPresence(p, S.given_presence, &tok, own, true, false, 0.5).think.?.presence);
+    try std.testing.expectEqual(@as(?f32, 0.5), parsePresence("0.5"));
+    try std.testing.expectEqual(@as(?f32, 2), parsePresence("9"));
+    try std.testing.expectEqual(@as(?f32, null), parsePresence("nan"));
+    try std.testing.expectEqual(@as(?f32, null), parsePresence("x"));
 }
 
 test "API turns honour the client's budget; Auto only on the X-Zinc-Think opt-in" {

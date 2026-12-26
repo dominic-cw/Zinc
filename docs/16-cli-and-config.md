@@ -76,6 +76,7 @@ One binary, `quarry`, no daemon, no network, no plugin system. Every command eit
 | `ZINC_BENCH_PROF`, `ZINC_BENCH_VRAM`, `ZINC_BENCH_DRAFT_US` | `bench round`: kernel times of a 1- and 9-row round; the model's VRAM share of expert uses (%, default 20) and draft cost. |
 | `ZINC_COMMIT` | `gate`: the commit recorded in the report. |
 | `ZINC_THINK_SECONDS` | `serve`: seconds of thinking an API turn with no budget or effort gets, at the last measured decode rate. Default `90` (~900 tokens at 10 tok/s) since the 12-12 eval A/B (docs/34: same tool-call and coding scores, ~30% less coding time); `0` turns it off (the level's tokens only). |
+| `ZINC_THINK_PRESENCE` | `serve`: presence penalty (-2 to 2) while the model thinks, up to `</think>`; the answer and tool calls keep the request's own (0 with tools, else 1.5). Replaces the default for requests that send no sampling fields (a harness turn: no `presence_penalty`). A request's `thinking_presence_penalty` field sets it for that request, whatever else it sends. Unset: the same penalty all through. |
 | `ZINC_BENCH_TOKENS` | `bench gpu`: tokens in the prefill GEMM (default 32). |
 | `ZINC_GDN_BENCH`, `ZINC_FUSE_BENCH`, `ZINC_ATTN_BENCH`, `ZINC_NO_THP` | Tests and benchmark programs only. |
 

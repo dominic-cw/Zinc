@@ -182,6 +182,7 @@ pub fn generate(t: *Turn) !void {
     defer if (vis) |*v| v.deinit(t.a);
     t.after_end_think = !prompt.thinking;
     var gp = http.parseGenParams(t.a, t.body, t.cfg.max_tokens, t.cfg.default_sample);
+    const given = gp.sample.given;
     gp.sample = sampler.effectiveOver(gp.sample, sampler.effectiveOver(t.cfg.default_sample, sampler.modelDefaults(prompt.thinking, false)));
     const lm = try http.sessionFor(t.cfg, prompt.ids, if (vis) |o| o.images else &.{});
     defer lm.images = &.{};
@@ -192,7 +193,9 @@ pub fn generate(t: *Turn) !void {
     lm.generation_usage = &usage;
     defer lm.generation_usage = null;
     const root = std.json.parseFromSliceLeaky(std.json.Value, t.a, t.body, .{}) catch null;
-    var think = try think_req.budget(t.a, tok, if (root) |r| (if (r == .object) r.object else null) else null, prompt.thinking);
+    const obj = if (root) |r| (if (r == .object) r.object else null) else null;
+    gp.sample = think_req.withPresence(gp.sample, given, tok, obj, prompt.thinking, true, think_req.envPresence());
+    var think = try think_req.budget(t.a, tok, obj, prompt.thinking);
     if (t.answer_now != null and think != null) think.?.answer_now = t.answer_now;
     lm.think = if (think) |*b| b else null;
     defer lm.think = null;

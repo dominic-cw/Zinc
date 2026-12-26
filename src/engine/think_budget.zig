@@ -153,7 +153,9 @@ pub fn run(
     s.images = images;
     s.mid_reply = true;
     defer s.mid_reply = false;
-    _ = try s.streamPlain(alloc, next.items, left, stop_id, params, &w, W.on);
+    var answer = params; // </think> went in unsampled: the counts have not seen it
+    answer.think = null;
+    _ = try s.streamPlain(alloc, next.items, left, stop_id, answer, &w, W.on);
     if (s.generation_usage) |u| u.prompt_ns = saved;
     if (w.why == .answer) s.truncated = true;
     return w.ids.items.len;

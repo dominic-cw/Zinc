@@ -12,6 +12,8 @@ pub const SampleParams = struct {
     frequency_penalty: f32 = 0.0,
     // HF semantics (multiplicative): 1.0 = off; positive seen logits divide, negative multiply.
     repetition_penalty: f32 = 1.0,
+    /// A presence penalty for the thinking only (server/think_req.zig); null: the same all through.
+    think: ?Think = null,
     /// Which fields a request set explicitly (given_* bits); the rest take model defaults.
     given: u32 = 0,
 
@@ -23,7 +25,22 @@ pub const SampleParams = struct {
     pub const given_frequency: u32 = 1 << 5;
     pub const given_repetition: u32 = 1 << 6;
 
+    /// `presence` replaces presence_penalty until the reply has the token `end` (</think>).
+    pub const Think = struct { presence: f32, end: u32 };
+
+    /// The params for the next token after `counts`: `think` resolved. Asked per token, so
+    /// a drafted round that closes the thinking half way switches right after </think>.
+    pub fn at(p: SampleParams, counts: *const Counts) SampleParams {
+        const t = p.think orelse return p;
+        var out = p;
+        out.think = null;
+        if (!counts.map.contains(t.end)) out.presence_penalty = t.presence;
+        return out;
+    }
+
+    /// Whether any token of the reply may be penalised (the thinking's counted).
     pub fn hasPenalties(p: SampleParams) bool {
+        if (p.think) |t| if (t.presence != 0) return true;
         return p.presence_penalty != 0 or p.frequency_penalty != 0 or p.repetition_penalty != 1.0;
     }
 };
@@ -113,7 +130,8 @@ fn penalise(logit: f32, count: u32, p: SampleParams) f32 {
 }
 
 /// Apply the penalties in place, only to the seen tokens (no full-vocabulary pass).
-pub fn applyPenalty(logits: []f32, p: SampleParams, counts: *const Counts) void {
+pub fn applyPenalty(logits: []f32, params: SampleParams, counts: *const Counts) void {
+    const p = params.at(counts);
     if (!p.hasPenalties()) return;
     var it = counts.map.iterator();
     while (it.next()) |e| {
@@ -128,9 +146,10 @@ pub const Saved = struct { id: u32, logit: f32 };
 /// Penalise `logits` in place, returning the touched logits to restore. No full-row
 /// copy: the caller saves, samples, then restoreRow. `logits` must be mutable
 /// (the session's own row) and writable only until restoreRow runs.
-pub fn penaliseRow(alloc: std.mem.Allocator, logits: []f32, p: SampleParams, counts: ?*const Counts) ![]Saved {
-    if (counts == null or !p.hasPenalties()) return &.{};
-    const c = counts.?;
+pub fn penaliseRow(alloc: std.mem.Allocator, logits: []f32, params: SampleParams, counts: ?*const Counts) ![]Saved {
+    const c = counts orelse return &.{};
+    const p = params.at(c);
+    if (!p.hasPenalties()) return &.{};
     const saved = try alloc.alloc(Saved, c.map.count());
     var n: usize = 0;
     var it = c.map.iterator();
@@ -149,7 +168,8 @@ pub fn restoreRow(logits: []f32, saved: []const Saved) void {
 }
 
 /// applyPenalty for a compact (restricted-output) logit row: ids[i] is row i's token id.
-pub fn applyPenaltyIds(logits: []f32, ids: []const u32, p: SampleParams, counts: *const Counts) void {
+pub fn applyPenaltyIds(logits: []f32, ids: []const u32, params: SampleParams, counts: *const Counts) void {
+    const p = params.at(counts);
     if (!p.hasPenalties()) return;
     var it = counts.map.iterator();
     while (it.next()) |e| {
@@ -165,14 +185,16 @@ pub fn applyPenaltyIds(logits: []f32, ids: []const u32, p: SampleParams, counts:
 }
 
 /// Argmax over a penalised/masked row.
-pub fn argmaxPenalised(logits: []const f32, params: SampleParams, counts: ?*const Counts) u32 {
-    if (counts == null or !params.hasPenalties()) return argmax(logits);
+pub fn argmaxPenalised(logits: []const f32, p: SampleParams, counts: ?*const Counts) u32 {
+    const c = counts orelse return argmax(logits);
+    const params = p.at(c);
+    if (!params.hasPenalties()) return argmax(logits);
     var best: u32 = 0;
     var best_v: f32 = -std.math.inf(f32);
     for (logits, 0..) |v, i| {
         const id: u32 = @intCast(i);
         var x = v;
-        if (counts.?.map.get(id)) |n| x = penalise(v, n, params);
+        if (c.map.get(id)) |n| x = penalise(v, n, params);
         if (x > best_v) {
             best_v = x;
             best = id;
@@ -459,6 +481,50 @@ test "point-mass verification distribution is exact under a uniform sweep" {
         for (hist) |h| total += h;
         try std.testing.expectEqual(@as(usize, n), total);
     }
+}
+
+test "a thinking penalty holds up to </think> and not past it" {
+    const a = std.testing.allocator;
+    var c: Counts = .{};
+    defer c.deinit(a);
+    try c.add(a, 0);
+    const p: SampleParams = .{ .think = .{ .presence = 1.5, .end = 3 } };
+    try std.testing.expect(p.hasPenalties());
+    try std.testing.expect(!(SampleParams{ .think = .{ .presence = 0, .end = 3 } }).hasPenalties());
+
+    // thinking: the seen token loses 1.5 on every path
+    const raw = [_]f32{ 5, 4, 0, 0 };
+    var row = raw;
+    try std.testing.expectEqual(@as(u32, 1), argmaxPenalised(&row, p, &c));
+    const saved = try penaliseRow(a, &row, p, &c);
+    try std.testing.expectEqual(@as(f32, 3.5), row[0]);
+    restoreRow(&row, saved);
+    a.free(saved);
+    applyPenalty(&row, p, &c);
+    try std.testing.expectEqual(@as(f32, 3.5), row[0]);
+    row = raw;
+    applyPenaltyIds(&row, &.{ 0, 1, 2, 3 }, p, &c);
+    try std.testing.expectEqual(@as(f32, 3.5), row[0]);
+
+    // past </think>: untouched, though the thinking's tokens are still counted
+    try c.add(a, 3);
+    row = raw;
+    try std.testing.expectEqual(@as(u32, 0), argmaxPenalised(&row, p, &c));
+    try std.testing.expectEqual(@as(usize, 0), (try penaliseRow(a, &row, p, &c)).len);
+    applyPenalty(&row, p, &c);
+    applyPenaltyIds(&row, &.{ 0, 1, 2, 3 }, p, &c);
+    try std.testing.expectEqualSlices(f32, &raw, &row);
+
+    // the reply's own penalty: replaced while thinking (0 turns it off), back for the answer
+    var q = p;
+    q.presence_penalty = 1;
+    applyPenalty(&row, q, &c);
+    try std.testing.expectEqual(@as(f32, 4), row[0]);
+    q.think.?.presence = 0;
+    _ = c.map.remove(3);
+    row = raw;
+    applyPenalty(&row, q, &c);
+    try std.testing.expectEqualSlices(f32, &raw, &row);
 }
 
 test "penalties: presence once, frequency per count, repetition multiplicative" {
